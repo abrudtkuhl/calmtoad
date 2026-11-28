@@ -3,3 +3,5 @@
 /.impeccable/
 /shots/
 __pycache__/
+/docs/plans/
+.DS_Store
