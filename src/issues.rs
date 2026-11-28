@@ -159,14 +159,31 @@ fn issues_list(k: &Kit, state: &State) -> El {
     let selected = selected_issue(state).map(|item| item.kind);
     let mut list = col().w_full().min_w(0.0).gap(2.0).px(12.0).py(14.0);
     list = list.child(
-        text(issues_summary(state))
-            .font(k.ty.mono)
-            .color(k.c.text_muted)
-            .truncate()
+        row()
             .w_full()
             .px(8.0)
             .pb(6.0)
-            .key("issues-summary"),
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(issues_summary(state))
+                    .font(k.ty.mono)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .key("issues-summary"),
+            )
+            .child(
+                Button::new("Share report")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(export_lifecycle_busy(state))
+                    .help("Save every issue, fix and coverage gap as one HTML file anyone can open")
+                    .on_press_tx(report::export_report)
+                    .build(k)
+                    .key("issues-share-report"),
+            ),
     );
     for tier in IssueTier::ALL {
         let items = tier_items(review, tier);

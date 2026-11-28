@@ -49,6 +49,7 @@ use scraper::Html;
 
 mod issues;
 mod overview;
+mod report;
 mod theme;
 
 use overview::{
@@ -8877,7 +8878,7 @@ fn overview_actions(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .expanded(state.export_menu_open)
-        .help("Save the URL table or a full inventory as CSV")
+        .help("Save a shareable HTML report, the URL table or a full inventory")
         .label_with(move |font, ink| {
             row()
                 .gap(4.0)
@@ -8891,6 +8892,15 @@ fn overview_actions(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
         .trigger(export_trigger)
         .open(state.export_menu_open)
         .on_close(|state: &mut State| state.export_menu_open = false)
+        .item(
+            rune_kit::MenuItem::new("Shareable report (HTML)…")
+                .description("Issues, fixes and coverage in one file anyone can open")
+                .disabled(export_busy || !report::report_available(state))
+                .on_select_tx(|state: &mut State, tx: &mut Tx| {
+                    state.export_menu_open = false;
+                    report::export_report(state, tx);
+                }),
+        )
         .item(
             rune_kit::MenuItem::new("URL table CSV…")
                 .description("Every captured URL with the Internal columns")
@@ -19583,6 +19593,15 @@ fn scene_live(state: &mut State) {
     };
     state.counts_dirty = true;
     refresh_counts(state, true);
+    if let Some(path) = std::env::var_os("CALMTOAD_LIVE_REPORT") {
+        let html = report::render(
+            state,
+            &httpdate::fmt_http_date(std::time::SystemTime::now()),
+        );
+        if let Err(error) = std::fs::write(&path, html) {
+            eprintln!("Could not write live report: {error}");
+        }
+    }
     if std::env::var("CALMTOAD_LIVE_TAB").is_ok_and(|tab| tab == "issues") {
         refresh_counts(state, true);
         switch_tab(state, Tab::Issues);
