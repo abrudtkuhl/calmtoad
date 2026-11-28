@@ -21,6 +21,14 @@ pub(super) fn tier_items(review: &[ReviewCandidate], tier: IssueTier) -> Vec<&Re
     items
 }
 
+/// Every item in display order: Fix first, Fix next, Polish, site-wide first within each.
+pub(super) fn display_order(review: &[ReviewCandidate]) -> Vec<&ReviewCandidate> {
+    IssueTier::ALL
+        .into_iter()
+        .flat_map(|tier| tier_items(review, tier))
+        .collect()
+}
+
 /// The first item in display order, which the detail pane shows until a person picks one.
 fn first_issue(review: &[ReviewCandidate]) -> Option<&ReviewCandidate> {
     IssueTier::ALL

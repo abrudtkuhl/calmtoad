@@ -16,7 +16,8 @@ date are being prepared for release.
 
 - **Five tabs instead of ten.** The strip is Overview, Issues, Internal, Links and Sitemaps. Titles, Meta, H1, Response, Canonical and Images open from Issues and Overview, keep their own search, sort and exports, and show an **All issues** breadcrumb back.
 - **A shorter crawl bar.** URL, Pages, HTML/Browser, **Options** and Crawl. Depth and **Use sitemap URLs** move into the Options panel with the optional checks; the button summarizes them ("Sitemaps · depth 3"), and an invalid depth opens the panel.
-- **A first-run welcome.** Before the first crawl, Overview explains what to do and what gets checked.
+- **A first-run welcome.** Before the first crawl, Overview shows three steps from address to fix list, what gets checked and how the crawl behaves. The address field starts empty and its hint disappears when you click it.
+- **Overview answers "how is this site doing?"** A one-sentence verdict, a See all issues / Share report action row, **Start here** items with their first fix step (or a site-wide note), and a small meter on each check showing the affected share.
 - Overview review rows open the guided issue; **See all N issues** replaces the "more findings are reflected below" note.
 - All checks names every contributing subtype ("Too long +1 more") so the label matches the count.
 - Plainer wording for noindex and title/description length findings.

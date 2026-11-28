@@ -1549,7 +1549,7 @@ fn init() -> State {
         .map(ExtractionDraft::from_rule)
         .collect::<Vec<_>>();
     State {
-        url: TextEdit::new("https://example.com/"),
+        url: TextEdit::new(""),
         rendering: RenderMode::Html,
         browser: BrowserChoice {
             path: remembered.clone(),
@@ -2873,9 +2873,12 @@ fn focus_first_error(state: &mut State) {
     } else if !state.field_errors.pages.is_empty() {
         state.pages_limit.focused = true;
     } else if !state.field_errors.depth.is_empty() {
-        // Depth lives in the Options panel; open it so the invalid field is visible.
-        state.crawl_options_open = true;
         state.depth_limit.focused = true;
+    }
+    // Depth lives in the Options panel; open it whenever depth is invalid so the error is
+    // visible even when another field takes focus first.
+    if !state.field_errors.depth.is_empty() {
+        state.crawl_options_open = true;
     }
 }
 
@@ -6930,7 +6933,14 @@ fn url_field(k: &Kit, state: &State) -> El {
         .plain()
         .height(38.0)
         .text_style(TextStyle::new(12.5, 400.0).lh(18.0))
-        .placeholder("https://example.com")
+        // The hint steps aside as soon as the field is focused.
+        .placeholder(if state.url.focused {
+            ""
+        } else if state.list_mode {
+            "Site scope, like yoursite.com"
+        } else {
+            "Enter a website, like yoursite.com"
+        })
         .label(if state.list_mode {
             "Site scope"
         } else {
@@ -8087,8 +8097,58 @@ fn overview_setup_failed(state: &State) -> bool {
         && !state.message.starts_with("Ready")
 }
 
-/// What a first-time person needs before their first crawl: what to do, and what gets checked.
+/// What a first-time person needs before their first crawl: three steps from address to fix
+/// list, what gets checked, and how the crawl behaves. One readable column, hairlines only.
 fn overview_welcome(k: &Kit, state: &State) -> El {
+    let pages = state.pages_limit.text.trim().to_string();
+    let steps: [(&str, String); 3] = [
+        (
+            if state.list_mode {
+                "Paste your URLs"
+            } else {
+                "Enter a website"
+            },
+            if state.list_mode {
+                "Paste a list or load a TXT or CSV file above, then preview it.".to_string()
+            } else {
+                "Type or paste any address you can open in a browser, like yoursite.com. No account needed.".to_string()
+            },
+        ),
+        (
+            "Press Crawl",
+            format!(
+                "Calm Toad reads up to {pages} pages, usually in a few seconds. Raise Pages to go further."
+            ),
+        ),
+        (
+            "Fix what matters first",
+            "Every issue is ranked with why it matters and how to fix it. Share report turns it into one file anyone can open.".to_string(),
+        ),
+    ];
+    let mut step_row = row().w_full().gap(24.0).pt(4.0);
+    for (index, (title, detail)) in steps.into_iter().enumerate() {
+        step_row = step_row.child(
+            col()
+                .w(250.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(format!("{}", index + 1))
+                        .font(k.ty.mono)
+                        .color(k.c.text_faint),
+                )
+                .child(text(title).font(overview_item_style()).color(k.c.text_base))
+                .child(
+                    text(detail)
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                )
+                .key(format!("overview-welcome-step-{}", index + 1)),
+        );
+    }
+
     const CHECKS: [(&str, &str); 8] = [
         (
             "Broken pages",
@@ -8133,36 +8193,28 @@ fn overview_welcome(k: &Kit, state: &State) -> El {
     col()
         .w_full()
         .gap(14.0)
-        .pt(10.0)
+        .pt(6.0)
         .key("overview-welcome")
         .child(
-            text(if state.list_mode {
-                format!(
-                    "Paste or load a list of URLs above, preview it, then press Crawl. Calm Toad checks up to {} of them, then lists what to fix first, why it matters and how to fix it.",
-                    state.pages_limit.text.trim()
-                )
-            } else {
-                format!(
-                    "Paste a site's address above and press Crawl. Calm Toad reads up to {} pages, then lists what to fix first, why it matters and how to fix it.",
-                    state.pages_limit.text.trim()
-                )
-            })
-            .font(k.ty.body)
-            .color(k.c.text_muted)
-            .wrap()
-            .w_full()
-            .max_w(620.0),
+            text("Find what's broken on a site and what to fix first.")
+                .font(k.ty.body)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .max_w(620.0),
         )
+        .child(step_row)
         .child(overview_hairline(k))
         .child(micro(k, "What gets checked"))
         .child(grid)
         .child(overview_hairline(k))
         .child(
-            text("Depth, sitemap URLs, link checks, accessibility and custom extraction are under Options.")
+            text("Crawls run on this computer, stay on the site you enter and follow its robots.txt. Depth, sitemap URLs, link checks, accessibility and custom extraction are under Options.")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_faint)
                 .wrap()
-                .w_full(),
+                .w_full()
+                .key("overview-welcome-trust"),
         )
 }
 
@@ -8303,6 +8355,84 @@ fn overview_heading(k: &Kit, state: &State) -> El {
                 .min_w(0.0)
                 .key("overview-run-facts"),
         )
+        .children(overview_verdict(state).map(|verdict| {
+            text(verdict)
+                .font(TextStyle::new(15.0, 400.0).lh(22.0))
+                .color(k.c.text_base)
+                .wrap()
+                .w_full()
+                .max_w(680.0)
+                .pt(8.0)
+                .key("overview-verdict")
+        }))
+}
+
+/// One plain sentence that answers "how is this site doing?" from the same cached review the
+/// rest of Overview reads. It never claims more than the crawl observed: a running, stopped or
+/// limited crawl, or an unfinished check, is named as such.
+fn overview_verdict(state: &State) -> Option<String> {
+    if state.pages.is_empty() || state.phase.active() {
+        return None;
+    }
+    let review = &state.overview_model.review;
+    let count =
+        |tier: overview::IssueTier| review.iter().filter(|item| item.tier() == tier).count();
+    let first = count(overview::IssueTier::FixFirst);
+    let next = count(overview::IssueTier::FixNext);
+    let polish = count(overview::IssueTier::Polish);
+    let plural = |n: usize, one: &str, many: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {many}")
+        }
+    };
+    let mut sentence = if first > 0 {
+        let lead = issues::tier_items(review, overview::IssueTier::FixFirst)
+            .first()
+            .map(|item| item.title.to_lowercase())
+            .unwrap_or_default();
+        let mut text = format!(
+            "{} to fix first, starting with: {lead}.",
+            plural(first, "problem", "problems")
+        );
+        if next + polish > 0 {
+            text.push_str(&format!(
+                " Then {} more to fix and {} to polish.",
+                next,
+                plural(polish, "item", "items")
+            ));
+        }
+        text
+    } else if next > 0 {
+        format!(
+            "No errors or indexing blocks found. {} to fix next and {} to polish.",
+            plural(next, "issue", "issues"),
+            plural(polish, "item", "items")
+        )
+    } else if polish > 0 {
+        format!(
+            "No errors or missing page signals found. {} to polish.",
+            plural(polish, "item", "items")
+        )
+    } else {
+        "No confirmed findings in the checks that completed.".to_string()
+    };
+    let site_wide = review.iter().filter(|item| item.site_wide()).count();
+    if site_wide > 0 {
+        sentence.push_str(&format!(
+            " {} {} site-wide, so one template change could clear most of it.",
+            site_wide,
+            if site_wide == 1 { "looks" } else { "look" }
+        ));
+    }
+    if !state.overview_model.coverage.is_empty() {
+        sentence.push_str(&format!(
+            " This covers the {} pages checked; Coverage lists what was not.",
+            state.counts.pages
+        ));
+    }
+    Some(sentence)
 }
 
 fn overview_run_facts(state: &State) -> String {
@@ -8352,7 +8482,7 @@ fn overview_review(k: &Kit, state: &State) -> El {
         .gap(10.0)
         .pt(16.0)
         .pb(16.0)
-        .child(overview_section_header(k, "Review", None));
+        .child(overview_section_header(k, "Start here", None));
     if state.pages.is_empty() {
         section = section.child(
             text(if state.phase.active() {
@@ -8392,25 +8522,32 @@ fn overview_review(k: &Kit, state: &State) -> El {
                 .key("overview-no-findings"),
         );
     } else {
-        for (index, item) in model.review.iter().take(3).enumerate() {
+        // Same order as Issues: groups first, site-wide findings first within a group.
+        let ordered = issues::display_order(&model.review);
+        for (index, item) in ordered.iter().take(3).enumerate() {
             section = section.child(overview_review_item(k, item, index));
         }
-        let total = model.review.len();
-        section = section.child(
-            row().pl(6.0).child(
-                Button::new(if model.hidden_review > 0 {
-                    format!("See all {total} issues and how to fix them")
-                } else {
-                    "See how to fix these".to_string()
-                })
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .help("Open Issues: every finding with why it matters, how to fix it and the affected URLs")
-                .on_press(|state: &mut State| issues::open_issue(state, None))
-                .build(k)
-                .key("overview-more-findings"),
-            ),
-        );
+        if ordered.len() > 3 {
+            let rest = &ordered[3..];
+            let mut parts = Vec::new();
+            for tier in overview::IssueTier::ALL {
+                let n = rest.iter().filter(|item| item.tier() == tier).count();
+                if n > 0 {
+                    parts.push(format!("{n} {}", tier.label().to_lowercase()));
+                }
+            }
+            section = section.child(
+                row().pl(6.0).child(
+                    Button::new(format!("+{} more · {}", rest.len(), parts.join(" · ")))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help("Open Issues: every finding with why it matters, how to fix it and the affected URLs")
+                        .on_press(|state: &mut State| issues::open_issue(state, None))
+                        .build(k)
+                        .key("overview-more-findings"),
+                ),
+            );
+        }
     }
     section
 }
@@ -8475,6 +8612,30 @@ fn overview_review_item(k: &Kit, item: &ReviewCandidate, index: usize) -> El {
             .max_w(620.0)
             .pl(14.0),
     );
+    let first_step = if item.site_wide() {
+        Some(format!(
+            "Site-wide: {} of {} pages, so check the shared template first.",
+            item.affected,
+            item.eligible.unwrap_or(item.affected)
+        ))
+    } else {
+        item.kind
+            .fix()
+            .first()
+            .map(|step| format!("First step: {step}"))
+    };
+    if let Some(step) = first_step {
+        item_block = item_block.child(
+            text(step)
+                .font(k.ty.text_small)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full()
+                .max_w(620.0)
+                .pl(14.0)
+                .key(format!("overview-review-step-{index}")),
+        );
+    }
     item_block
 }
 
@@ -8770,6 +8931,10 @@ fn overview_check_row(k: &Kit, row: &CheckRow) -> El {
     let mono = k.ty.mono;
     let muted = k.c.text_muted;
     let item_font = k.ty.text_small;
+    let fraction = (row.affected > 0 && row.eligible >= row.affected)
+        .then(|| row.affected as f32 / row.eligible as f32);
+    let track = k.c.border_weak;
+    let fill = k.c.warning.fg;
     Button::new(label_for_button)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -8785,6 +8950,7 @@ fn overview_check_row(k: &Kit, row: &CheckRow) -> El {
                 count_color,
                 mono,
                 muted,
+                Some(check_meter(fraction, track, fill)),
             )
         })
         .help(row.group.help())
@@ -8810,6 +8976,10 @@ fn overview_optional_row(k: &Kit, optional: &OptionalRow) -> El {
     let mono = k.ty.mono;
     let muted = k.c.text_muted;
     let item_font = k.ty.text_small;
+    let fraction = (optional.affected > 0 && optional.eligible >= optional.affected)
+        .then(|| optional.affected as f32 / optional.eligible as f32);
+    let track = k.c.border_weak;
+    let fill = k.c.warning.fg;
     let line = move |ink: Color| {
         overview_check_line(
             item_font,
@@ -8822,6 +8992,7 @@ fn overview_optional_row(k: &Kit, optional: &OptionalRow) -> El {
             count_color,
             mono,
             muted,
+            Some(check_meter(fraction, track, fill)),
         )
     };
     match target {
@@ -8843,6 +9014,30 @@ fn overview_optional_row(k: &Kit, optional: &OptionalRow) -> El {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A 64px hairline meter for one check: the affected share of its eligible pages. It shows a
+/// measured proportion, never a score, and stays empty when nothing is affected.
+fn check_meter(fraction: Option<f32>, track: Color, fill: Color) -> El {
+    let Some(fraction) = fraction.filter(|fraction| *fraction > 0.0) else {
+        // Nothing affected: keep the column aligned but draw no track.
+        return el().w(64.0).h(3.0).a11y_hidden();
+    };
+    let fraction = fraction.clamp(0.0, 1.0);
+    // A tiny share still shows a visible sliver.
+    let shown = if fraction > 0.0 {
+        fraction.max(0.04)
+    } else {
+        0.0
+    };
+    row()
+        .w(64.0)
+        .h(3.0)
+        .fill(track)
+        .child(el().h_full().w_frac(shown).fill(fill))
+        .child(el().grow(1.0))
+        .a11y_hidden()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn overview_check_line(
     font: TextStyle,
     ink: Color,
@@ -8854,6 +9049,7 @@ fn overview_check_line(
     count_color: Color,
     mono: TextStyle,
     muted: Color,
+    meter: Option<El>,
 ) -> El {
     row()
         .w_full()
@@ -8883,6 +9079,7 @@ fn overview_check_line(
                 .w(140.0)
                 .align(Align::End),
         )
+        .children(meter)
         .child(
             text(status.to_string())
                 .font(mono)
@@ -8973,12 +9170,40 @@ fn overview_actions(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
                 }),
         )
         .build(k, layer);
+    let issue_count = state.overview_model.review.len();
     row()
         .w_full()
         .gap(8.0)
         .center_y()
-        .pt(0.0)
+        .pt(4.0)
         .pb(12.0)
+        .children((issue_count > 0).then(|| {
+            Button::new(format!(
+                "See {} {}",
+                if issue_count == 1 { "the" } else { "all" },
+                if issue_count == 1 {
+                    "issue".to_string()
+                } else {
+                    format!("{issue_count} issues")
+                }
+            ))
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .help("Every finding with why it matters, how to fix it and the affected URLs")
+            .on_press(|state: &mut State| issues::open_issue(state, None))
+            .build(k)
+            .key("overview-see-issues")
+        }))
+        .child(
+            Button::new("Share report")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .disabled(export_busy || !report::report_available(state))
+                .help("Save issues, fixes and coverage as one HTML file anyone can open")
+                .on_press_tx(report::export_report)
+                .build(k)
+                .key("overview-share-report"),
+        )
         .child(
             Button::new("Open URL table")
                 .variant(ButtonVariant::Ghost)
@@ -19971,6 +20196,11 @@ mod tests {
         let mut rt = test_runtime(init());
         rt.frame(0.016);
         assert!(rt.find("overview-welcome").is_some());
+        assert!(
+            rt.state.url.text.is_empty(),
+            "the address starts empty, with a hint"
+        );
+        assert!(rt.find("overview-welcome-step-3").is_some());
         assert!(rt.find("url").is_some() || rt.find("crawl").is_some());
         assert!(
             rt.find("depth-limit").is_none(),
@@ -19985,6 +20215,15 @@ mod tests {
         state.depth_limit.replace_text("99");
         start_crawl(&mut state);
         assert!(!state.field_errors.depth.is_empty());
+        assert!(
+            state.crawl_options_open,
+            "the panel opens even while the empty URL takes focus"
+        );
+
+        let mut state = init();
+        state.url.replace_text("example.com");
+        state.depth_limit.replace_text("99");
+        start_crawl(&mut state);
         assert!(state.crawl_options_open, "the invalid depth field is shown");
         assert!(state.depth_limit.focused);
     }
