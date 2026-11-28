@@ -141,6 +141,9 @@ pub enum InspectionCoverage {
     Complete,
     Limited,
     Cancelled,
+    /// The server answered with a non-HTML or non-200 response: there is no HTML document that
+    /// could carry JSON-LD, so the page is outside this check rather than an unfinished one.
+    NotApplicable,
 }
 
 impl InspectionCoverage {
@@ -150,6 +153,7 @@ impl InspectionCoverage {
             Self::Complete => "Complete",
             Self::Limited => "Limited",
             Self::Cancelled => "Cancelled",
+            Self::NotApplicable => "Not applicable",
         }
     }
 }
@@ -376,6 +380,23 @@ impl PageReport {
         }
     }
 
+    /// A completed non-HTML or non-200 response. No HTML document exists to inspect, so this is
+    /// neither an incomplete check nor an observation that the page has no JSON-LD.
+    pub fn not_applicable(stage: EvidenceStage) -> Self {
+        Self {
+            stage,
+            capture_reason: Arc::from("No HTML document: non-HTML or non-200 response"),
+            inspection: InspectionCoverage::NotApplicable,
+            inspection_reason: Arc::from("Not applicable to this response"),
+            ..Self::default()
+        }
+    }
+
+    /// True when the response carried no HTML document to inspect.
+    pub fn is_not_applicable(&self) -> bool {
+        self.inspection == InspectionCoverage::NotApplicable
+    }
+
     /// A completed selected capture whose DOM scan found no matching JSON-LD scripts. Used by
     /// sample fixtures and by callers that already know the capture is complete.
     pub fn empty_complete(stage: EvidenceStage) -> Self {
@@ -418,6 +439,9 @@ impl PageReport {
     }
 
     pub fn is_incomplete(&self) -> bool {
+        if self.is_not_applicable() {
+            return false;
+        }
         self.capture != CaptureCompleteness::Complete
             || self.inspection == InspectionCoverage::Limited
             || self.inspection == InspectionCoverage::Cancelled

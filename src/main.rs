@@ -47,6 +47,7 @@ use rune_kit::{
 };
 use scraper::Html;
 
+mod issues;
 mod overview;
 mod theme;
 
@@ -64,6 +65,8 @@ static TOAD_MARK: Icon = Icon {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Overview,
+    /// Every ranked finding with why it matters, how to fix it and the affected URLs.
+    Issues,
     Internal,
     Titles,
     Meta,
@@ -1419,6 +1422,10 @@ struct State {
     overview: OverviewCounts,
     /// Ranked review, check status and coverage facts, rebuilt with the throttled count refresh.
     overview_model: OverviewModel,
+    /// The finding shown in the Issues detail pane; falls back to the top-ranked one.
+    issue_selected: Option<overview::ReviewKind>,
+    /// How many affected URLs the Issues detail lists before "Show more".
+    issue_url_limit: usize,
     overview_all_checks_open: bool,
     overview_optional_open: bool,
     export_menu_open: bool,
@@ -1620,6 +1627,8 @@ fn init() -> State {
         view_counts: ViewCounts::default(),
         overview: OverviewCounts::default(),
         overview_model: OverviewModel::default(),
+        issue_selected: None,
+        issue_url_limit: issues::ISSUES_URL_STEP,
         overview_all_checks_open: true,
         overview_optional_open: false,
         export_menu_open: false,
@@ -1718,9 +1727,50 @@ fn setup(state: &mut State, waker: Waker) {
     update::install::cleanup_stale();
 }
 
+/// The per-check URL tables opened from Issues. They are not in the tab strip.
+fn check_table_tab(tab: Tab) -> bool {
+    matches!(
+        tab,
+        Tab::Titles | Tab::Meta | Tab::H1 | Tab::Response | Tab::Canonical | Tab::Images
+    )
+}
+
+/// The way back from a per-check table to the guided Issues list.
+fn check_table_breadcrumb(k: &Kit, state: &State) -> El {
+    let muted = k.c.text_muted;
+    let glyph = k.glyph.triangle_right;
+    row()
+        .w_full()
+        .px(GUTTER - 8.0)
+        .pt(6.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            Button::new("All issues")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Back to every finding with why it matters and how to fix it")
+                .on_press(|state: &mut State| issues::open_issue(state, None))
+                .build(k)
+                .key("breadcrumb-issues"),
+        )
+        .child(icon(glyph, 10.0).color(muted))
+        .child(
+            text(tab_title(state.tab))
+                .font(k.ty.text_small_medium)
+                .color(k.c.text_base)
+                .key("breadcrumb-current"),
+        )
+}
+
+/// Overview and Issues summarize the crawl; neither is a URL table with its own search or rows.
+fn summary_tab(tab: Tab) -> bool {
+    matches!(tab, Tab::Overview | Tab::Issues)
+}
+
 fn view_slot(tab: Tab, sitemap_view: SitemapView) -> usize {
     match tab {
-        Tab::Overview => 0,
+        Tab::Overview | Tab::Issues => 0,
         Tab::Internal => 1,
         Tab::Titles => 2,
         Tab::Meta => 3,
@@ -3110,7 +3160,7 @@ fn assessment_has_known_finding(assessment: &Assessment) -> bool {
 /// incomplete. Completed content claims remain gated by `content_issue`.
 fn page_has_finding(tab: Tab, page: &Page, audit: &Audit) -> bool {
     match tab {
-        Tab::Overview => false,
+        Tab::Overview | Tab::Issues => false,
         Tab::Internal => assessment_has_known_finding(&page.indexability),
         Tab::Titles => content_issue(page, audit, ContentCheck::Title),
         Tab::Meta => content_issue(page, audit, ContentCheck::Meta),
@@ -3268,7 +3318,7 @@ fn visible_id(state: &State, row: usize) -> Option<String> {
 /// Keep the selected row inside the visible set, choosing the first visible row when the old
 /// selection was filtered out and clearing it when nothing is visible.
 fn sync_selection(state: &mut State) {
-    if state.tab == Tab::Overview {
+    if summary_tab(state.tab) {
         return;
     }
     if state.tab == Tab::Coverage {
@@ -3524,8 +3574,8 @@ fn refresh_visible_inner(state: &mut State, force: bool) {
         refresh_link_visible_inner(state, force);
         return;
     }
-    if state.tab == Tab::Overview {
-        // Overview is a summary, not a URL table. The dedicated tables keep their own filters,
+    if summary_tab(state.tab) {
+        // Overview and Issues are summaries, not URL tables. The dedicated tables keep their own filters,
         // searches and selections until a person explicitly opens one.
         return;
     }
@@ -5691,7 +5741,7 @@ fn sort_pages(state: &mut State) {
         refresh_list_visible_forced(state);
         return;
     }
-    if matches!(state.tab, Tab::Overview | Tab::Sitemaps)
+    if matches!(state.tab, Tab::Overview | Tab::Issues | Tab::Sitemaps)
         || (state.tab == Tab::Links && state.links_view == LinksView::Evidence)
     {
         sort_sitemap(state);
@@ -5949,7 +5999,7 @@ fn selected_link(state: &State) -> Option<&LinkOccurrence> {
 
 fn issue_for(tab: Tab, page: &Page, audit: &Audit) -> String {
     match tab {
-        Tab::Overview => String::new(),
+        Tab::Overview | Tab::Issues => String::new(),
         Tab::Internal => page.indexability.reason_text(),
         Tab::Titles => title_issue(page, audit),
         Tab::Meta => meta_issue(page, audit),
@@ -5975,6 +6025,7 @@ fn issue_for(tab: Tab, page: &Page, audit: &Audit) -> String {
 fn tab_key(tab: Tab) -> &'static str {
     match tab {
         Tab::Overview => "tab-overview",
+        Tab::Issues => "tab-issues",
         Tab::Internal => "tab-internal",
         Tab::Titles => "tab-titles",
         Tab::Meta => "tab-meta",
@@ -5991,6 +6042,7 @@ fn tab_key(tab: Tab) -> &'static str {
 fn tab_help(tab: Tab, counts: &Counts, sitemap: &SitemapReport) -> String {
     match tab {
         Tab::Overview => "Ranked findings and coverage for this crawl".into(),
+        Tab::Issues => "Every finding, with why it matters and how to fix it".into(),
         Tab::Internal => format!("{} crawled URLs", counts.pages),
         Tab::Titles => format!(
             "{} URLs with a title finding · {} crawled URLs",
@@ -6032,6 +6084,7 @@ fn tab_help(tab: Tab, counts: &Counts, sitemap: &SitemapReport) -> String {
 fn tab_short(tab: Tab) -> &'static str {
     match tab {
         Tab::Overview => "Overview",
+        Tab::Issues => "Issues",
         Tab::Internal => "Internal",
         Tab::Titles => "Titles",
         Tab::Meta => "Meta",
@@ -6048,6 +6101,7 @@ fn tab_short(tab: Tab) -> &'static str {
 fn tab_title(tab: Tab) -> &'static str {
     match tab {
         Tab::Overview => "Overview",
+        Tab::Issues => "Issues",
         Tab::Internal => "Internal URLs",
         Tab::Titles => "Page titles",
         Tab::Meta => "Meta descriptions",
@@ -6131,12 +6185,17 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         app = app.child(banner);
     }
     let mut layer = Vec::new();
-    if state.tab == Tab::Overview {
+    if state.tab == Tab::Issues {
+        app = app.child(issues::issues_view(&k, state));
+    } else if state.tab == Tab::Overview {
         app = app.child(overview_view(&k, state, &mut layer));
         if state.inventory_scope_open {
             app = app.child(inventory_scope_bar(&k, state));
         }
     } else {
+        if check_table_tab(state.tab) {
+            app = app.child(check_table_breadcrumb(&k, state));
+        }
         if state.tab == Tab::Coverage {
             app = app.child(coverage_summary(&k, state));
         }
@@ -6198,7 +6257,7 @@ fn focus_site_url(state: &mut State, tx: &mut Tx) {
 }
 
 fn focus_search_state(state: &mut State) -> bool {
-    if state.tab == Tab::Overview {
+    if summary_tab(state.tab) {
         if state.pages.is_empty() {
             return false;
         }
@@ -6351,15 +6410,12 @@ fn vrule(k: &Kit) -> El {
 
 fn topbar(k: &Kit, state: &State, counts: &Counts, inset: f32) -> El {
     let tabs = row().gap(2.0).center_y().children(
+        // The per-check tables (Titles, Meta, H1, Response, Canonical, Images) are reached from
+        // Issues and Overview, not from the strip; while one is open, Issues stays selected.
         [
             Tab::Overview,
+            Tab::Issues,
             Tab::Internal,
-            Tab::Titles,
-            Tab::Meta,
-            Tab::H1,
-            Tab::Response,
-            Tab::Canonical,
-            Tab::Images,
             Tab::Links,
             Tab::Sitemaps,
             Tab::Coverage,
@@ -7775,8 +7831,22 @@ fn crawl_button(k: &Kit, state: &State) -> El {
     }
 }
 
+/// A person choosing a tab: restore that view's own sort and refresh its visible rows.
+fn select_tab(state: &mut State, tab: Tab) {
+    let was_structured = structured_view_active(state);
+    state.tab = tab;
+    if was_structured && !structured_view_active(state) {
+        cancel_structured_refresh(state);
+    }
+    state.relation_pages = RelationPages::default();
+    state.selection_epoch = state.selection_epoch.wrapping_add(1);
+    let (column, dir) = state.view().sort.clone();
+    state.table.set_sort(column, dir);
+    refresh_visible_forced(state);
+}
+
 fn tab_button(k: &Kit, state: &State, tab: Tab, counts: &Counts) -> El {
-    let selected = state.tab == tab;
+    let selected = state.tab == tab || (tab == Tab::Issues && check_table_tab(state.tab));
     let label_ink = if selected {
         k.c.text_base
     } else {
@@ -7798,18 +7868,7 @@ fn tab_button(k: &Kit, state: &State, tab: Tab, counts: &Counts) -> El {
                 .color(label_ink)
                 .text_case(TextCase::Uppercase)
         })
-        .on_press(move |state: &mut State| {
-            let was_structured = structured_view_active(state);
-            state.tab = tab;
-            if was_structured && !structured_view_active(state) {
-                cancel_structured_refresh(state);
-            }
-            state.relation_pages = RelationPages::default();
-            state.selection_epoch = state.selection_epoch.wrapping_add(1);
-            let (column, dir) = state.view().sort.clone();
-            state.table.set_sort(column, dir);
-            refresh_visible_forced(state);
-        })
+        .on_press(move |state: &mut State| select_tab(state, tab))
         .help(tab_help(tab, counts, &state.sitemap))
         .build(k)
         .key(tab_key(tab))
@@ -8058,22 +8117,22 @@ fn overview_review(k: &Kit, state: &State) -> El {
         for (index, item) in model.review.iter().take(3).enumerate() {
             section = section.child(overview_review_item(k, item, index));
         }
-        if model.hidden_review > 0 {
-            section = section.child(
-                text(format!(
-                    "{} more {} reflected in the check counts below.",
-                    model.hidden_review,
-                    if model.hidden_review == 1 {
-                        "finding is"
-                    } else {
-                        "findings are"
-                    }
-                ))
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_faint)
+        let total = model.review.len();
+        section = section.child(
+            row().pl(6.0).child(
+                Button::new(if model.hidden_review > 0 {
+                    format!("See all {total} issues and how to fix them")
+                } else {
+                    "See how to fix these".to_string()
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Open Issues: every finding with why it matters, how to fix it and the affected URLs")
+                .on_press(|state: &mut State| issues::open_issue(state, None))
+                .build(k)
                 .key("overview-more-findings"),
-            );
-        }
+            ),
+        );
     }
     section
 }
@@ -8083,9 +8142,7 @@ fn overview_review_item(k: &Kit, item: &ReviewCandidate, index: usize) -> El {
     let count = item.count_text();
     let why = item.why;
     let sample = item.sample.clone();
-    let target = item.target;
-    let query = item.query;
-    let select_sample = item.sample.clone();
+    let kind = item.kind;
     let label = format!("{title} · {count}");
     let signal = signal_color(k, item.signal);
     let glyph = k.glyph.triangle_right;
@@ -8126,9 +8183,7 @@ fn overview_review_item(k: &Kit, item: &ReviewCandidate, index: usize) -> El {
                     .child(icon(glyph, 12.0).color(muted))
             })
             .help(help)
-            .on_press(move |state: &mut State| {
-                open_review_target(state, target, query, select_sample.as_deref())
-            })
+            .on_press(move |state: &mut State| issues::open_issue(state, Some(kind)))
             .build(k)
             .w_full()
             .key(format!("overview-review-{index}")),
@@ -8423,7 +8478,7 @@ fn mono_style() -> TextStyle {
 
 fn overview_check_row(k: &Kit, row: &CheckRow) -> El {
     let label = row.group.label();
-    let note = row.note;
+    let note = row.note.clone();
     let count = row.count_text();
     let status = check_status_label(row.status);
     let status_color = check_status_color(k, row.status);
@@ -8445,7 +8500,7 @@ fn overview_check_row(k: &Kit, row: &CheckRow) -> El {
                 item_font,
                 ink,
                 label,
-                note,
+                &note,
                 &count,
                 status,
                 status_color,
@@ -12365,6 +12420,7 @@ fn csv_path(mut path: std::path::PathBuf) -> std::path::PathBuf {
 fn tab_slug(tab: Tab) -> &'static str {
     match tab {
         Tab::Overview => "overview",
+        Tab::Issues => "issues",
         Tab::Internal => "internal-urls",
         Tab::Titles => "titles",
         Tab::Meta => "meta-descriptions",
@@ -12426,7 +12482,7 @@ fn link_evidence_row(state: &State, occurrence: &LinkOccurrence) -> Vec<String> 
 
 fn export_headers(tab: Tab) -> &'static [&'static str] {
     match tab {
-        Tab::Overview | Tab::Internal => &[
+        Tab::Overview | Tab::Issues | Tab::Internal => &[
             "ADDRESS",
             "STATUS",
             "INDEXABILITY",
@@ -12543,7 +12599,7 @@ fn export_row(tab: Tab, page: &Page, audit: &Audit) -> Vec<String> {
     };
     let mut row = vec![page.url.clone()];
     match tab {
-        Tab::Overview | Tab::Internal => {
+        Tab::Overview | Tab::Issues | Tab::Internal => {
             row.push(if page.status == 0 {
                 "ERR".into()
             } else {
@@ -13115,7 +13171,7 @@ fn table(k: &Kit, state: &State) -> El {
         state.details_open = true;
     });
     table = match tab {
-        Tab::Overview | Tab::Internal => table
+        Tab::Overview | Tab::Issues | Tab::Internal => table
             .column(
                 TableColumn::new("url", "ADDRESS")
                     .flex(2.4)
@@ -15825,7 +15881,7 @@ fn primary_issue(tab: Tab, page: &Page, audit: &Audit) -> String {
         Tab::Canonical => "No canonical finding".into(),
         Tab::Images => "No missing image alt text".into(),
         Tab::Links => "No broken link observed in this crawl".into(),
-        Tab::Overview | Tab::Internal => page.indexability.label.text().to_string(),
+        Tab::Overview | Tab::Issues | Tab::Internal => page.indexability.label.text().to_string(),
         Tab::Sitemaps | Tab::Coverage => "No issue".into(),
     }
 }
@@ -15865,7 +15921,7 @@ fn inspector_lead(k: &Kit, state: &State, page: &Page) -> El {
         );
     }
     match tab {
-        Tab::Overview | Tab::Internal => {}
+        Tab::Overview | Tab::Issues | Tab::Internal => {}
         Tab::Titles | Tab::Meta => {
             let (label, value) = if tab == Tab::Titles {
                 ("Title", page.title.as_str())
@@ -19254,6 +19310,64 @@ fn scene_pmprompt(state: &mut State) {
     state.crawl_elapsed = Some(started.elapsed());
 }
 
+/// Live crawl of `CALMTOAD_LIVE_URL` with default limits, for end-to-end checks (needs network).
+fn scene_live(state: &mut State) {
+    let seed =
+        std::env::var("CALMTOAD_LIVE_URL").unwrap_or_else(|_| "https://pmprompt.com/".into());
+    state.url.replace_text(&seed);
+    state
+        .pages_limit
+        .replace_text(DEFAULT_MAX_PAGES.to_string());
+    state.depth_limit.replace_text(MAX_DEPTH.to_string());
+    let started = Instant::now();
+    let outcome = crawl::crawl_site(&seed);
+    if std::env::var_os("CALMTOAD_LIVE_DEBUG").is_some() {
+        for page in outcome
+            .pages
+            .iter()
+            .filter(|page| page.structured.is_incomplete())
+        {
+            let s = &page.structured;
+            eprintln!(
+                "structured-incomplete {} status={} capture={:?} inspection={:?} skipped={} types_dropped={} ids_dropped={} diag_dropped={} blocks={:?}",
+                page.url,
+                page.status,
+                s.capture,
+                s.inspection,
+                s.blocks_skipped,
+                s.literal_types_dropped,
+                s.literal_ids_dropped,
+                s.duplicate_diagnostics_dropped,
+                s.blocks
+                    .iter()
+                    .map(|b| format!("{:?}", b.syntax))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    state.max_pages = DEFAULT_MAX_PAGES;
+    set_pages(state, outcome.pages, outcome.message);
+    state.crawl_elapsed = Some(started.elapsed());
+    if std::env::var("CALMTOAD_LIVE_TAB").is_ok_and(|tab| tab == "issues") {
+        refresh_counts(state, true);
+        switch_tab(state, Tab::Issues);
+    }
+}
+
+/// Issues over the serious Overview fixture: homepage error first, then title/meta findings.
+fn scene_issues(state: &mut State) {
+    scene_overview_serious(state);
+    refresh_counts(state, true);
+    switch_tab(state, Tab::Issues);
+}
+
+/// Issues over the nine-page sample, with a duplicate-title finding selected.
+fn scene_issues_sample(state: &mut State) {
+    load_sample(state);
+    refresh_counts(state, true);
+    issues::open_issue(state, Some(overview::ReviewKind::DuplicateTitle));
+}
+
 fn main() {
     if let Some(code) = update::install::apply_from_env() {
         std::process::exit(code);
@@ -19353,6 +19467,9 @@ fn main() {
             ("update-ready", scene_update_ready),
             ("update-failed", scene_update_failed),
             ("pmprompt", scene_pmprompt),
+            ("live", scene_live),
+            ("issues", scene_issues),
+            ("issues-sample", scene_issues_sample),
         ],
         setup: Some(setup),
         poll: Some(poll),
@@ -19426,17 +19543,19 @@ mod tests {
         assert!(rt.find("grid").is_some(), "the results table is present");
         assert_eq!(rt.state.visible.len(), rt.state.pages.len());
 
-        let (x, y) = rt.find("tab-response").expect("response tab");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.016);
+        assert!(
+            rt.find("tab-response").is_none(),
+            "per-check tables are reached from Issues, not the strip"
+        );
+        open_check_tab(&mut rt, Tab::Response);
         assert_eq!(rt.state.tab, Tab::Response);
 
-        let (x, y) = rt.find("tab-titles").expect("titles tab");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.016);
+        open_check_tab(&mut rt, Tab::Titles);
         assert_eq!(rt.state.tab, Tab::Titles);
+        assert!(
+            rt.find("breadcrumb-issues").is_some(),
+            "a per-check table offers the way back to Issues"
+        );
 
         let (x, y) = rt.find("filter-findings").expect("findings filter");
         rt.pointer_down(x, y);
@@ -19644,6 +19763,24 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.016);
+        assert_eq!(
+            rt.state.tab,
+            Tab::Issues,
+            "a review row opens its guided issue"
+        );
+        assert_eq!(
+            rt.state.issue_selected,
+            Some(super::overview::ReviewKind::HomepageError)
+        );
+        assert!(rt.find("issue-fix").is_some(), "the fix steps are shown");
+        assert!(
+            rt.find("issue-url-0").is_some(),
+            "the homepage URL is listed"
+        );
+
+        // Let the newly shown Issues view settle its layout before clicking inside it.
+        rt.frame(0.5);
+        click_key(&mut rt, "issue-open-table");
         assert_eq!(rt.state.tab, Tab::Response);
         assert_eq!(rt.state.view().filter, CheckFilter::Findings);
         assert_eq!(
@@ -19651,6 +19788,12 @@ mod tests {
             Some("https://example.com/")
         );
         assert!(rt.state.details_open, "the evidence drawer opens");
+        click_key(&mut rt, "breadcrumb-issues");
+        assert_eq!(
+            rt.state.tab,
+            Tab::Issues,
+            "the breadcrumb returns to Issues"
+        );
     }
 
     #[test]
@@ -21304,13 +21447,8 @@ mod tests {
         rt.frame(0.016);
         for tab in [
             Tab::Overview,
+            Tab::Issues,
             Tab::Internal,
-            Tab::Titles,
-            Tab::Meta,
-            Tab::H1,
-            Tab::Response,
-            Tab::Canonical,
-            Tab::Images,
             Tab::Links,
             Tab::Sitemaps,
         ] {
@@ -22657,6 +22795,17 @@ mod tests {
         );
     }
 
+    /// Open a per-check table the way Issues and Overview do; those tables have no strip button.
+    fn open_check_tab(rt: &mut Runtime<State>, tab: Tab) {
+        assert!(check_table_tab(tab));
+        select_tab(&mut rt.state, tab);
+        // State changed outside an input event, so ask the runtime to re-run the view.
+        rt.invalidate();
+        rt.frame(0.016);
+        // The breadcrumb row shifts the table down; settle before the next click lands.
+        rt.frame(0.5);
+    }
+
     fn click_key(rt: &mut Runtime<State>, key: &str) {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
         rt.pointer_down(x, y);
@@ -22775,10 +22924,10 @@ mod tests {
         click_key(&mut rt, "header/len");
         let expected_titles_sort = rt.state.view().sort.clone();
         let titles_rows = visible_ids(&rt.state);
-        click_key(&mut rt, "tab-meta");
+        open_check_tab(&mut rt, Tab::Meta);
         click_key(&mut rt, "header/issue");
         assert_eq!(rt.state.view().sort, ("issue".into(), SortDir::Descending));
-        click_key(&mut rt, "tab-titles");
+        open_check_tab(&mut rt, Tab::Titles);
         assert_eq!(rt.state.view().sort, expected_titles_sort);
         assert_eq!(
             rt.state.table.sort(),
@@ -23314,7 +23463,7 @@ mod tests {
             Some("https://example.com/source-30")
         );
 
-        click_key(&mut rt, "tab-titles");
+        open_check_tab(&mut rt, Tab::Titles);
         select_scene_url(&mut rt.state, &hub_url);
         rt.frame(0.016);
         assert!(rt.find("peers-more").is_some());
@@ -23413,7 +23562,7 @@ mod tests {
 
         // The Files noun belongs only to the active Sitemaps Files view.
         assert_eq!(run_view_noun(&rt.state), "files");
-        click_key(&mut rt, "tab-titles");
+        open_check_tab(&mut rt, Tab::Titles);
         assert_eq!(rt.state.tab, Tab::Titles);
         assert_eq!(run_view_noun(&rt.state), "URLs");
         assert_eq!(run_report_reason(&rt.state), reason);
