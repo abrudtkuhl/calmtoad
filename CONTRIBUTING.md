@@ -86,17 +86,23 @@ cargo run -- --scene sample --snap shots/sample.png --size 1180x740 --scale 1 --
 
 The `browser`, `browser-details`, `browser-evidence` (expanded details), and `browser-unavailable` scenes show Browser capture provenance, staged evidence, incomplete renders, and a machine without a usable browser. They need no network or browser.
 
-The workflow scenes are offline. `structured-data-pages` and `structured-data-blocks` show the JSON-LD Pages/Blocks views, findings, literal types, incomplete coverage and the raw block inspector. `filter-empty`, `filter-findings` and `filter-incomplete` cover search/check-state outcomes; `titles-duplicate`, `h1-multiple`, `links-detail`, `response-redirect`, `canonical-detail` and `images-detail` open the contextual inspectors; `run-details`, `invalid-input`, `preparing`, `stopping`, `limited` and `failed` show run/setup state. `update-with-results` and `update-ready-with-results` keep an update strip over a populated table. Render the nine tabs plus Sitemap Files at 880x560 and 1180x740 in both themes, e.g.:
+The workflow scenes are offline. `structured-data-pages` and `structured-data-blocks` show the JSON-LD Pages/Blocks views, findings, literal types, incomplete coverage and the raw block inspector. `filter-empty`, `filter-findings` and `filter-incomplete` cover search/check-state outcomes; `titles-duplicate`, `h1-multiple`, `links-detail`, `response-redirect`, `canonical-detail` and `images-detail` open the contextual inspectors; `run-details`, `invalid-input`, `preparing`, `stopping`, `limited` and `failed` show run/setup state. `update-with-results` and `update-ready-with-results` keep an update strip over a populated table. `issues` and `issues-sample` show the Issues view (a homepage error first; a selected duplicate-title finding). `empty` shows the first-run welcome and `preparing` the live crawl panel. Render the views plus Sitemap Files at 880x560 and 1180x740 in both themes, e.g.:
 
 ```sh
 for size in 880x560 1180x740; do for theme in light dark; do
-  for scene in sample titles meta h1 response canonical images links sitemaps sitemap-files; do
+  for scene in sample issues issues-sample titles meta h1 response canonical images links sitemaps sitemap-files; do
     cargo run -- --scene "$scene" --snap "shots/${scene}-${size}-${theme}.png" --size "$size" --theme "$theme"
   done
 done; done
 ```
 
 Keyboard: `Cmd/Ctrl+F` focuses result search, `Cmd/Ctrl+L` focuses the site URL, and Escape closes the inspector or an open disclosure. Table arrow keys move the visible selection. The `Run` button opens the current run's seed, limits, capture mode and coverage.
+
+The `live` scene crawls any site with default limits (requires network access). `CALMTOAD_LIVE_TAB=issues` opens Issues and `CALMTOAD_LIVE_REPORT=path.html` also writes the shareable report:
+
+```sh
+CALMTOAD_LIVE_URL=https://example.com/ CALMTOAD_LIVE_TAB=issues cargo run -- --scene live --snap shots/live.png --size 1180x740
+```
 
 The `pmprompt` scene runs a live crawl and regenerates the README screenshot (requires network access):
 
