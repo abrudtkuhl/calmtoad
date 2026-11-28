@@ -13,6 +13,21 @@ const ISSUES_LIST_WIDTH: f32 = 360.0;
 /// Affected URLs shown before "Show more"; each step adds the same amount.
 pub(super) const ISSUES_URL_STEP: usize = 25;
 
+/// One group's items in display order: site-wide findings first, since one template change
+/// clears them, then the existing deterministic priority. The sort is stable.
+pub(super) fn tier_items(review: &[ReviewCandidate], tier: IssueTier) -> Vec<&ReviewCandidate> {
+    let mut items: Vec<_> = review.iter().filter(|item| item.tier() == tier).collect();
+    items.sort_by_key(|item| !item.site_wide());
+    items
+}
+
+/// The first item in display order, which the detail pane shows until a person picks one.
+fn first_issue(review: &[ReviewCandidate]) -> Option<&ReviewCandidate> {
+    IssueTier::ALL
+        .into_iter()
+        .find_map(|tier| tier_items(review, tier).into_iter().next())
+}
+
 /// The review item the detail pane shows: the selected kind when it is still present, or the
 /// highest-ranked item.
 pub(super) fn selected_issue(state: &State) -> Option<&ReviewCandidate> {
@@ -20,7 +35,7 @@ pub(super) fn selected_issue(state: &State) -> Option<&ReviewCandidate> {
     state
         .issue_selected
         .and_then(|kind| review.iter().find(|item| item.kind == kind))
-        .or_else(|| review.first())
+        .or_else(|| first_issue(review))
 }
 
 /// Open Issues with one finding selected. Used by Overview's review rows.
@@ -154,7 +169,7 @@ fn issues_list(k: &Kit, state: &State) -> El {
             .key("issues-summary"),
     );
     for tier in IssueTier::ALL {
-        let items: Vec<_> = review.iter().filter(|item| item.tier() == tier).collect();
+        let items = tier_items(review, tier);
         if items.is_empty() {
             continue;
         }

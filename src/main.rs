@@ -2835,6 +2835,8 @@ fn focus_first_error(state: &mut State) {
     } else if !state.field_errors.pages.is_empty() {
         state.pages_limit.focused = true;
     } else if !state.field_errors.depth.is_empty() {
+        // Depth lives in the Options panel; open it so the invalid field is visible.
+        state.crawl_options_open = true;
         state.depth_limit.focused = true;
     }
 }
@@ -6638,12 +6640,11 @@ fn command_bar(k: &Kit, state: &State) -> El {
         .child(url_field(k, state))
         .child(vrule(k))
         .child(pages_field(k, state));
-    if !state.list_mode {
-        bar = bar.child(vrule(k)).child(depth_field(k, state));
-    }
     bar = bar.child(vrule(k)).child(rendering_picker(k, state));
     if !state.list_mode {
-        bar = bar.child(vrule(k)).child(sitemaps_toggle(k, state));
+        // Depth, sitemaps and the optional checks wait behind one Options disclosure; a first
+        // crawl needs only a URL and the Crawl button.
+        bar = bar.child(vrule(k)).child(options_button(k, state));
     }
     bar = bar.child(crawl_button(k, state));
     let mut block = col().w_full().px(GUTTER).pt(12.0).pb(8.0).child(bar);
@@ -6946,7 +6947,7 @@ fn depth_field(k: &Kit, state: &State) -> El {
         .child(
             rune_kit::TextInput::new(&state.depth_limit)
                 .plain()
-                .height(38.0)
+                .height(30.0)
                 .width(Some(36.0))
                 .text_style(k.ty.mono)
                 .label("Depth limit")
@@ -7626,12 +7627,36 @@ fn crawl_options_note(k: &Kit, state: &State) -> El {
     } else {
         "Only links found on crawled pages are followed. robots.txt still applies."
     };
+    let depth = row()
+        .h(32.0)
+        .radius(k.radius.lg)
+        .fill(k.c.bg_base)
+        .border(
+            1.0,
+            if state.field_errors.depth.is_empty() {
+                k.c.border_base
+            } else {
+                k.c.danger.fg
+            },
+        )
+        .clip_rounded(k.radius.lg)
+        .child(depth_field(k, state))
+        .help("How many links away from the start URL to follow (0–10). The start URL is depth 0.");
     col()
         .w_full()
         .px(GUTTER)
-        .pb(6.0)
-        .gap(2.0)
+        .pb(8.0)
+        .gap(4.0)
         .key("crawl-options-note")
+        .child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .pb(4.0)
+                .center_y()
+                .child(depth)
+                .child(sitemaps_checkbox(k, state)),
+        )
         .child(
             text(crawl_option_note_text(state.use_sitemaps))
                 .font(k.ty.text_xsmall)
@@ -7735,40 +7760,74 @@ fn crawl_options_note(k: &Kit, state: &State) -> El {
         )
 }
 
-fn sitemaps_toggle(k: &Kit, state: &State) -> El {
+/// One-line summary of the next run's hidden options, shown on the Options button.
+fn options_summary(state: &State) -> String {
+    let mut parts = vec![
+        if state.use_sitemaps {
+            "Sitemaps".to_string()
+        } else {
+            "Links only".to_string()
+        },
+        format!("depth {}", state.depth_limit.text.trim()),
+    ];
+    if state.check_links {
+        parts.push("link checks".into());
+    }
+    if state.accessibility_checked && state.rendering == RenderMode::Browser {
+        parts.push("accessibility".into());
+    }
+    parts.join(" · ")
+}
+
+fn options_button(k: &Kit, state: &State) -> El {
     let glyph = if state.crawl_options_open {
         k.glyph.triangle_down
     } else {
         k.glyph.triangle_right
     };
-    row()
-        .h_full()
-        .px(8.0)
-        .gap(2.0)
-        .center_y()
-        .child(
-            Checkbox::new(state.use_sitemaps)
-                .label("Use sitemap URLs")
-                .disabled(state.phase.active())
-                .on_toggle(|state: &mut State| state.use_sitemaps ^= true)
-                .build(k)
-                .help("Listed URLs enter at depth 0 and share the page limit; robots.txt still applies.")
-                .key("use-sitemaps"),
-        )
-        .child(
-            IconButton::new(glyph)
-                .variant(IconButtonVariant::GhostMuted)
-                .label("Sitemap option details")
-                .help(if state.crawl_options_open {
-                    "Hide the sitemap option explanation"
-                } else {
-                    "Explain what Use sitemap URLs does"
-                })
-                .expanded(state.crawl_options_open)
-                .on_press(|state: &mut State| state.crawl_options_open ^= true)
-                .build(k)
-                .key("sitemap-options"),
-        )
+    let summary = options_summary(state);
+    let muted = k.c.text_muted;
+    let label_font = k.ty.ui_medium;
+    let mono = k.ty.mono;
+    let invalid = !state.field_errors.depth.is_empty();
+    let danger = k.c.danger.fg;
+    row().h_full().px(4.0).center_y().child(
+        Button::new(format!("Options: {summary}"))
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Regular)
+            .label_with(move |_, ink| {
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(text("Options").font(label_font).color(ink))
+                    .child(
+                        text(summary.clone())
+                            .font(mono)
+                            .color(if invalid { danger } else { muted })
+                            .truncate()
+                            .max_w(190.0),
+                    )
+                    .child(icon(glyph, 10.0).color(muted))
+            })
+            .help(if state.crawl_options_open {
+                "Hide crawl options"
+            } else {
+                "Depth, sitemap URLs, link checks, accessibility and custom extraction"
+            })
+            .on_press(|state: &mut State| state.crawl_options_open ^= true)
+            .build(k)
+            .key("sitemap-options"),
+    )
+}
+
+fn sitemaps_checkbox(k: &Kit, state: &State) -> El {
+    Checkbox::new(state.use_sitemaps)
+        .label("Use sitemap URLs")
+        .disabled(state.phase.active())
+        .on_toggle(|state: &mut State| state.use_sitemaps ^= true)
+        .build(k)
+        .help("Listed URLs enter at depth 0 and share the page limit; robots.txt still applies.")
+        .key("use-sitemaps")
 }
 
 fn crawl_button(k: &Kit, state: &State) -> El {
@@ -7934,17 +7993,27 @@ fn overview_view(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
         .max_w(overview_width())
         .gap(0.0)
         .child(overview_heading(k, state));
+    if state.run.is_none() && !overview_setup_failed(state) {
+        composition = composition.child(overview_welcome(k, state));
+    }
+    if state.run.is_some() && state.phase.active() {
+        composition = composition.child(overview_live(k, state));
+    }
     if state.run.is_some() {
         if !state.pages.is_empty() {
             composition = composition.child(overview_actions(k, state, layer));
         }
-        composition = composition
-            .child(overview_hairline(k))
-            .child(overview_review(k, state))
-            .child(overview_hairline(k))
-            .child(overview_coverage(k, state))
-            .child(overview_hairline(k))
-            .child(overview_all_checks(k, state));
+        // Until the first page lands, the live panel says everything there is to say.
+        let preparing = state.phase.active() && state.pages.is_empty();
+        if !preparing {
+            composition = composition
+                .child(overview_hairline(k))
+                .child(overview_review(k, state))
+                .child(overview_hairline(k))
+                .child(overview_coverage(k, state))
+                .child(overview_hairline(k))
+                .child(overview_all_checks(k, state));
+        }
     }
     let body = col()
         .w_full()
@@ -7965,41 +8034,196 @@ fn overview_view(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
         .child(el().w_full().h(1.0).fill(k.c.border_weak).a11y_hidden())
 }
 
+/// A setup failure before any run (for example, no usable browser) replaces the welcome.
+fn overview_setup_failed(state: &State) -> bool {
+    matches!(state.phase, RunPhase::Failed | RunPhase::Blocked)
+        && !state.message.starts_with("Ready")
+}
+
+/// What a first-time person needs before their first crawl: what to do, and what gets checked.
+fn overview_welcome(k: &Kit, state: &State) -> El {
+    const CHECKS: [(&str, &str); 8] = [
+        (
+            "Broken pages",
+            "Server and client errors, failed fetches, redirects",
+        ),
+        ("Titles", "Missing, duplicate, too long or too short"),
+        (
+            "Meta descriptions",
+            "Missing, duplicate, too long or too short",
+        ),
+        ("Headings", "Missing, multiple or duplicate H1s"),
+        ("Indexing", "noindex and canonical tags"),
+        ("Links", "Broken internal links and inbound counts"),
+        ("Images", "Missing alt text"),
+        ("Sitemaps", "Listed URLs the crawl did or did not reach"),
+    ];
+    let mut grid = col().w_full().gap(8.0).pt(4.0);
+    for pair in CHECKS.chunks(2) {
+        let mut line = row().w_full().gap(24.0);
+        for (name, detail) in pair {
+            line = line.child(
+                col()
+                    .w(380.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(*name)
+                            .font(k.ty.text_small_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        text(*detail)
+                            .font(k.ty.text_xsmall)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .w_full(),
+                    ),
+            );
+        }
+        grid = grid.child(line);
+    }
+    col()
+        .w_full()
+        .gap(14.0)
+        .pt(10.0)
+        .key("overview-welcome")
+        .child(
+            text(format!(
+                "Paste a site's address above and press Crawl. Calm Toad reads up to {} pages, then lists what to fix first, why it matters and how to fix it.",
+                state.pages_limit.text.trim()
+            ))
+            .font(k.ty.body)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
+            .max_w(620.0),
+        )
+        .child(overview_hairline(k))
+        .child(micro(k, "What gets checked"))
+        .child(grid)
+        .child(overview_hairline(k))
+        .child(
+            text("Press Return in the address field to start. Options holds depth, sitemap URLs, link checks, accessibility and custom extraction.")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        )
+}
+
+/// Live progress while a crawl runs: how far along it is, how fast, and what it has found.
+fn overview_live(k: &Kit, state: &State) -> El {
+    let checked = state.pages.len();
+    let limit = state.max_pages.max(1);
+    let fraction = (checked as f32 / limit as f32).clamp(0.0, 1.0);
+    let elapsed = state.crawl_started.map(|started| started.elapsed());
+    let rate = elapsed
+        .map(|elapsed| elapsed.as_secs_f32())
+        .filter(|secs| *secs >= 0.5 && checked > 0)
+        .map(|secs| checked as f32 / secs);
+    let mut facts = format!("{checked} of {limit} pages checked");
+    if let Some(rate) = rate {
+        facts.push_str(&format!(" · {rate:.1} pages/s"));
+    }
+    let issues = state.overview_model.review.len();
+    let latest = state
+        .pages
+        .last()
+        .map(|page| page.url.clone())
+        .unwrap_or_else(|| "Reading robots.txt and sitemaps…".into());
+    let mut panel = col()
+        .w_full()
+        .gap(8.0)
+        .pt(8.0)
+        .pb(12.0)
+        .key("overview-live")
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text(if state.phase == RunPhase::Stopping {
+                        "Stopping…"
+                    } else {
+                        "Crawling"
+                    })
+                    .font(overview_section_style())
+                    .color(k.c.text_base),
+                )
+                .child(
+                    text(facts)
+                        .font(k.ty.mono)
+                        .color(k.c.text_muted)
+                        .grow(1.0)
+                        .truncate()
+                        .key("overview-live-facts"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(4.0)
+                .radius(2.0)
+                .fill(k.c.border_weak)
+                .clip_rounded(2.0)
+                .child(el().h_full().w_frac(fraction).fill(k.c.text_base))
+                .child(el().grow(1.0))
+                .a11y_hidden(),
+        )
+        .child(
+            text(latest)
+                .font(k.ty.mono)
+                .color(k.c.text_faint)
+                .truncate()
+                .w_full()
+                .min_w(0.0)
+                .key("overview-live-latest"),
+        );
+    if issues > 0 {
+        panel = panel.child(
+            row().child(
+                Button::new(format!(
+                    "{issues} {} so far — see them",
+                    if issues == 1 { "issue" } else { "issues" }
+                ))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|state: &mut State| issues::open_issue(state, None))
+                .build(k)
+                .key("overview-live-issues"),
+            ),
+        );
+    }
+    panel
+}
+
 fn overview_heading(k: &Kit, state: &State) -> El {
     let Some(run) = &state.run else {
-        let failed_setup = matches!(state.phase, RunPhase::Failed | RunPhase::Blocked)
-            && !state.message.starts_with("Ready");
-        return col()
-            .w_full()
-            .gap(6.0)
-            .pb(8.0)
-            .child(
-                text(if failed_setup {
-                    "Couldn’t start a crawl"
-                } else {
-                    "No crawl yet"
-                })
-                .font(overview_title_style())
-                .color(k.c.text_base)
-                .key("overview-title"),
-            )
-            .child(
-                text(if failed_setup {
-                    state.message.clone()
-                } else {
-                    "Enter a site URL above and start a crawl. Findings and coverage will appear here."
-                        .into()
-                })
-                .font(k.ty.text_small)
-                .color(if failed_setup {
-                    k.c.warning.fg
-                } else {
-                    k.c.text_muted
-                })
-                .wrap()
-                .w_full()
-                .max_w(620.0),
+        let failed_setup = overview_setup_failed(state);
+        let mut heading = col().w_full().gap(6.0).pb(8.0).child(
+            text(if failed_setup {
+                "Couldn’t start a crawl"
+            } else {
+                "Check a website"
+            })
+            .font(overview_title_style())
+            .color(k.c.text_base)
+            .key("overview-title"),
+        );
+        // Before a first run the welcome below explains what to do; a setup failure says why.
+        if failed_setup {
+            heading = heading.child(
+                text(state.message.clone())
+                    .font(k.ty.text_small)
+                    .color(k.c.warning.fg)
+                    .wrap()
+                    .w_full()
+                    .max_w(620.0),
             );
+        }
+        return heading;
     };
     col()
         .w_full()
@@ -19346,8 +19570,19 @@ fn scene_live(state: &mut State) {
         }
     }
     state.max_pages = DEFAULT_MAX_PAGES;
+    let limited = outcome.message.contains("page limit");
     set_pages(state, outcome.pages, outcome.message);
     state.crawl_elapsed = Some(started.elapsed());
+    // Match the streaming worker's terminal state so Coverage reads like a real run: the
+    // blocking crawl finishes sitemap discovery but does not return its report here.
+    state.sitemap.discovery_done = true;
+    state.phase = if limited {
+        RunPhase::Limited
+    } else {
+        RunPhase::Completed
+    };
+    state.counts_dirty = true;
+    refresh_counts(state, true);
     if std::env::var("CALMTOAD_LIVE_TAB").is_ok_and(|tab| tab == "issues") {
         refresh_counts(state, true);
         switch_tab(state, Tab::Issues);
@@ -19661,7 +19896,30 @@ mod tests {
     }
 
     #[test]
-    fn overview_preparing_has_seven_not_run_checks_not_a_blank_disclosure() {
+    fn a_first_launch_welcomes_with_what_gets_checked_and_a_short_crawl_bar() {
+        let mut rt = test_runtime(init());
+        rt.frame(0.016);
+        assert!(rt.find("overview-welcome").is_some());
+        assert!(rt.find("url").is_some() || rt.find("crawl").is_some());
+        assert!(
+            rt.find("depth-limit").is_none(),
+            "depth waits behind Options"
+        );
+        assert_eq!(options_summary(&rt.state), "Sitemaps · depth 3");
+    }
+
+    #[test]
+    fn an_invalid_depth_opens_options_so_the_field_is_visible() {
+        let mut state = init();
+        state.depth_limit.replace_text("99");
+        start_crawl(&mut state);
+        assert!(!state.field_errors.depth.is_empty());
+        assert!(state.crawl_options_open, "the invalid depth field is shown");
+        assert!(state.depth_limit.focused);
+    }
+
+    #[test]
+    fn overview_preparing_shows_live_progress_not_a_wall_of_not_run_checks() {
         let mut state = init();
         scene_preparing(&mut state);
         assert_eq!(state.pages.len(), 0);
@@ -19675,9 +19933,14 @@ mod tests {
         );
         let mut rt = test_runtime(state);
         rt.frame(0.016);
-        assert!(rt.find("overview-all-checks").is_some());
-        assert!(rt.find("overview-response").is_some());
-        assert!(rt.find("overview-no-findings").is_some());
+        assert!(
+            rt.find("overview-live").is_some(),
+            "the live panel explains progress"
+        );
+        assert!(
+            rt.find("overview-all-checks").is_none(),
+            "seven Not run rows wait until the first page lands"
+        );
     }
 
     #[test]
@@ -22806,6 +23069,14 @@ mod tests {
         rt.frame(0.5);
     }
 
+    /// Depth and Use sitemap URLs live behind the Options disclosure.
+    fn open_crawl_options(rt: &mut Runtime<State>) {
+        if !rt.state.crawl_options_open {
+            click_key(rt, "sitemap-options");
+            rt.frame(0.5);
+        }
+    }
+
     fn click_key(rt: &mut Runtime<State>, key: &str) {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
         rt.pointer_down(x, y);
@@ -23554,6 +23825,7 @@ mod tests {
         let mut rt = test_runtime(state);
         rt.frame(0.016);
         // A next-run control change never rewrites the completed run's coverage.
+        open_crawl_options(&mut rt);
         click_key(&mut rt, "use-sitemaps");
         assert!(!rt.state.use_sitemaps);
         assert_eq!(sitemap_coverage_line(&rt.state), coverage);
@@ -23595,13 +23867,13 @@ mod tests {
         load_sample(&mut state);
         let mut rt = test_runtime(state);
         rt.frame(0.016);
-        assert!(rt.find("use-sitemaps").is_some());
         assert!(rt.find("sitemap-options").is_some());
         assert!(
             rt.find("crawl-options-note").is_none(),
             "the explanation is available without a permanent strip"
         );
         click_key(&mut rt, "sitemap-options");
+        rt.frame(0.5);
         assert!(rt.state.crawl_options_open);
         assert!(rt.find("crawl-options-note").is_some());
         click_key(&mut rt, "use-sitemaps");
@@ -24198,6 +24470,11 @@ mod tests {
             },
         );
         rt.frame(0.016);
+        assert!(
+            rt.find("use-sitemaps").is_none(),
+            "the option waits behind Options"
+        );
+        open_crawl_options(&mut rt);
         let (x, y) = rt.find("use-sitemaps").expect("use sitemaps checkbox");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
