@@ -21355,9 +21355,11 @@ mod tests {
         rt.frame(0.016);
         rt.update(|state: &mut State, _| state.export_menu_open = true);
         rt.frame(0.016);
+        // Item 0 is the shareable report, item 1 the URL table CSV, item 2 the inventory.
         assert!(rt.find("overview-export-item0").is_some());
         assert!(rt.find("overview-export-item1").is_some());
-        click_key(&mut rt, "overview-export-item1");
+        assert!(rt.find("overview-export-item2").is_some());
+        click_key(&mut rt, "overview-export-item2");
         assert!(
             rt.state.inventory_scope_open,
             "an active crawl can start a snapshot export"
