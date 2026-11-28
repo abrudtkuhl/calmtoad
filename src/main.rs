@@ -1736,7 +1736,40 @@ fn check_table_tab(tab: Tab) -> bool {
     )
 }
 
-/// The way back from a per-check table to the guided Issues list.
+/// The six per-check tables, in their old strip order.
+const CHECK_TABLES: [Tab; 6] = [
+    Tab::Titles,
+    Tab::Meta,
+    Tab::H1,
+    Tab::Response,
+    Tab::Canonical,
+    Tab::Images,
+];
+
+/// Small buttons that open each per-check table, so every table stays one click away even
+/// when it has no finding to link from. The active table takes the neutral fill.
+fn check_table_links(k: &Kit, state: &State, key_prefix: &'static str) -> El {
+    let mut links = row().gap(2.0).center_y();
+    for tab in CHECK_TABLES {
+        let selected = state.tab == tab;
+        links = links.child(
+            Button::new(tab_short(tab))
+                .variant(if selected {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .help(tab_title(tab))
+                .on_press(move |state: &mut State| select_tab(state, tab))
+                .build(k)
+                .key(format!("{key_prefix}-{}", tab_slug(tab))),
+        );
+    }
+    links
+}
+
+/// The way back from a per-check table to the guided Issues list, with its sibling tables.
 fn check_table_breadcrumb(k: &Kit, state: &State) -> El {
     let muted = k.c.text_muted;
     let glyph = k.glyph.triangle_right;
@@ -1760,8 +1793,12 @@ fn check_table_breadcrumb(k: &Kit, state: &State) -> El {
             text(tab_title(state.tab))
                 .font(k.ty.text_small_medium)
                 .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
                 .key("breadcrumb-current"),
         )
+        .child(check_table_links(k, state, "breadcrumb-table"))
 }
 
 /// Overview and Issues summarize the crawl; neither is a URL table with its own search or rows.
@@ -2904,6 +2941,9 @@ fn start_crawl(state: &mut State) {
     } else {
         Tab::Overview
     };
+    // A new run starts Issues fresh: the old selection may not exist in it.
+    state.issue_selected = None;
+    state.issue_url_limit = issues::ISSUES_URL_STEP;
     let run_sitemaps = state.use_sitemaps && !state.list_mode;
     let run_check_links = state.check_links && !state.list_mode;
     state.run = Some(RunContext {
@@ -7934,8 +7974,10 @@ fn tab_button(k: &Kit, state: &State, tab: Tab, counts: &Counts) -> El {
         .key(tab_key(tab))
 }
 
-fn progress_line(k: &Kit, state: &State) -> El {
-    let fraction = if state.list_mode && !state.list_coverage.is_empty() {
+/// Finished and total units for the running crawl: submitted rows in URL-list mode, pages
+/// against the page limit otherwise.
+fn crawl_progress(state: &State) -> (usize, usize) {
+    if state.list_mode && !state.list_coverage.is_empty() {
         let finished = state
             .list_coverage
             .iter()
@@ -7951,11 +7993,15 @@ fn progress_line(k: &Kit, state: &State) -> El {
                 )
             })
             .count();
-        finished as f32 / state.list_coverage.len() as f32
+        (finished, state.list_coverage.len())
     } else {
-        state.pages.len() as f32 / state.max_pages.max(1) as f32
+        (state.pages.len(), state.max_pages.max(1))
     }
-    .clamp(0.0, 1.0);
+}
+
+fn progress_line(k: &Kit, state: &State) -> El {
+    let (done, total) = crawl_progress(state);
+    let fraction = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
     row()
         .w_full()
         .h(2.0)
@@ -8090,10 +8136,17 @@ fn overview_welcome(k: &Kit, state: &State) -> El {
         .pt(10.0)
         .key("overview-welcome")
         .child(
-            text(format!(
-                "Paste a site's address above and press Crawl. Calm Toad reads up to {} pages, then lists what to fix first, why it matters and how to fix it.",
-                state.pages_limit.text.trim()
-            ))
+            text(if state.list_mode {
+                format!(
+                    "Paste or load a list of URLs above, preview it, then press Crawl. Calm Toad checks up to {} of them, then lists what to fix first, why it matters and how to fix it.",
+                    state.pages_limit.text.trim()
+                )
+            } else {
+                format!(
+                    "Paste a site's address above and press Crawl. Calm Toad reads up to {} pages, then lists what to fix first, why it matters and how to fix it.",
+                    state.pages_limit.text.trim()
+                )
+            })
             .font(k.ty.body)
             .color(k.c.text_muted)
             .wrap()
@@ -8105,7 +8158,7 @@ fn overview_welcome(k: &Kit, state: &State) -> El {
         .child(grid)
         .child(overview_hairline(k))
         .child(
-            text("Press Return in the address field to start. Options holds depth, sitemap URLs, link checks, accessibility and custom extraction.")
+            text("Depth, sitemap URLs, link checks, accessibility and custom extraction are under Options.")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_faint)
                 .wrap()
@@ -8113,30 +8166,33 @@ fn overview_welcome(k: &Kit, state: &State) -> El {
         )
 }
 
-/// Live progress while a crawl runs: how far along it is, how fast, and what it has found.
+/// Live progress while a crawl runs. The facts line above already counts pages and time and
+/// the 2px progress line shows the fraction, so this adds only what they do not: the limit or
+/// row total, the pace, the page just checked and the issues found so far.
 fn overview_live(k: &Kit, state: &State) -> El {
-    let checked = state.pages.len();
-    let limit = state.max_pages.max(1);
-    let fraction = (checked as f32 / limit as f32).clamp(0.0, 1.0);
+    let (done, total) = crawl_progress(state);
     let elapsed = state.crawl_started.map(|started| started.elapsed());
     let rate = elapsed
         .map(|elapsed| elapsed.as_secs_f32())
-        .filter(|secs| *secs >= 0.5 && checked > 0)
-        .map(|secs| checked as f32 / secs);
-    let mut facts = format!("{checked} of {limit} pages checked");
+        .filter(|secs| *secs >= 0.5 && done > 0)
+        .map(|secs| done as f32 / secs);
+    let mut facts = if state.list_mode {
+        format!("{done} of {total} submitted rows finished")
+    } else {
+        format!(
+            "{} remaining under the {total}-page limit",
+            total.saturating_sub(done)
+        )
+    };
     if let Some(rate) = rate {
         facts.push_str(&format!(" · {rate:.1} pages/s"));
     }
     let issues = state.overview_model.review.len();
-    let latest = state
-        .pages
-        .last()
-        .map(|page| page.url.clone())
-        .unwrap_or_else(|| "Reading robots.txt and sitemaps…".into());
+    let latest = state.pages.last().map(|page| page.url.clone());
     let mut panel = col()
         .w_full()
-        .gap(8.0)
-        .pt(8.0)
+        .gap(6.0)
+        .pt(4.0)
         .pb(12.0)
         .key("overview-live")
         .child(
@@ -8158,35 +8214,32 @@ fn overview_live(k: &Kit, state: &State) -> El {
                         .font(k.ty.mono)
                         .color(k.c.text_muted)
                         .grow(1.0)
+                        .min_w(0.0)
                         .truncate()
                         .key("overview-live-facts"),
                 ),
         )
         .child(
-            row()
-                .w_full()
-                .h(4.0)
-                .radius(2.0)
-                .fill(k.c.border_weak)
-                .clip_rounded(2.0)
-                .child(el().h_full().w_frac(fraction).fill(k.c.text_base))
-                .child(el().grow(1.0))
-                .a11y_hidden(),
-        )
-        .child(
-            text(latest)
-                .font(k.ty.mono)
-                .color(k.c.text_faint)
-                .truncate()
-                .w_full()
-                .min_w(0.0)
-                .key("overview-live-latest"),
+            // The page just checked is the site's own address: sans, not mono.
+            text(latest.unwrap_or_else(|| {
+                if state.list_mode {
+                    "Checking the first submitted URL…".into()
+                } else {
+                    "Reading robots.txt and sitemaps…".into()
+                }
+            }))
+            .font(k.ty.text_small)
+            .color(k.c.text_faint)
+            .truncate()
+            .w_full()
+            .min_w(0.0)
+            .key("overview-live-latest"),
         );
     if issues > 0 {
         panel = panel.child(
             row().child(
                 Button::new(format!(
-                    "{issues} {} so far — see them",
+                    "{issues} {} so far · See them",
                     if issues == 1 { "issue" } else { "issues" }
                 ))
                 .variant(ButtonVariant::Ghost)
@@ -19531,68 +19584,15 @@ fn scene_update_failed(state: &mut State) {
 }
 
 fn scene_pmprompt(state: &mut State) {
-    const SEED: &str = "https://pmprompt.com/";
-    state.url.replace_text(SEED);
-    state
-        .pages_limit
-        .replace_text(DEFAULT_MAX_PAGES.to_string());
-    state.depth_limit.replace_text(MAX_DEPTH.to_string());
-    let started = Instant::now();
-    let outcome = crawl::crawl_site(SEED);
-    state.max_pages = DEFAULT_MAX_PAGES;
-    set_pages(state, outcome.pages, outcome.message);
-    state.crawl_elapsed = Some(started.elapsed());
+    scene_crawl_live(state, "https://pmprompt.com/");
 }
 
 /// Live crawl of `CALMTOAD_LIVE_URL` with default limits, for end-to-end checks (needs network).
+/// `CALMTOAD_LIVE_TAB=issues` opens Issues; `CALMTOAD_LIVE_REPORT=path` writes the HTML report.
 fn scene_live(state: &mut State) {
     let seed =
         std::env::var("CALMTOAD_LIVE_URL").unwrap_or_else(|_| "https://pmprompt.com/".into());
-    state.url.replace_text(&seed);
-    state
-        .pages_limit
-        .replace_text(DEFAULT_MAX_PAGES.to_string());
-    state.depth_limit.replace_text(MAX_DEPTH.to_string());
-    let started = Instant::now();
-    let outcome = crawl::crawl_site(&seed);
-    if std::env::var_os("CALMTOAD_LIVE_DEBUG").is_some() {
-        for page in outcome
-            .pages
-            .iter()
-            .filter(|page| page.structured.is_incomplete())
-        {
-            let s = &page.structured;
-            eprintln!(
-                "structured-incomplete {} status={} capture={:?} inspection={:?} skipped={} types_dropped={} ids_dropped={} diag_dropped={} blocks={:?}",
-                page.url,
-                page.status,
-                s.capture,
-                s.inspection,
-                s.blocks_skipped,
-                s.literal_types_dropped,
-                s.literal_ids_dropped,
-                s.duplicate_diagnostics_dropped,
-                s.blocks
-                    .iter()
-                    .map(|b| format!("{:?}", b.syntax))
-                    .collect::<Vec<_>>()
-            );
-        }
-    }
-    state.max_pages = DEFAULT_MAX_PAGES;
-    let limited = outcome.message.contains("page limit");
-    set_pages(state, outcome.pages, outcome.message);
-    state.crawl_elapsed = Some(started.elapsed());
-    // Match the streaming worker's terminal state so Coverage reads like a real run: the
-    // blocking crawl finishes sitemap discovery but does not return its report here.
-    state.sitemap.discovery_done = true;
-    state.phase = if limited {
-        RunPhase::Limited
-    } else {
-        RunPhase::Completed
-    };
-    state.counts_dirty = true;
-    refresh_counts(state, true);
+    scene_crawl_live(state, &seed);
     if let Some(path) = std::env::var_os("CALMTOAD_LIVE_REPORT") {
         let html = report::render(
             state,
@@ -19603,9 +19603,33 @@ fn scene_live(state: &mut State) {
         }
     }
     if std::env::var("CALMTOAD_LIVE_TAB").is_ok_and(|tab| tab == "issues") {
-        refresh_counts(state, true);
         switch_tab(state, Tab::Issues);
     }
+}
+
+/// A blocking default-limit crawl of `seed`, finished the way the streaming worker finishes a
+/// run so Overview, Issues and Coverage read like the real app.
+fn scene_crawl_live(state: &mut State, seed: &str) {
+    state.url.replace_text(seed);
+    state
+        .pages_limit
+        .replace_text(DEFAULT_MAX_PAGES.to_string());
+    state.depth_limit.replace_text(MAX_DEPTH.to_string());
+    let started = Instant::now();
+    let outcome = crawl::crawl_site(seed);
+    let limited = outcome.message.contains("page limit");
+    state.max_pages = DEFAULT_MAX_PAGES;
+    set_pages(state, outcome.pages, outcome.message);
+    state.crawl_elapsed = Some(started.elapsed());
+    // The blocking crawl finishes sitemap discovery but does not return its report here.
+    state.sitemap.discovery_done = true;
+    state.phase = if limited {
+        RunPhase::Limited
+    } else {
+        RunPhase::Completed
+    };
+    state.counts_dirty = true;
+    refresh_counts(state, true);
 }
 
 /// Issues over the serious Overview fixture: homepage error first, then title/meta findings.
@@ -19912,6 +19936,34 @@ mod tests {
             assert_eq!(rt.state.view().filter, CheckFilter::Findings, "{key}");
             assert_eq!(rt.state.visible.len(), count, "{key}");
         }
+    }
+
+    #[test]
+    fn every_per_check_table_is_reachable_by_clicks_alone() {
+        let mut state = init();
+        load_sample(&mut state);
+        let mut rt = test_runtime(state);
+        rt.frame(0.016);
+        click_key(&mut rt, "tab-issues");
+        rt.frame(0.5);
+        for tab in CHECK_TABLES {
+            click_key(&mut rt, &format!("issues-table-{}", tab_slug(tab)));
+            rt.frame(0.5);
+            assert_eq!(rt.state.tab, tab, "Issues opens {}", tab_short(tab));
+            assert!(rt.find("breadcrumb-issues").is_some());
+            click_key(&mut rt, "breadcrumb-issues");
+            rt.frame(0.5);
+            assert_eq!(rt.state.tab, Tab::Issues);
+        }
+        // Sibling tables switch directly from the breadcrumb row.
+        click_key(&mut rt, &format!("issues-table-{}", tab_slug(Tab::Titles)));
+        rt.frame(0.5);
+        click_key(
+            &mut rt,
+            &format!("breadcrumb-table-{}", tab_slug(Tab::Canonical)),
+        );
+        rt.frame(0.5);
+        assert_eq!(rt.state.tab, Tab::Canonical);
     }
 
     #[test]

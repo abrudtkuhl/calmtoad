@@ -83,6 +83,8 @@ Internal uses one compact view menu for **URLs**, **Duplicate content**, **Struc
 
 ![Overview of a 40-page crawl capped by the page limit, with title and meta findings and 81 sitemap URLs not reached](assets/overview.png)
 
+![Issues grouped into Fix first, Fix next and Polish, with why a shared title matters, how to fix it and the affected pages](assets/issues.png)
+
 Leave **Use sitemap URLs** on (under **Options**) and Calm Toad also adds URLs from sitemap files to the crawl. It uses the `Sitemap:` declarations in robots.txt; if there are none, it tries `/sitemap.xml` and then `/sitemap_index.xml`. A guessed file that is missing is not reported as a problem, but a declared sitemap that fails is. URLs from a sitemap join the crawl as entry points and share its page limit, so a large sitemap does not quietly crawl forever. Turning **Use sitemap URLs** off still follows page links and respects robots.txt rules.
 
 The **Sitemaps** tab shows the URLs the sitemaps list and the files that were read. Switch between **URLs** and **Files** above the table. Each URL says whether it was checked, blocked by robots.txt, skipped, or left by the page limit, and checked URLs carry the same response, canonical, and noindex findings as the other tabs. **Findings** narrows either view to rows that need attention.

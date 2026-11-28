@@ -152,6 +152,7 @@ fn issues_all_clear(k: &Kit, state: &State) -> El {
                 .max_w(620.0)
                 .key("issues-all-clear"),
         )
+        .child(browse_by_check(k, state))
 }
 
 fn issues_list(k: &Kit, state: &State) -> El {
@@ -207,6 +208,7 @@ fn issues_list(k: &Kit, state: &State) -> El {
             list = list.child(issue_list_item(k, item, selected == Some(item.kind)));
         }
     }
+    list = list.child(browse_by_check(k, state));
     col()
         .w(ISSUES_LIST_WIDTH)
         .h_full()
@@ -216,6 +218,18 @@ fn issues_list(k: &Kit, state: &State) -> El {
         })
         .child(list)
         .key("issues-list")
+}
+
+/// Every per-check table, reachable even when it has no finding to link from.
+fn browse_by_check(k: &Kit, state: &State) -> El {
+    col()
+        .w_full()
+        .gap(6.0)
+        .px(8.0)
+        .pt(18.0)
+        .child(micro(k, "Browse by check"))
+        .child(check_table_links(k, state, "issues-table"))
+        .key("issues-browse")
 }
 
 fn issues_summary(state: &State) -> String {
@@ -365,7 +379,7 @@ fn issue_heading(k: &Kit, item: &ReviewCandidate) -> El {
         )
         .child(
             text(item.title.clone())
-                .font(TextStyle::new(19.0, 600.0).lh(25.0))
+                .font(overview_section_style())
                 .color(k.c.text_base)
                 .wrap()
                 .w_full()
@@ -379,33 +393,22 @@ fn issue_heading(k: &Kit, item: &ReviewCandidate) -> El {
         )
 }
 
+/// A plain hairline section, like the others: the app has no raised surfaces.
 fn site_wide_callout(k: &Kit, item: &ReviewCandidate) -> El {
     let eligible = item.eligible.unwrap_or(item.affected);
-    let callout = col()
+    detail_section(
+        k,
+        "Probably one template",
+        text(format!(
+            "{} of {} pages have this, so it most likely comes from a shared template or layout. Fixing it there should clear most of these pages at once.",
+            item.affected, eligible
+        ))
+        .font(k.ty.body)
+        .color(k.c.text_base)
+        .wrap()
         .w_full()
-        .gap(4.0)
-        .px(14.0)
-        .py(11.0)
-        .radius(k.radius.lg)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
-        .child(
-            text("Probably one template")
-                .font(k.ty.text_small_medium)
-                .color(k.c.text_base),
-        )
-        .child(
-            text(format!(
-                "{} of {} pages have this, so it most likely comes from a shared template or layout. Fixing it there should clear most of these pages at once.",
-                item.affected, eligible
-            ))
-            .font(k.ty.text_small)
-            .color(k.c.text_muted)
-            .wrap()
-            .w_full(),
-        )
-        .key("issue-site-wide");
-    col().w_full().pb(8.0).child(callout)
+        .key("issue-site-wide"),
+    )
 }
 
 fn detail_section(k: &Kit, title: &'static str, content: El) -> El {
@@ -517,14 +520,15 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
     for (index, url) in item.urls.iter().take(shown).enumerate() {
         let open_url = url.clone();
         let label = url.clone();
-        let mono = k.ty.mono;
+        // URLs are the site's own words: sans, never mono (the two-voice rule).
+        let sans = k.ty.text_small;
         section = section.child(
             Button::new(url.clone())
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .label_with(move |_, ink| {
                     text(label.clone())
-                        .font(mono)
+                        .font(sans)
                         .color(ink)
                         .truncate()
                         .w_full()

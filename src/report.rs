@@ -72,21 +72,25 @@ pub(super) fn render(state: &State, generated: &str) -> String {
         html.push_str("<p class=\"notice\">This report was saved while the crawl was still running. Counts cover the pages checked so far.</p>\n");
     }
 
-    // Summary tiles.
-    html.push_str("<section class=\"summary\">\n");
-    for tier in IssueTier::ALL {
-        let count = issues::tier_items(&model.review, tier).len();
-        html.push_str(&format!(
-            "<div class=\"tile {}\"><span class=\"n\">{count}</span><span class=\"l\">{}</span></div>\n",
-            tier_class(tier),
-            escape(tier.label())
-        ));
-    }
-    html.push_str(&format!(
-        "<div class=\"tile\"><span class=\"n\">{}</span><span class=\"l\">Pages checked</span></div>\n",
+    // One summary line, like the app's facts line: counts, not KPI tiles.
+    let mut summary = IssueTier::ALL
+        .into_iter()
+        .map(|tier| {
+            format!(
+                "<strong>{}</strong> {}",
+                issues::tier_items(&model.review, tier).len(),
+                escape(&tier.label().to_lowercase())
+            )
+        })
+        .collect::<Vec<_>>();
+    summary.push(format!(
+        "<strong>{}</strong> pages checked",
         state.counts.pages
     ));
-    html.push_str("</section>\n");
+    html.push_str(&format!(
+        "<p class=\"summary\">{}</p>\n",
+        summary.join(" · ")
+    ));
 
     // Issues.
     html.push_str("<section>\n<h2>Issues</h2>\n");
@@ -159,7 +163,7 @@ fn push_issue(html: &mut String, item: &ReviewCandidate) {
     ));
     if item.site_wide() {
         html.push_str(&format!(
-            "<p class=\"callout\"><strong>Probably one template.</strong> {} of {} pages have this, so it most likely comes from a shared template or layout. Fixing it there should clear most of these pages at once.</p>\n",
+            "<p class=\"callout\"><span class=\"label\">Probably one template</span> {} of {} pages have this, so it most likely comes from a shared template or layout. Fixing it there should clear most of these pages at once.</p>\n",
             item.affected,
             item.eligible.unwrap_or(item.affected)
         ));
@@ -277,48 +281,45 @@ pub(super) fn export_report(state: &mut State, tx: &mut Tx) {
 }
 
 const STYLE: &str = r#"
-:root{--bg:#fafafa;--fg:#111;--muted:#6b6b6b;--line:#e4e4e4;--raised:#f2f2f2;--red:#cf222e;--amber:#9a6700;--green:#1a7f37;--faint:#8a8a8a}
-@media (prefers-color-scheme:dark){:root{--bg:#0a0a0a;--fg:#ededed;--muted:#8a8a8a;--line:#1f1f1f;--raised:#121212;--red:#f85149;--amber:#d29922;--green:#3fb950;--faint:#6b6b6b}}
+:root{--bg:#fafafa;--fg:#111;--muted:#6b6b6b;--line:#e4e4e4;--red:#cf222e;--amber:#9a6700;--green:#1a7f37;--faint:#8a8a8a}
+@media (prefers-color-scheme:dark){:root{--bg:#0a0a0a;--fg:#ededed;--muted:#8a8a8a;--line:#1f1f1f;--red:#f85149;--amber:#d29922;--green:#3fb950;--faint:#6b6b6b}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
-main{max-width:860px;margin:0 auto;padding:40px 20px 64px}
+main{max-width:820px;margin:0 auto;padding:40px 20px 64px}
 a{color:inherit;text-underline-offset:2px}
-h1{font-size:30px;line-height:1.2;margin:4px 0 6px;overflow-wrap:anywhere}
-h2{font-size:18px;margin:40px 0 12px;padding-top:20px;border-top:1px solid var(--line)}
-h3{font-size:13px;letter-spacing:.06em;text-transform:uppercase;margin:24px 0 8px;font-family:ui-monospace,"SF Mono",Menlo,monospace}
-h4{font-size:16px;margin:0;flex:1}
+h1{font-size:26px;line-height:1.2;margin:4px 0 6px;overflow-wrap:anywhere}
+h2{font-size:15px;margin:36px 0 8px;padding-top:18px;border-top:1px solid var(--line)}
+h3{font:500 11px/1.4 ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:.08em;text-transform:uppercase;margin:22px 0 4px}
+h4{font-size:15px;margin:0;flex:1}
 .eyebrow,.label{font:500 11px/1.4 ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin:0}
 .label{display:block;margin:12px 0 4px}
 p .label{display:inline;margin-right:6px}
-.facts{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:13px;color:var(--muted);margin:0}
+.facts,.summary{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:13px;color:var(--muted);margin:0}
+.summary{margin-top:18px}.summary strong{color:var(--fg);font-weight:600}
 .meta{font-size:13px;color:var(--muted);margin:6px 0 0;overflow-wrap:anywhere}
-.notice,.callout{background:var(--raised);border:1px solid var(--line);border-radius:6px;padding:10px 14px;font-size:14px}
-.summary{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:28px}
-.tile{border:1px solid var(--line);border-radius:6px;padding:12px 14px;display:flex;flex-direction:column}
-.tile .n{font-size:26px;font-weight:600;font-variant-numeric:tabular-nums}
-.tile .l{font-size:12px;color:var(--muted)}
-.tile.first .n{color:var(--red)}.tile.next .n{color:var(--amber)}
+.notice{color:var(--amber);font-size:14px}
 .tier.first{color:var(--red)}.tier.next{color:var(--amber)}.tier.polish{color:var(--muted)}
-.tier .muted{text-transform:none;letter-spacing:0;font-family:inherit;font-weight:400}
-.issue{border:1px solid var(--line);border-radius:6px;padding:14px 16px;margin:10px 0;break-inside:avoid}
+.tier .muted{text-transform:none;letter-spacing:0;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;font-weight:400}
+.issue{border-top:1px solid var(--line);padding:14px 0 10px;break-inside:avoid}
 .issue-head{display:flex;align-items:center;gap:10px}
 .issue p{margin:8px 0}
 .issue ol{margin:4px 0 8px;padding-left:22px}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--faint);flex:none}
 .dot.first{background:var(--red)}.dot.next{background:var(--amber)}
 .count{font:13px ui-monospace,"SF Mono",Menlo,monospace;color:var(--muted);white-space:nowrap}
 details{margin-top:6px}summary{cursor:pointer;font-size:14px;color:var(--muted)}
-.urls{margin:6px 0;padding-left:20px;font:13px/1.7 ui-monospace,"SF Mono",Menlo,monospace;overflow-wrap:anywhere}
+.urls{margin:6px 0;padding-left:20px;font-size:14px;line-height:1.7;overflow-wrap:anywhere}
 .coverage{padding-left:20px}
 table{width:100%;border-collapse:collapse;font-size:14px}
-th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line)}
+th,td{text-align:left;padding:7px 0;border-bottom:1px solid var(--line)}
 th{font:500 11px ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
-.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.num{text-align:right;font:13px ui-monospace,"SF Mono",Menlo,monospace;white-space:nowrap;padding-right:16px}
+.status{font:13px ui-monospace,"SF Mono",Menlo,monospace}
 .status.findings{color:var(--amber)}.status.clean{color:var(--green)}.status.partial,.status.notrun{color:var(--muted)}
 .muted{color:var(--muted)}.small{font-size:12px}
 footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
-@media print{body{background:#fff;color:#000}main{padding:0}details{display:block}details>summary{list-style:none}.issue{border-color:#ccc}}
-@media (max-width:600px){main{padding:24px 16px 48px}h1{font-size:24px}.issue-head{flex-wrap:wrap}.summary{grid-template-columns:repeat(2,1fr)}}
+@media print{body{background:#fff;color:#000}main{padding:0}details>summary{list-style:none}}
+@media (max-width:600px){main{padding:24px 16px 48px}h1{font-size:22px}.issue-head{flex-wrap:wrap}}
 "#;
 
 #[cfg(test)]
@@ -361,6 +362,37 @@ mod tests {
         let html = render(&state, "now");
         assert!(html.contains("https://example.com/?q=&lt;b&gt;&quot;x&quot;"));
         assert!(!html.contains("<b>\"x\""));
+    }
+
+    #[test]
+    fn a_url_list_run_reports_its_issues_and_renders_issues_view() {
+        let mut state = init();
+        scene_url_list(&mut state);
+        // The scene carries list coverage only; with nothing checked there is no report.
+        assert!(!report_available(&state));
+        state.pages = crawl::sample_pages().into_iter().take(3).collect();
+        state.audit = Arc::new(Audit::from_pages(&state.pages));
+        state.counts_dirty = true;
+        let _ = refresh_counts(&mut state, true);
+        assert!(report_available(&state));
+        let html = render(&state, "now");
+        assert_eq!(
+            html.matches("<article class=\"issue\">").count(),
+            state.overview_model.review.len()
+        );
+        switch_tab(&mut state, Tab::Issues);
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (1180.0, 740.0),
+            rune::Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.016);
+        assert!(rt.find("issues").is_some());
+        assert!(rt.find("issues-browse").is_some());
     }
 
     #[test]
