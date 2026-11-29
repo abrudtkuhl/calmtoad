@@ -95,6 +95,10 @@ Choose **URL list** in the command bar to check an inventory from a CMS, spreads
 
 ![URL list coverage with one checked, one failed, and one robots-blocked row](assets/url-list-audits.png)
 
+After a site move, choose **Redirects** to check a CSV with **old_url** and **expected_url** columns. Calm Toad checks the old addresses in your file, follows each redirect, and compares the final destination with the expected one. The preview flags invalid URLs, repeated sources and conflicting destinations before requests begin. Results show the redirect chain, status and any rows that need attention; export keeps every input row in the original order. Redirect destinations can be on another host. This check does not discover or crawl other URLs.
+
+![Redirect map validation with a mismatched destination and its redirect chain](assets/redirect-map.png)
+
 Browser mode applies the same host, robots.txt, page and depth limits, sitemap seeding, and redirect rules as an HTML crawl. It audits the rendered document for titles, descriptions, headings, links, and image alt text. The drawer and CSV also keep the capture provenance: whether the source HTML, the rendered DOM, or both were captured, the browser version, request count, elapsed time, the URL the browser actually observed when it differs from the requested one, and any navigation that was refused or queued for another page. Robots and canonical declarations are labeled with the capture stage that produced them, so a source `noindex` that a script removes stays visible as source evidence while a rule still present after rendering is labeled as rendered.
 
 A render that times out, is blocked, or is cut short is reported as an incomplete capture, not as a clean page: its indexability reads Not assessed or keeps a stronger finding, and its row, drawer, and CSV say what was missing. Browser mode never quietly repeats a failed job as HTML and calls it rendered.

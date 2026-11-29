@@ -29,6 +29,7 @@ use calmtoad::indexability::{
 };
 use calmtoad::inventory;
 use calmtoad::links::{LinkCheckResult, LinkOccurrence};
+use calmtoad::redirect_map;
 use calmtoad::render::{self, RenderMode, RenderState, SourceState};
 use calmtoad::sitemap::{FileState, SitemapFile, SitemapKind, SitemapReport, SitemapUrl, UrlState};
 use calmtoad::structured_data;
@@ -79,6 +80,8 @@ enum Tab {
     Sitemaps,
     /// Source-row coverage for a URL-list run. Hidden during ordinary site crawls.
     Coverage,
+    /// Redirect-map validation for a migration. Hidden outside redirect mode.
+    Redirects,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -849,6 +852,18 @@ enum ListSource {
     File(PathBuf, InputFormat),
 }
 
+/// Redirect validation runs off the UI thread and streams one finished row at a time.
+struct RedirectJob {
+    rx: mpsc::Receiver<RedirectEvent>,
+    cancel: Arc<AtomicBool>,
+    stopping: bool,
+}
+
+enum RedirectEvent {
+    Row(Box<redirect_map::Row>),
+    Done(redirect_map::RunResult),
+}
+
 /// The large per-run coverage table snapshot, built entirely on a worker.
 struct ListPrepared {
     coverage: Vec<url_list::Entry>,
@@ -1161,6 +1176,401 @@ fn poll_list_preview(state: &mut State) -> bool {
     }
 }
 
+fn redirect_can_start(state: &State) -> bool {
+    state
+        .redirect_preview
+        .as_ref()
+        .is_some_and(|preview| preview.has_valid())
+}
+
+fn apply_redirect_preview(state: &mut State, preview: redirect_map::Preview) {
+    state.redirect_rows = preview.rows.clone();
+    state.redirect_index = preview
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (row.source_row, index))
+        .collect();
+    state.redirect_preview = Some(Arc::new(preview));
+    state.redirect_preview_error = None;
+    state.redirect_filter_touched = false;
+    state.list_view.query.replace_text("");
+    state.list_view.filter = CheckFilter::All;
+    state.list_view.sort = ("source".into(), SortDir::Ascending);
+    state.list_view.selected = None;
+    refresh_redirect_visible_inner(state, true);
+}
+
+fn clear_redirect(state: &mut State) {
+    if let Some(job) = &state.redirect_job {
+        job.cancel.store(true, Ordering::Relaxed);
+    }
+    state.redirect_input.replace_text("");
+    state.redirect_file_label.clear();
+    state.redirect_preview = None;
+    state.redirect_preview_error = None;
+    state.redirect_filter_touched = false;
+    state.redirect_rows.clear();
+    state.redirect_index.clear();
+    state.redirect_job = None;
+    state.redirect_message.clear();
+    state.list_visible.clear();
+    state.list_search_index.clear();
+    state.list_row_keys.clear();
+    state.view_counts = ViewCounts::default();
+    state.table.clear_selection();
+}
+
+fn preview_redirect_paste(state: &mut State) {
+    if state.phase.active() {
+        return;
+    }
+    match redirect_map::parse_paste(&state.redirect_input.text) {
+        Ok(preview) => {
+            state.redirect_file_label.clear();
+            apply_redirect_preview(state, preview);
+        }
+        Err(error) => {
+            state.redirect_preview_error = Some(error.message());
+        }
+    }
+}
+
+fn choose_redirect_file(state: &mut State, tx: &mut Tx) {
+    if state.phase.active() {
+        return;
+    }
+    let options = FileDialogOptions {
+        title: "Load redirect map".into(),
+        ..Default::default()
+    }
+    .filter("CSV files", &["csv"]);
+    tx.open_file(options, |state: &mut State, result, _tx| {
+        handle_redirect_file_choice(state, result)
+    });
+}
+
+fn handle_redirect_file_choice(
+    state: &mut State,
+    result: Result<Option<PathBuf>, rune::FileDialogError>,
+) {
+    match result {
+        Ok(Some(path)) => begin_redirect_file(state, path),
+        Ok(None) => {}
+        Err(error) => {
+            state.redirect_preview_error =
+                Some(format!("Could not open the file chooser: {error}"));
+        }
+    }
+}
+
+fn begin_redirect_file(state: &mut State, path: PathBuf) {
+    if state.phase.active() {
+        return;
+    }
+    let result = redirect_map::read_file(&path).and_then(|bytes| redirect_map::parse_csv(&bytes));
+    match result {
+        Ok(preview) => {
+            state.redirect_file_label = path.display().to_string();
+            state.redirect_input.replace_text("");
+            apply_redirect_preview(state, preview);
+        }
+        Err(error) => {
+            state.redirect_preview_error = Some(error.message());
+        }
+    }
+}
+
+fn start_redirect_validation(state: &mut State) {
+    if state.phase.active() {
+        return;
+    }
+    let Some(preview) = state.redirect_preview.clone() else {
+        state.redirect_message = "Preview a redirect map before validating.".into();
+        return;
+    };
+    if !preview.has_valid() {
+        state.redirect_message =
+            "No valid rows are ready. Fix the input issues, then preview again.".into();
+        return;
+    }
+    state.redirect_rows = preview.rows.clone();
+    state.redirect_index = preview
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (row.source_row, index))
+        .collect();
+    state.redirect_message = format!("Validating {} unique sources…", preview.valid);
+    state.phase = RunPhase::Crawling;
+    state.crawl_started = Some(Instant::now());
+    state.crawl_elapsed = None;
+    state.details_open = false;
+    state.redirect_preview_error = None;
+    refresh_redirect_visible_forced(state);
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let waker = state.waker.clone();
+    state.redirect_job = Some(RedirectJob {
+        rx,
+        cancel: cancel.clone(),
+        stopping: false,
+    });
+    std::thread::spawn(move || {
+        let event_tx = tx.clone();
+        let wake = waker.clone();
+        let emit = |row: redirect_map::Row| {
+            let _ = event_tx.send(RedirectEvent::Row(Box::new(row)));
+            if let Some(wake) = &wake {
+                wake();
+            }
+        };
+        let result = redirect_map::validate_preview_with(preview, cancel, emit);
+        let _ = tx.send(RedirectEvent::Done(result));
+        if let Some(wake) = &waker {
+            wake();
+        }
+    });
+}
+
+fn stop_redirect(state: &mut State) {
+    if let Some(job) = &mut state.redirect_job
+        && !job.stopping
+    {
+        job.cancel.store(true, Ordering::Relaxed);
+        job.stopping = true;
+        state.phase = RunPhase::Stopping;
+        state.redirect_message = "Stopping redirect validation…".into();
+    }
+}
+
+fn finish_redirect_validation(state: &mut State, result: redirect_map::RunResult) {
+    state.redirect_rows = result.rows;
+    state.redirect_index = state
+        .redirect_rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (row.source_row, index))
+        .collect();
+    if !state.redirect_filter_touched {
+        state.list_view.filter = if state.redirect_rows.iter().any(|row| row.is_finding()) {
+            CheckFilter::Findings
+        } else {
+            CheckFilter::All
+        };
+    }
+    state.phase = if result.stopped {
+        RunPhase::Stopped
+    } else {
+        RunPhase::Completed
+    };
+    state.crawl_elapsed = state.crawl_started.map(|start| start.elapsed());
+    state.redirect_message = redirect_summary_text(state);
+    refresh_redirect_visible_forced(state);
+}
+
+fn poll_redirect(state: &mut State) -> bool {
+    let Some(job) = state.redirect_job.take() else {
+        return false;
+    };
+    let mut changed = false;
+    loop {
+        match job.rx.try_recv() {
+            Ok(RedirectEvent::Row(row)) => {
+                if let Some(index) = state.redirect_index.get(&row.source_row).copied()
+                    && let Some(slot) = state.redirect_rows.get_mut(index)
+                {
+                    *slot = *row;
+                }
+                changed = true;
+            }
+            Ok(RedirectEvent::Done(result)) => {
+                finish_redirect_validation(state, result);
+                return true;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                state.redirect_job = Some(job);
+                if changed {
+                    refresh_redirect_visible_forced(state);
+                }
+                return changed;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                state.phase = RunPhase::Failed;
+                state.redirect_message = "Redirect validation stopped without a result.".into();
+                return true;
+            }
+        }
+    }
+}
+
+fn redirect_verdict_rank(row: &redirect_map::Row) -> u8 {
+    match row.verdict {
+        _ if row.is_local_issue() => 0,
+        redirect_map::Verdict::NeedsAttention => 1,
+        redirect_map::Verdict::Unverified => 2,
+        redirect_map::Verdict::PassedWithWarnings => 3,
+        redirect_map::Verdict::Passed => 4,
+        redirect_map::Verdict::NotChecked => 5,
+    }
+}
+
+fn compare_redirect_rows(
+    left: &redirect_map::Row,
+    right: &redirect_map::Row,
+    column: &str,
+) -> std::cmp::Ordering {
+    match column {
+        "old" => left.old_url.cmp(&right.old_url),
+        "expected" => left.expected_url.cmp(&right.expected_url),
+        "verdict" => redirect_verdict_rank(left).cmp(&redirect_verdict_rank(right)),
+        "reason" => left.reason.cmp(&right.reason),
+        "status" => left.final_status.cmp(&right.final_status),
+        "final" => left.final_url.cmp(&right.final_url),
+        _ => left.source_row.cmp(&right.source_row),
+    }
+}
+
+fn refresh_redirect_visible_inner(state: &mut State, force: bool) {
+    let filter = state.list_view.filter;
+    let needle = normalized_query(&state.list_view.query.text);
+    let mut findings = 0;
+    let mut incomplete = 0;
+    let mut matching = Vec::new();
+    state.list_search_index.clear();
+    state.list_row_keys.clear();
+    for (index, row) in state.redirect_rows.iter().enumerate() {
+        let is_incomplete = row.is_incomplete();
+        let is_finding = row.is_finding();
+        incomplete += usize::from(is_incomplete);
+        findings += usize::from(is_finding);
+        state.list_search_index.push(
+            format!(
+                "{} {} {} {} {} {} {}",
+                row.source_row,
+                row.old_url,
+                row.expected_url,
+                row.display_verdict(),
+                row.reason,
+                row.final_url,
+                row.chain_text()
+            )
+            .to_lowercase(),
+        );
+        state.list_row_keys.push(row.source_row.to_string());
+        let keep = match filter {
+            CheckFilter::All => true,
+            CheckFilter::Findings => is_finding,
+            CheckFilter::Incomplete => is_incomplete,
+        };
+        if !keep {
+            continue;
+        }
+        if !needle.is_empty()
+            && !state
+                .list_search_index
+                .get(index)
+                .is_some_and(|text| text.contains(&needle))
+        {
+            continue;
+        }
+        matching.push(index);
+    }
+    state.view_counts = ViewCounts {
+        total: state.redirect_rows.len(),
+        findings,
+        incomplete,
+    };
+    state.list_visible = matching;
+    if force || !state.phase.active() {
+        let (column, dir) = state.list_view.sort.clone();
+        state.list_visible.sort_by(|left, right| {
+            dir.apply(compare_redirect_rows(
+                &state.redirect_rows[*left],
+                &state.redirect_rows[*right],
+                &column,
+            ))
+        });
+    }
+    sync_redirect_selection(state);
+}
+
+fn refresh_redirect_visible_forced(state: &mut State) {
+    refresh_redirect_visible_inner(state, true);
+}
+
+fn sync_redirect_selection(state: &mut State) {
+    let count = state.list_visible.len();
+    let chosen = state
+        .list_view
+        .selected
+        .clone()
+        .filter(|id| (0..count).any(|row| redirect_visible_id_ref(state, row) == Some(id.as_str())))
+        .or_else(|| redirect_visible_id(state, 0));
+    match chosen {
+        Some(id) => {
+            state.list_view.selected = Some(id.clone());
+            state.table.select(id);
+        }
+        None => {
+            state.list_view.selected = None;
+            state.table.clear_selection();
+        }
+    }
+}
+
+fn redirect_visible_id_ref(state: &State, row: usize) -> Option<&str> {
+    let index = *state.list_visible.get(row)?;
+    state.list_row_keys.get(index).map(String::as_str)
+}
+
+fn redirect_visible_id(state: &State, row: usize) -> Option<String> {
+    redirect_visible_id_ref(state, row).map(str::to_string)
+}
+
+fn redirect_row_at(state: &State, row: usize) -> Option<&redirect_map::Row> {
+    state
+        .list_visible
+        .get(row)
+        .and_then(|index| state.redirect_rows.get(*index))
+}
+
+fn selected_redirect_row(state: &State) -> Option<&redirect_map::Row> {
+    let source_row = state.list_view.selected.as_deref()?.parse::<u64>().ok()?;
+    state
+        .redirect_rows
+        .iter()
+        .find(|row| row.source_row == source_row)
+}
+
+fn redirect_summary_text(state: &State) -> String {
+    let mut passed = 0;
+    let mut warnings = 0;
+    let mut attention = 0;
+    let mut unverified = 0;
+    let mut not_checked = 0;
+    for row in &state.redirect_rows {
+        if row.is_local_issue() {
+            attention += 1;
+            continue;
+        }
+        match row.verdict {
+            redirect_map::Verdict::Passed => passed += 1,
+            redirect_map::Verdict::PassedWithWarnings => warnings += 1,
+            redirect_map::Verdict::NeedsAttention => attention += 1,
+            redirect_map::Verdict::Unverified => unverified += 1,
+            redirect_map::Verdict::NotChecked => not_checked += 1,
+        }
+    }
+    let mut text = format!(
+        "{passed} passed · {warnings} passed with warnings · {attention} needs attention · {unverified} unverified"
+    );
+    if not_checked > 0 {
+        text.push_str(&format!(" · {not_checked} not checked"));
+    }
+    text
+}
+
 struct InventorySnapshot {
     pages: Vec<Page>,
     audit: Audit,
@@ -1370,6 +1780,20 @@ struct State {
     inventory_scope_open: bool,
     /// The next run audits an explicit URL list instead of discovering links.
     list_mode: bool,
+    /// The next run validates a redirect map instead of crawling or auditing a list.
+    redirect_mode: bool,
+    /// Pasted two-column redirect-map CSV. File input is parsed without copying into this field.
+    redirect_input: TextEdit,
+    redirect_file_label: String,
+    redirect_preview: Option<Arc<redirect_map::Preview>>,
+    redirect_preview_error: Option<String>,
+    /// True after a person changes the redirect table's filter, so completion preserves it.
+    redirect_filter_touched: bool,
+    /// One row per original input row, in input order, kept across stop and completion.
+    redirect_rows: Vec<redirect_map::Row>,
+    redirect_index: HashMap<u64, usize>,
+    redirect_job: Option<RedirectJob>,
+    redirect_message: String,
     /// Pasted newline-separated URLs. File input is read without copying into this field.
     list_input: TextEdit,
     list_file_label: String,
@@ -1573,6 +1997,16 @@ fn init() -> State {
         crawl_options_open: false,
         inventory_scope_open: false,
         list_mode: false,
+        redirect_mode: false,
+        redirect_input: TextEdit::new(""),
+        redirect_file_label: String::new(),
+        redirect_preview: None,
+        redirect_preview_error: None,
+        redirect_filter_touched: false,
+        redirect_rows: Vec::new(),
+        redirect_index: HashMap::new(),
+        redirect_job: None,
+        redirect_message: String::new(),
         list_input: TextEdit::new(""),
         list_file_label: String::new(),
         list_preview: None,
@@ -1821,13 +2255,13 @@ fn view_slot(tab: Tab, sitemap_view: SitemapView) -> usize {
             SitemapView::Urls => 9,
             SitemapView::Files => 10,
         },
-        Tab::Coverage => 11,
+        Tab::Coverage | Tab::Redirects => 11,
     }
 }
 
 impl State {
     fn view(&self) -> &ViewState {
-        if self.tab == Tab::Coverage {
+        if matches!(self.tab, Tab::Coverage | Tab::Redirects) {
             return &self.list_view;
         }
         if self.tab == Tab::Links && self.links_view == LinksView::Evidence {
@@ -1855,7 +2289,7 @@ impl State {
     }
 
     fn view_mut(&mut self) -> &mut ViewState {
-        if self.tab == Tab::Coverage {
+        if matches!(self.tab, Tab::Coverage | Tab::Redirects) {
             return &mut self.list_view;
         }
         if self.tab == Tab::Links && self.links_view == LinksView::Evidence {
@@ -1923,6 +2357,7 @@ fn poll(state: &mut State, _t: f64, tx: &mut Tx) -> bool {
     let crawl_changed = poll_crawl_when_inventory_snapshot_is_idle(state);
     let preview_changed = poll_extraction_preview(state);
     let list_preview_changed = poll_list_preview(state);
+    let redirect_changed = poll_redirect(state);
     let list_prepare_changed = poll_list_prepare(state);
     let inventory_changed = poll_inventory_prepare(state)
         | poll_inventory_export(state, tx)
@@ -1938,7 +2373,7 @@ fn poll(state: &mut State, _t: f64, tx: &mut Tx) -> bool {
     if state.structured_refresh.is_some() || state.accessibility_refresh.is_some() {
         tx.wake_after(Duration::from_millis(1));
     }
-    if state.list_prepare.is_some() {
+    if state.list_prepare.is_some() || state.redirect_job.is_some() {
         tx.wake_after(Duration::from_millis(1));
     }
     if state.crawl_more {
@@ -1952,6 +2387,7 @@ fn poll(state: &mut State, _t: f64, tx: &mut Tx) -> bool {
         || crawl_changed
         || preview_changed
         || list_preview_changed
+        || redirect_changed
         || list_prepare_changed
         || inventory_changed
         || content_changed
@@ -2886,6 +3322,10 @@ fn start_crawl(state: &mut State) {
     if state.phase.active() {
         return;
     }
+    if state.redirect_mode {
+        start_redirect_validation(state);
+        return;
+    }
     if state.extraction_preview_job.is_some() {
         state.message = "Stop the extraction preview before starting a crawl.".into();
         return;
@@ -3139,6 +3579,9 @@ fn stop_owned_work(state: &mut State) {
     if let Some(job) = &state.job {
         job.cancel.store(true, Ordering::Relaxed);
     }
+    if let Some(job) = &state.redirect_job {
+        job.cancel.store(true, Ordering::Relaxed);
+    }
     if let Some(job) = &state.extraction_preview_job {
         job.cancel.store(true, Ordering::Relaxed);
     }
@@ -3215,7 +3658,7 @@ fn page_has_finding(tab: Tab, page: &Page, audit: &Audit) -> bool {
         Tab::Images => content_issue(page, audit, ContentCheck::Images),
         Tab::Response => !(200..=299).contains(&page.status),
         Tab::Links => audit.has_broken_links(page),
-        Tab::Sitemaps | Tab::Coverage => false,
+        Tab::Sitemaps | Tab::Coverage | Tab::Redirects => false,
     }
 }
 
@@ -3303,6 +3746,9 @@ fn visible_id_ref(state: &State, row: usize) -> Option<&str> {
     if state.tab == Tab::Coverage {
         return list_visible_id_ref(state, row);
     }
+    if state.tab == Tab::Redirects {
+        return redirect_visible_id_ref(state, row);
+    }
     if state.tab == Tab::Internal && state.internal_view == InternalView::DuplicateContent {
         let row = *state.content_visible.get(row)?;
         return state.content_row_keys.get(row).map(String::as_str);
@@ -3369,6 +3815,10 @@ fn sync_selection(state: &mut State) {
     }
     if state.tab == Tab::Coverage {
         sync_list_selection(state);
+        return;
+    }
+    if state.tab == Tab::Redirects {
+        sync_redirect_selection(state);
         return;
     }
     if state.tab == Tab::Internal && state.internal_view == InternalView::DuplicateContent {
@@ -3602,6 +4052,10 @@ fn list_visible_id(state: &State, row: usize) -> Option<String> {
 fn refresh_visible_inner(state: &mut State, force: bool) {
     if state.tab == Tab::Coverage {
         refresh_list_visible_inner(state, force);
+        return;
+    }
+    if state.tab == Tab::Redirects {
+        refresh_redirect_visible_inner(state, force);
         return;
     }
     if state.tab == Tab::Internal && state.internal_view == InternalView::DuplicateContent {
@@ -5889,7 +6343,7 @@ fn link_occurrence_at(state: &State, row: usize) -> Option<&LinkOccurrence> {
 }
 
 fn visible_len(state: &State) -> usize {
-    if state.tab == Tab::Coverage {
+    if matches!(state.tab, Tab::Coverage | Tab::Redirects) {
         return state.list_visible.len();
     }
     if state.tab == Tab::Internal && state.internal_view == InternalView::DuplicateContent {
@@ -6064,7 +6518,7 @@ fn issue_for(tab: Tab, page: &Page, audit: &Audit) -> String {
         Tab::Canonical => canonical_issue(page),
         Tab::Images => image_issue(page),
         Tab::Links => links_issue(page, audit),
-        Tab::Sitemaps | Tab::Coverage => String::new(),
+        Tab::Sitemaps | Tab::Coverage | Tab::Redirects => String::new(),
     }
 }
 
@@ -6082,6 +6536,7 @@ fn tab_key(tab: Tab) -> &'static str {
         Tab::Links => "tab-links",
         Tab::Sitemaps => "tab-sitemaps",
         Tab::Coverage => "tab-coverage",
+        Tab::Redirects => "tab-redirects",
     }
 }
 
@@ -6124,6 +6579,7 @@ fn tab_help(tab: Tab, counts: &Counts, sitemap: &SitemapReport) -> String {
             sitemap.files.len()
         ),
         Tab::Coverage => "Source-row outcomes for the submitted URL list".into(),
+        Tab::Redirects => "Old-to-expected redirect checks for a migration".into(),
     }
 }
 
@@ -6141,6 +6597,7 @@ fn tab_short(tab: Tab) -> &'static str {
         Tab::Links => "Links",
         Tab::Sitemaps => "Sitemaps",
         Tab::Coverage => "Coverage",
+        Tab::Redirects => "Redirects",
     }
 }
 
@@ -6158,6 +6615,7 @@ fn tab_title(tab: Tab) -> &'static str {
         Tab::Links => "Internal links",
         Tab::Sitemaps => "Sitemaps",
         Tab::Coverage => "URL list coverage",
+        Tab::Redirects => "Redirect map",
     }
 }
 
@@ -6193,6 +6651,9 @@ fn search_scope_label(state: &State) -> &'static str {
     if state.tab == Tab::Coverage {
         return "source row, original value, normalized URL, outcome, reason, HTTP status, final URL and duplicate row";
     }
+    if state.tab == Tab::Redirects {
+        return "source row, old and expected URLs, verdict, reason, final URL and redirect chain";
+    }
     if structured_view_active(state) {
         return "URL, literal type or @id, JSON Pointer path, diagnostic text, script ID and declared type";
     }
@@ -6218,13 +6679,13 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         app = app.child(progress_line(&k, state));
     }
     app = app.child(command_bar(&k, state));
-    if state.crawl_options_open && !state.list_mode {
+    if state.crawl_options_open && !state.list_mode && !state.redirect_mode {
         app = app.child(crawl_options_note(&k, state));
     }
     if state.extraction_editor_open {
         app = app.child(extraction_editor_panel(&k, state));
     }
-    if state.rendering == RenderMode::Browser {
+    if state.rendering == RenderMode::Browser && !state.redirect_mode {
         app = app.child(browser_strip(&k, state));
     }
     if let Some(banner) = update_banner(&k, state) {
@@ -6245,7 +6706,12 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         if state.tab == Tab::Coverage {
             app = app.child(coverage_summary(&k, state));
         }
-        if !state.pages.is_empty() || state.tab == Tab::Sitemaps || state.tab == Tab::Coverage {
+        if state.tab == Tab::Redirects {
+            app = app.child(redirect_summary(&k, state));
+        }
+        if !state.pages.is_empty()
+            || matches!(state.tab, Tab::Sitemaps | Tab::Coverage | Tab::Redirects)
+        {
             app = app.child(section_header(&k, state));
         }
         if state.inventory_scope_open {
@@ -6336,6 +6802,8 @@ fn focus_search_state(state: &mut State) -> bool {
             }
         } else if state.tab == Tab::Coverage {
             !state.list_coverage.is_empty()
+        } else if state.tab == Tab::Redirects {
+            !state.redirect_rows.is_empty()
         } else {
             !state.pages.is_empty()
         };
@@ -6455,9 +6923,9 @@ fn vrule(k: &Kit) -> El {
 }
 
 fn topbar(k: &Kit, state: &State, counts: &Counts, inset: f32) -> El {
-    let tabs = row().gap(2.0).center_y().children(
-        // The per-check tables (Titles, Meta, H1, Response, Canonical, Images) are reached from
-        // Issues and Overview, not from the strip; while one is open, Issues stays selected.
+    let tabs = if state.redirect_mode {
+        vec![Tab::Redirects]
+    } else {
         [
             Tab::Overview,
             Tab::Issues,
@@ -6468,7 +6936,11 @@ fn topbar(k: &Kit, state: &State, counts: &Counts, inset: f32) -> El {
         ]
         .into_iter()
         .filter(|tab| *tab != Tab::Coverage || state.list_mode)
-        .map(|tab| tab_button(k, state, tab, counts)),
+        .collect()
+    };
+    let tabs = row().gap(2.0).center_y().children(
+        tabs.into_iter()
+            .map(|tab| tab_button(k, state, tab, counts)),
     );
     let bar = row()
         .w_full()
@@ -6680,20 +7152,37 @@ fn command_bar(k: &Kit, state: &State) -> El {
         .clip_rounded(k.radius.lg)
         .focus_within_ring(1.0, 0.0, k.c.border_strong)
         .child(mode_picker(k, state))
-        .child(vrule(k))
-        .child(url_field(k, state))
-        .child(vrule(k))
-        .child(pages_field(k, state));
-    bar = bar.child(vrule(k)).child(rendering_picker(k, state));
-    if !state.list_mode {
-        // Depth, sitemaps and the optional checks wait behind one Options disclosure; a first
-        // crawl needs only a URL and the Crawl button.
-        bar = bar.child(vrule(k)).child(options_button(k, state));
+        .child(vrule(k));
+    if state.redirect_mode {
+        bar = bar.child(
+            text("CSV: old_url, expected_url")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .px(10.0),
+        );
+    } else {
+        bar = bar
+            .child(url_field(k, state))
+            .child(vrule(k))
+            .child(pages_field(k, state))
+            .child(vrule(k))
+            .child(rendering_picker(k, state));
+        if !state.list_mode {
+            // Depth, sitemaps and the optional checks wait behind one Options disclosure; a first
+            // crawl needs only a URL and the Crawl button.
+            bar = bar.child(vrule(k)).child(options_button(k, state));
+        }
     }
     bar = bar.child(crawl_button(k, state));
     let mut block = col().w_full().px(GUTTER).pt(12.0).pb(8.0).child(bar);
     if state.list_mode {
         block = block.child(list_panel(k, state));
+    }
+    if state.redirect_mode {
+        block = block.child(redirect_panel(k, state));
     }
     if state.field_errors.any() {
         block = block.child(
@@ -6827,7 +7316,17 @@ fn mode_picker(k: &Kit, state: &State) -> El {
         SegmentOption::new("URL list")
             .key("mode-list")
             .help("Check exactly the URLs in a submitted list"),
+        SegmentOption::new("Redirects")
+            .key("mode-redirects")
+            .help("Validate old URLs against expected destinations from a CSV map"),
     ];
+    let selected = if state.redirect_mode {
+        2
+    } else if state.list_mode {
+        1
+    } else {
+        0
+    };
     // 6px left accounts for the 1px outer bar border so left, top and bottom inner gaps are all 5px.
     row()
         .h_full()
@@ -6838,23 +7337,32 @@ fn mode_picker(k: &Kit, state: &State) -> El {
             k,
             "Crawl mode",
             &options,
-            usize::from(state.list_mode),
+            selected,
             disabled,
             |state, index| {
                 let list_mode = index == 1;
-                if state.list_mode == list_mode {
+                let redirect_mode = index == 2;
+                if state.list_mode == list_mode && state.redirect_mode == redirect_mode {
                     return;
                 }
                 state.list_mode = list_mode;
+                state.redirect_mode = redirect_mode;
                 state.field_errors.clear();
-                if !list_mode && state.tab == Tab::Coverage {
-                    state.tab = Tab::Overview;
-                }
-                state.message = if list_mode {
-                    "Paste URLs or load a TXT/CSV list, then preview it.".into()
+                if redirect_mode {
+                    state.tab = Tab::Redirects;
+                    state.message =
+                        "Paste or load a CSV with old_url and expected_url columns.".into();
+                } else if list_mode {
+                    if state.tab == Tab::Redirects {
+                        state.tab = Tab::Overview;
+                    }
+                    state.message = "Paste URLs or load a TXT/CSV list, then preview it.".into();
                 } else {
-                    "Site crawl mode. Enter a site URL to begin.".into()
-                };
+                    if matches!(state.tab, Tab::Coverage | Tab::Redirects) {
+                        state.tab = Tab::Overview;
+                    }
+                    state.message = "Site crawl mode. Enter a site URL to begin.".into();
+                }
             },
         ))
 }
@@ -8057,11 +8565,21 @@ fn crawl_button(k: &Kit, state: &State) -> El {
             true,
             false,
         )
-        .on_press(stop_crawl);
+        .on_press(if state.redirect_mode {
+            stop_redirect
+        } else {
+            stop_crawl
+        });
     }
-    let blocked = (state.rendering == RenderMode::Browser && !state.browser.status.is_ready())
-        || (state.list_mode && !list_can_start(state));
-    let (a11y, display) = if state.list_mode {
+    let blocked = if state.redirect_mode {
+        !redirect_can_start(state)
+    } else {
+        (state.rendering == RenderMode::Browser && !state.browser.status.is_ready())
+            || (state.list_mode && !list_can_start(state))
+    };
+    let (a11y, display) = if state.redirect_mode {
+        ("Validate redirect map", "VALIDATE")
+    } else if state.list_mode {
         ("Check list", "CHECK LIST")
     } else {
         ("Crawl", "CRAWL")
@@ -8128,7 +8646,14 @@ fn tab_button(k: &Kit, state: &State, tab: Tab, counts: &Counts) -> El {
 /// Finished and total units for the running crawl: submitted rows in URL-list mode, pages
 /// against the page limit otherwise.
 fn crawl_progress(state: &State) -> (usize, usize) {
-    if state.list_mode && !state.list_coverage.is_empty() {
+    if state.redirect_mode && !state.redirect_rows.is_empty() {
+        let finished = state
+            .redirect_rows
+            .iter()
+            .filter(|row| !row.is_pending())
+            .count();
+        (finished, state.redirect_rows.len())
+    } else if state.list_mode && !state.list_coverage.is_empty() {
         let finished = state
             .list_coverage
             .iter()
@@ -10814,7 +11339,7 @@ fn section_header(k: &Kit, state: &State) -> El {
     let total = state.view_counts.total;
     let shown = visible_len(state);
     let query_active = !state.view().query.text.trim().is_empty();
-    let noun = if state.tab == Tab::Coverage {
+    let noun = if matches!(state.tab, Tab::Coverage | Tab::Redirects) {
         "input rows"
     } else if state.tab == Tab::Links && state.links_view == LinksView::Evidence {
         "link occurrences"
@@ -10932,7 +11457,7 @@ fn run_view_noun(state: &State) -> &'static str {
     }
     match state.tab {
         Tab::Links if state.links_view == LinksView::Evidence => "link occurrences",
-        Tab::Coverage => "input rows",
+        Tab::Coverage | Tab::Redirects => "input rows",
         Tab::Sitemaps => match state.sitemap_view {
             SitemapView::Urls => "URLs",
             SitemapView::Files => "files",
@@ -11039,6 +11564,9 @@ fn check_filter(k: &Kit, state: &State) -> El {
             .control_size(ControlSize::Small)
             .help(filter.help())
             .on_press(move |state: &mut State| {
+                if state.tab == Tab::Redirects {
+                    state.redirect_filter_touched = true;
+                }
                 state.view_mut().filter = filter;
                 refresh_visible_forced(state);
             })
@@ -11325,7 +11853,16 @@ fn visible_ids(state: &State) -> Vec<String> {
 }
 
 fn copy_visible_urls(state: &mut State, tx: &mut Tx) {
-    let urls = visible_ids(state);
+    let urls = if state.tab == Tab::Redirects {
+        state
+            .list_visible
+            .iter()
+            .filter_map(|index| state.redirect_rows.get(*index))
+            .map(|row| row.old_url.clone())
+            .collect()
+    } else {
+        visible_ids(state)
+    };
     if urls.is_empty() {
         return;
     }
@@ -11335,16 +11872,30 @@ fn copy_visible_urls(state: &mut State, tx: &mut Tx) {
 }
 
 fn export_button(k: &Kit, state: &State, shown: usize) -> El {
+    let redirect_export = state.tab == Tab::Redirects;
+    let help = if redirect_export {
+        format!(
+            "Save all {} input rows in original order, including issues and unchecked rows",
+            state.redirect_rows.len()
+        )
+    } else {
+        format!(
+            "Save the {shown} visible rows from {} in the current sort order",
+            active_title(state)
+        )
+    };
+    let empty = if redirect_export {
+        state.redirect_rows.is_empty()
+    } else {
+        shown == 0
+    };
     Button::new("Export")
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
-        .help(format!(
-            "Save the {shown} visible rows from {} in the current sort order",
-            active_title(state)
-        ))
+        .help(help)
         .disabled(
             state.phase.active()
-                || shown == 0
+                || empty
                 || state.content_export_job.is_some()
                 || state.structured_export_job.is_some()
                 || state.inventory_prepare.is_some()
@@ -13206,6 +13757,29 @@ fn export_csv(state: &mut State, tx: &mut Tx) {
         save_csv(state, tx, headers, rows, title, slug, scope);
         return;
     }
+    if state.tab == Tab::Redirects {
+        // One row per original input, in input order, including local issues and rows that
+        // were never requested. Filtering or sorting the table never changes the export.
+        let rows = state
+            .redirect_rows
+            .iter()
+            .map(redirect_map::csv_row)
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            return;
+        }
+        let scope = format!("{} input rows in original order", rows.len());
+        save_csv(
+            state,
+            tx,
+            redirect_map::CSV_HEADERS,
+            rows,
+            "Redirect map",
+            "redirect-map",
+            scope,
+        );
+        return;
+    }
     if state.tab == Tab::Coverage {
         let rows = state
             .list_visible
@@ -13461,6 +14035,7 @@ fn tab_slug(tab: Tab) -> &'static str {
         Tab::Links => "links",
         Tab::Sitemaps => "sitemaps",
         Tab::Coverage => "url-list-coverage",
+        Tab::Redirects => "redirect-map",
     }
 }
 
@@ -13530,6 +14105,7 @@ fn export_headers(tab: Tab) -> &'static [&'static str] {
         Tab::Links => &["ADDRESS", "INBOUND", "OUTBOUND", "ISSUE"],
         Tab::Sitemaps => sitemap_export_headers(SitemapView::Urls),
         Tab::Coverage => url_list::CSV_HEADERS,
+        Tab::Redirects => redirect_map::CSV_HEADERS,
     }
 }
 
@@ -13696,7 +14272,7 @@ fn export_row(tab: Tab, page: &Page, audit: &Audit) -> Vec<String> {
             row.push(count(page.links.len()));
             row.push(issue());
         }
-        Tab::Sitemaps | Tab::Coverage => {}
+        Tab::Sitemaps | Tab::Coverage | Tab::Redirects => {}
     }
     row
 }
@@ -13723,6 +14299,8 @@ fn results(k: &Kit, state: &State) -> El {
             }
         } else if state.tab == Tab::Coverage {
             !state.list_coverage.is_empty()
+        } else if state.tab == Tab::Redirects {
+            !state.redirect_rows.is_empty()
         } else {
             !state.pages.is_empty()
         };
@@ -13805,6 +14383,9 @@ fn filtered_empty(k: &Kit, state: &State) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(|state: &mut State| {
+                    if state.tab == Tab::Redirects {
+                        state.redirect_filter_touched = true;
+                    }
                     state.view_mut().filter = CheckFilter::All;
                     refresh_visible_forced(state);
                 })
@@ -13838,6 +14419,36 @@ fn filtered_empty(k: &Kit, state: &State) -> El {
 }
 
 fn empty(k: &Kit, state: &State) -> El {
+    if state.tab == Tab::Redirects {
+        return col()
+            .w_full()
+            .h_full()
+            .center()
+            .gap(8.0)
+            .child(
+                text("No redirect map rows")
+                    .font(TextStyle::new(13.0, 500.0).mono().tracking(1.2))
+                    .color(k.c.text_base)
+                    .text_case(TextCase::Uppercase)
+                    .key("empty-title"),
+            )
+            .child(
+                text(if state.phase.active() {
+                    "Rows appear as redirect checks finish."
+                } else if state.redirect_rows.is_empty() {
+                    "Paste or load a CSV with old_url and expected_url columns, then preview it."
+                } else {
+                    "The current filter hides every input row."
+                })
+                .font(k.ty.text_small)
+                .color(k.c.text_muted)
+                .w_full()
+                .px(32.0)
+                .wrap()
+                .align(Align::Center)
+                .key("empty-copy"),
+            );
+    }
     if state.tab == Tab::Coverage {
         return col()
             .w_full()
@@ -14168,6 +14779,9 @@ fn table(k: &Kit, state: &State) -> El {
     if state.tab == Tab::Coverage {
         return coverage_table(k, state);
     }
+    if state.tab == Tab::Redirects {
+        return redirect_table(k, state);
+    }
     if state.tab == Tab::Internal && state.internal_view == InternalView::DuplicateContent {
         return content_table(k, state);
     }
@@ -14374,8 +14988,7 @@ fn table(k: &Kit, state: &State) -> El {
                     .min(160.0)
                     .sortable(),
             ),
-        Tab::Sitemaps => table,
-        Tab::Coverage => table,
+        Tab::Sitemaps | Tab::Coverage | Tab::Redirects => table,
     };
     table
         .cell(move |state: &State, row, column| {
@@ -15551,6 +16164,359 @@ fn selected_list_entry(state: &State) -> Option<&url_list::Entry> {
         .find(|entry| entry.source_row == source_row)
 }
 
+fn redirect_panel(k: &Kit, state: &State) -> El {
+    let disabled = state.phase.active();
+    let mut actions = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            Button::new("Load CSV…")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(disabled)
+                .on_press_tx(choose_redirect_file)
+                .build(k)
+                .key("redirect-load"),
+        )
+        .child(
+            Button::new("Preview map")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(disabled)
+                .on_press(preview_redirect_paste)
+                .build(k)
+                .key("redirect-preview"),
+        )
+        .child(
+            Button::new("Clear")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(disabled)
+                .on_press(clear_redirect)
+                .build(k)
+                .key("redirect-clear"),
+        );
+    let source = if state.redirect_file_label.is_empty() {
+        "Pasted redirect map".to_string()
+    } else {
+        state.redirect_file_label.clone()
+    };
+    actions = actions.child(
+        text(source)
+            .font(k.ty.text_xsmall)
+            .color(k.c.text_muted)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
+    let mut body = col().w_full().gap(8.0).pt(8.0).child(actions).child(
+        rune_kit::TextArea::new(&state.redirect_input)
+            .label("Redirect map CSV")
+            .placeholder("old_url,expected_url\nhttps://old.example/a,https://new.example/a")
+            .width(None)
+            .rows(3)
+            .max_height(104.0)
+            .disabled(disabled)
+            .on_edit(|state: &mut State| &mut state.redirect_input)
+            .on_change(|state: &mut State, _| {
+                state.field_errors.clear();
+                state.redirect_file_label.clear();
+                state.redirect_preview = None;
+                state.redirect_preview_error = None;
+            })
+            .build(k)
+            .key("redirect-input"),
+    );
+    let summary = if state.phase.active() {
+        state.redirect_message.clone()
+    } else if let Some(preview) = state.redirect_preview.as_ref() {
+        format!(
+            "{} rows · {} valid · {} invalid · {} identical · {} duplicate · {} conflicting",
+            preview.total(),
+            preview.valid,
+            preview.invalid,
+            preview.identical,
+            preview.duplicate_source,
+            preview.conflicting
+        )
+    } else if !state.redirect_rows.is_empty() {
+        redirect_summary_text(state)
+    } else {
+        "Paste CSV or load a file, then choose Preview map.".into()
+    };
+    body = body.child(
+        text(summary)
+            .font(k.ty.text_xsmall)
+            .color(if state.redirect_preview_error.is_some() {
+                k.c.warning.fg
+            } else {
+                k.c.text_muted
+            })
+            .wrap()
+            .w_full()
+            .key("redirect-summary"),
+    );
+    if !redirect_can_start(state) && !disabled && state.redirect_preview.is_some() {
+        body = body.child(
+            text("No valid rows are ready. Fix the input issues, then preview again.")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .key("redirect-start-hint"),
+        );
+    }
+    if let Some(error) = &state.redirect_preview_error {
+        body = body.child(
+            text(error.clone())
+                .font(k.ty.text_small)
+                .color(k.c.danger.fg)
+                .wrap()
+                .w_full()
+                .key("redirect-error")
+                .live_region(rune::LiveRegion::Assertive),
+        );
+    }
+    body
+}
+
+fn redirect_summary(k: &Kit, state: &State) -> El {
+    let mut passed = 0;
+    let mut warnings = 0;
+    let mut attention = 0;
+    let mut unverified = 0;
+    let mut unchecked = 0;
+    for row in &state.redirect_rows {
+        if row.is_local_issue() {
+            attention += 1;
+            continue;
+        }
+        match row.verdict {
+            redirect_map::Verdict::Passed => passed += 1,
+            redirect_map::Verdict::PassedWithWarnings => warnings += 1,
+            redirect_map::Verdict::NeedsAttention => attention += 1,
+            redirect_map::Verdict::Unverified => unverified += 1,
+            redirect_map::Verdict::NotChecked => unchecked += 1,
+        }
+    }
+    let summary = format!(
+        "{} input rows · {passed} passed · {warnings} warnings · {attention} needs attention · {unverified} unverified · {unchecked} not checked",
+        state.redirect_rows.len()
+    );
+    row()
+        .key("redirect-verdict-summary")
+        .w_full()
+        .px(GUTTER)
+        .py(6.0)
+        .center_y()
+        .child(
+            text(summary)
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+fn redirect_table(k: &Kit, state: &State) -> El {
+    let kit = k.clone();
+    Table::new(
+        |state: &State| &state.table,
+        |state: &mut State| &mut state.table,
+        |state: &State| state.list_visible.len(),
+        |state: &State, row| Cow::Borrowed(redirect_visible_id_ref(state, row).unwrap_or("")),
+    )
+    .name("Redirect map")
+    .style(table_style(k))
+    .zebra(false)
+    .column(
+        TableColumn::new("source", "ROW")
+            .width(88.0)
+            .align(Align::End)
+            .sortable(),
+    )
+    .column(
+        TableColumn::new("old", "OLD URL")
+            .flex(1.5)
+            .min(150.0)
+            .sortable(),
+    )
+    .column(
+        TableColumn::new("expected", "EXPECTED URL")
+            .flex(1.5)
+            .min(150.0)
+            .sortable(),
+    )
+    .column(
+        TableColumn::new("verdict", "VERDICT")
+            .width(150.0)
+            .sortable(),
+    )
+    .column(
+        TableColumn::new("status", "HTTP")
+            .width(76.0)
+            .align(Align::End)
+            .sortable(),
+    )
+    .column(
+        TableColumn::new("final", "ACTUAL DESTINATION")
+            .flex(1.4)
+            .min(140.0)
+            .sortable(),
+    )
+    .on_sort(|state: &mut State, column, dir, _| set_list_sort(state, column, dir))
+    .on_select(|state: &mut State, id, _tx| {
+        state.list_view.selected = Some(id.to_string());
+        state.details_open = true;
+    })
+    .cell(move |state: &State, row, column| {
+        let Some(entry) = redirect_row_at(state, row) else {
+            return Cell::text("");
+        };
+        cell_redirect(&kit, entry, column)
+    })
+    .build(state, k)
+}
+
+fn cell_redirect(k: &Kit, entry: &redirect_map::Row, column: &str) -> Cell {
+    match column {
+        "source" => Cell::text(entry.source_row.to_string()).mono(),
+        "old" => Cell::text(entry.old_url.clone()),
+        "expected" => Cell::text(entry.expected_url.clone()),
+        "verdict" => {
+            let color = if entry.is_finding() {
+                k.c.danger.fg
+            } else if entry.is_incomplete()
+                || entry.verdict == redirect_map::Verdict::PassedWithWarnings
+            {
+                k.c.warning.fg
+            } else if entry.verdict == redirect_map::Verdict::Passed {
+                k.c.text_muted
+            } else {
+                k.c.text_faint
+            };
+            Cell::text(entry.display_verdict()).color(color)
+        }
+        "status" => {
+            if entry.final_status == 0 {
+                Cell::text("—").mono().muted()
+            } else {
+                status_cell(k, entry.final_status)
+            }
+        }
+        "final" => {
+            if entry.final_url.is_empty() {
+                Cell::text("—").mono().muted()
+            } else {
+                Cell::text(entry.final_url.clone())
+            }
+        }
+        _ => Cell::text(""),
+    }
+}
+
+fn redirect_detail(k: &Kit, state: &State) -> El {
+    let panel = col()
+        .key("redirect-detail")
+        .w(320.0)
+        .h_full()
+        .gap(10.0)
+        .px(14.0)
+        .py(12.0)
+        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_weak);
+    let Some(entry) = selected_redirect_row(state) else {
+        return panel.child(micro(k, "Redirect row")).child(
+            text("Select a redirect row to inspect its expected destination, actual destination and chain.")
+                .font(k.ty.body)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    };
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!("Source row {}", entry.source_row));
+    if !entry.old_url.is_empty() {
+        lines.push(format!("Old URL: {}", entry.old_url));
+    }
+    if !entry.expected_url.is_empty() {
+        lines.push(format!("Expected destination: {}", entry.expected_url));
+    }
+    lines.push(format!("Verdict: {}", entry.display_verdict()));
+    if !entry.reason.is_empty() {
+        lines.push(format!("Reason: {}", entry.reason));
+    }
+    if !entry.final_url.is_empty() {
+        lines.push(format!("Actual destination: {}", entry.final_url));
+    }
+    if entry.final_status != 0 {
+        lines.push(format!("Final status: {}", entry.final_status));
+    }
+    if entry.hops.is_empty() {
+        lines.push("Chain: no requests were made".into());
+    } else {
+        lines.push("Chain:".into());
+        for (index, hop) in entry.hops.iter().enumerate() {
+            let status = if hop.status == 0 {
+                "ERR".to_string()
+            } else {
+                hop.status.to_string()
+            };
+            lines.push(format!("  {}. {status} {}", index + 1, hop.url));
+            if !hop.location.is_empty() && hop.location != hop.url {
+                lines.push(format!("     → {}", hop.location));
+            }
+            if !hop.error.is_empty() {
+                lines.push(format!("     {}", hop.error));
+            }
+        }
+    }
+    if entry.input != redirect_map::InputState::Valid {
+        lines.push(format!("Input issue: {}", entry.input.label()));
+    }
+    if let Some(row) = entry.duplicate_of {
+        lines.push(format!("Duplicate of source row {row}"));
+    }
+    if let Some(row) = entry.conflict_with {
+        lines.push(format!("Conflicts with source row {row}"));
+    }
+    let mut actions = row().gap(6.0);
+    actions = actions.child(
+        IconButton::new(k.glyph.close)
+            .variant(IconButtonVariant::GhostMuted)
+            .label("Close redirect details")
+            .help("Close redirect details")
+            .on_press(|state: &mut State| state.details_open = false)
+            .build(k)
+            .key("redirect-close"),
+    );
+    let body = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            text(lines.join("\n"))
+                .font(k.ty.text_small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    panel
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(micro(k, "Redirect row"))
+                .child(el().grow(1.0))
+                .child(actions),
+        )
+        .child(body)
+}
+
 fn coverage_table(k: &Kit, state: &State) -> El {
     let kit = k.clone();
     Table::new(
@@ -16619,6 +17585,9 @@ fn detail(k: &Kit, state: &State) -> El {
     if state.tab == Tab::Coverage {
         return coverage_detail(k, state);
     }
+    if state.tab == Tab::Redirects {
+        return redirect_detail(k, state);
+    }
     if state.tab == Tab::Internal && state.internal_view == InternalView::DuplicateContent {
         return content_detail(k, state);
     }
@@ -16912,7 +17881,7 @@ fn primary_issue(tab: Tab, page: &Page, audit: &Audit) -> String {
         Tab::Images => "No missing image alt text".into(),
         Tab::Links => "No broken link observed in this crawl".into(),
         Tab::Overview | Tab::Issues | Tab::Internal => page.indexability.label.text().to_string(),
-        Tab::Sitemaps | Tab::Coverage => "No issue".into(),
+        Tab::Sitemaps | Tab::Coverage | Tab::Redirects => "No issue".into(),
     }
 }
 
@@ -17139,7 +18108,7 @@ fn inspector_lead(k: &Kit, state: &State, page: &Page) -> El {
         Tab::Links => {
             lead = lead.child(links_lead(k, state, page));
         }
-        Tab::Sitemaps | Tab::Coverage => {}
+        Tab::Sitemaps | Tab::Coverage | Tab::Redirects => {}
     }
     lead
 }
@@ -19386,6 +20355,101 @@ fn scene_url_list(state: &mut State) {
     refresh_list_visible_forced(state);
 }
 
+fn scene_redirect_map(state: &mut State) {
+    let input = "old_url,expected_url\n\
+        https://old.example.com/products/widget,https://www.example.com/products/widget\n\
+        https://old.example.com/guides/launch,https://www.example.com/guides/launch\n\
+        https://old.example.com/pricing,https://www.example.com/pricing\n\
+        https://old.example.com/legacy,https://www.example.com/new\n\
+        https://old.example.com/downloads,https://www.example.com/downloads\n\
+        not-a-url,https://www.example.com/fix-this";
+    let preview = redirect_map::parse_paste(input).expect("redirect scene map");
+    let mut rows = preview.rows.clone();
+    rows[0].verdict = redirect_map::Verdict::Passed;
+    rows[0].reason = "Matched the expected URL".into();
+    rows[0].final_url = rows[0].expected_url.clone();
+    rows[0].final_status = 200;
+    rows[0].hops = vec![
+        redirect_map::Hop {
+            url: rows[0].old_url.clone(),
+            status: 301,
+            location: rows[0].expected_url.clone(),
+            error: String::new(),
+        },
+        redirect_map::Hop {
+            url: rows[0].expected_url.clone(),
+            status: 200,
+            location: String::new(),
+            error: String::new(),
+        },
+    ];
+    rows[1].verdict = redirect_map::Verdict::PassedWithWarnings;
+    rows[1].reason = "Matched the expected URL · Temporary redirect (HTTP 302)".into();
+    rows[1].final_url = rows[1].expected_url.clone();
+    rows[1].final_status = 200;
+    rows[1].hops = vec![
+        redirect_map::Hop {
+            url: rows[1].old_url.clone(),
+            status: 302,
+            location: rows[1].expected_url.clone(),
+            error: String::new(),
+        },
+        redirect_map::Hop {
+            url: rows[1].expected_url.clone(),
+            status: 200,
+            location: String::new(),
+            error: String::new(),
+        },
+    ];
+    rows[2].verdict = redirect_map::Verdict::NeedsAttention;
+    rows[2].reason = "Final destination does not match the expected URL (HTTP 200)".into();
+    rows[2].final_url = "https://www.example.com/".into();
+    rows[2].final_status = 200;
+    rows[2].hops = vec![
+        redirect_map::Hop {
+            url: rows[2].old_url.clone(),
+            status: 301,
+            location: rows[2].final_url.clone(),
+            error: String::new(),
+        },
+        redirect_map::Hop {
+            url: rows[2].final_url.clone(),
+            status: 200,
+            location: String::new(),
+            error: String::new(),
+        },
+    ];
+    rows[3].verdict = redirect_map::Verdict::Unverified;
+    rows[3].unverified = Some(redirect_map::UnverifiedKind::Timeout);
+    rows[3].reason = "Timed out before a final response".into();
+    rows[3].hops = vec![redirect_map::Hop {
+        url: rows[3].old_url.clone(),
+        status: 0,
+        location: String::new(),
+        error: "request timed out".into(),
+    }];
+
+    state.redirect_mode = true;
+    state.list_mode = false;
+    state.tab = Tab::Redirects;
+    state.redirect_input.replace_text(input);
+    state.redirect_preview = Some(Arc::new(preview));
+    state.redirect_filter_touched = true;
+    state.phase = RunPhase::Completed;
+    finish_redirect_validation(
+        state,
+        redirect_map::RunResult {
+            rows,
+            stopped: false,
+        },
+    );
+    state.list_view.filter = CheckFilter::All;
+    refresh_redirect_visible_forced(state);
+    state.list_view.selected = Some("4".into());
+    state.table.select("4");
+    state.details_open = true;
+}
+
 fn scene_links(state: &mut State) {
     load_sample(state);
     switch_tab(state, Tab::Links);
@@ -20416,6 +21480,7 @@ fn main() {
             ("images", scene_images),
             ("links", scene_links),
             ("url-list", scene_url_list),
+            ("redirect-map", scene_redirect_map),
             ("link-evidence", scene_link_evidence),
             ("link-evidence-detail", scene_link_evidence_detail),
             ("inventory-scope", scene_inventory_scope),
@@ -23252,6 +24317,23 @@ mod tests {
         assert!(
             cancel.load(Ordering::Relaxed),
             "app close cancels the detached crawl worker"
+        );
+    }
+
+    #[test]
+    fn closing_the_app_stops_redirect_validation() {
+        let mut state = init();
+        let (_tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.redirect_job = Some(RedirectJob {
+            rx,
+            cancel: cancel.clone(),
+            stopping: false,
+        });
+        stop_owned_work(&mut state);
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "app close cancels the detached redirect worker"
         );
     }
 
@@ -27581,5 +28663,204 @@ mod tests {
         assert!(rt.find("list-load").is_some());
         assert!(rt.find("crawl").is_some());
         assert!(rt.find("depth-limit").is_none());
+    }
+
+    #[test]
+    fn redirect_mode_renders_map_input_and_preview_actions_offline() {
+        let mut state = init();
+        state.redirect_mode = true;
+        state.tab = Tab::Redirects;
+        let mut rt = test_runtime(state);
+        rt.frame(0.016);
+        for key in [
+            "mode-redirects",
+            "redirect-input",
+            "redirect-preview",
+            "redirect-load",
+            "crawl",
+            "tab-redirects",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} missing");
+        }
+        assert!(rt.find("url").is_none());
+        assert!(rt.find("depth-limit").is_none());
+    }
+
+    #[test]
+    fn redirect_map_scene_renders_results_and_selected_chain_details() {
+        for (width, height) in [(880.0, 560.0), (1180.0, 740.0)] {
+            let mut state = init();
+            scene_redirect_map(&mut state);
+            assert_eq!(selected_redirect_row(&state).unwrap().source_row, 4);
+            let mut rt = Runtime::new(
+                state,
+                view,
+                (width, height),
+                Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            rt.frame(0.016);
+            for key in ["mode-redirects", "redirect-summary", "redirect-detail"] {
+                assert!(rt.find(key).is_some(), "{key} missing at {width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn redirect_preview_accounts_for_every_input_and_ui_csv_agree() {
+        let mut state = init();
+        state.redirect_mode = true;
+        state.tab = Tab::Redirects;
+        state.redirect_input.replace_text(
+            "old_url,expected_url\n\
+             https://old.test/a,https://new.test/a\n\
+             not-a-url,https://new.test/b\n\
+             https://old.test/same,https://old.test/same\n\
+             https://old.test/dup,https://new.test/dup\n\
+             https://old.test/dup,https://new.test/dup\n\
+             https://old.test/conflict,https://new.test/x\n\
+             https://old.test/conflict,https://new.test/y\n",
+        );
+        preview_redirect_paste(&mut state);
+        assert!(state.redirect_preview_error.is_none());
+        assert_eq!(state.redirect_rows.len(), 7);
+        assert_eq!(
+            state.redirect_rows[0].input,
+            redirect_map::InputState::Valid
+        );
+        assert_eq!(
+            state.redirect_rows[1].input,
+            redirect_map::InputState::Invalid
+        );
+        assert_eq!(
+            state.redirect_rows[2].input,
+            redirect_map::InputState::Identical
+        );
+        assert_eq!(
+            state.redirect_rows[4].input,
+            redirect_map::InputState::DuplicateSource
+        );
+        assert_eq!(
+            state.redirect_rows[5].input,
+            redirect_map::InputState::ConflictingDestination
+        );
+        // A local issue is never shown or exported as a successful verdict.
+        assert_eq!(state.redirect_rows[1].display_verdict(), "Invalid URL");
+        assert_eq!(
+            state.redirect_rows[5].display_verdict(),
+            "Conflicting destination"
+        );
+        assert_eq!(visible_len(&state), 7);
+        let mut rt = test_runtime(state);
+        rt.frame(0.016);
+        for key in [
+            "redirect-summary",
+            "redirect-verdict-summary",
+            "grid",
+            "export-csv",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} missing");
+        }
+        let rows = rt
+            .state
+            .redirect_rows
+            .iter()
+            .map(redirect_map::csv_row)
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 7);
+        assert_eq!(
+            rows.iter().map(|row| row[0].as_str()).collect::<Vec<_>>(),
+            vec!["2", "3", "4", "5", "6", "7", "8"]
+        );
+        let csv = calmtoad::export::to_csv(redirect_map::CSV_HEADERS, &rows);
+        assert!(csv.starts_with("\"SOURCE ROW\",\"OLD URL\""));
+        assert!(csv.contains("\"Invalid URL\""));
+        assert!(csv.contains("\"Conflicting destination\""));
+    }
+
+    #[test]
+    fn redirect_filtering_never_drops_input_rows_from_the_export() {
+        let mut state = init();
+        state.redirect_mode = true;
+        state.tab = Tab::Redirects;
+        state.redirect_input.replace_text(
+            "old_url,expected_url\n\
+             https://old.test/a,https://new.test/a\n\
+             not-a-url,https://new.test/b\n",
+        );
+        preview_redirect_paste(&mut state);
+        state.redirect_rows[0].verdict = redirect_map::Verdict::Passed;
+        state.list_view.filter = CheckFilter::Findings;
+        refresh_redirect_visible_forced(&mut state);
+        assert_eq!(
+            visible_len(&state),
+            1,
+            "the invalid row is the only finding"
+        );
+        let exported = state
+            .redirect_rows
+            .iter()
+            .map(redirect_map::csv_row)
+            .collect::<Vec<_>>();
+        assert_eq!(exported.len(), 2, "filtering never removes an input row");
+        assert_eq!(exported[0][5], "Passed");
+        assert_eq!(exported[1][5], "Invalid URL");
+    }
+
+    #[test]
+    fn redirect_completion_defaults_to_findings_but_preserves_a_chosen_filter() {
+        let preview = redirect_map::parse_paste(
+            "old_url,expected_url\n\
+             https://old.test/a,https://new.test/a\n\
+             https://old.test/b,https://new.test/b\n",
+        )
+        .unwrap();
+        let fetch = |url: &str| {
+            if url.ends_with("/robots.txt") {
+                return redirect_map::Fetched {
+                    status: 404,
+                    ..redirect_map::Fetched::default()
+                };
+            }
+            match url {
+                "https://old.test/a" => redirect_map::Fetched {
+                    status: 200,
+                    ..redirect_map::Fetched::default()
+                },
+                "https://old.test/b" => redirect_map::Fetched {
+                    status: 301,
+                    location: "https://new.test/b".into(),
+                    ..redirect_map::Fetched::default()
+                },
+                _ => redirect_map::Fetched {
+                    status: 200,
+                    ..redirect_map::Fetched::default()
+                },
+            }
+        };
+        let cancel = AtomicBool::new(false);
+        let result = redirect_map::validate_with_fetch(&preview, fetch, &cancel, &mut |_| {});
+
+        let mut default_state = init();
+        default_state.redirect_mode = true;
+        default_state.tab = Tab::Redirects;
+        finish_redirect_validation(&mut default_state, result.clone());
+        assert_eq!(default_state.list_view.filter, CheckFilter::Findings);
+        assert_eq!(visible_len(&default_state), 1);
+        assert_eq!(
+            redirect_row_at(&default_state, 0).unwrap().verdict,
+            redirect_map::Verdict::NeedsAttention
+        );
+
+        let mut chosen_state = init();
+        chosen_state.redirect_mode = true;
+        chosen_state.tab = Tab::Redirects;
+        chosen_state.redirect_filter_touched = true;
+        chosen_state.list_view.filter = CheckFilter::All;
+        finish_redirect_validation(&mut chosen_state, result);
+        assert_eq!(chosen_state.list_view.filter, CheckFilter::All);
+        assert_eq!(visible_len(&chosen_state), 2);
     }
 }

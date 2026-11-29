@@ -292,7 +292,7 @@ pub enum CrawlOutcome {
 }
 
 #[derive(Clone, Debug, Default)]
-struct Robots {
+pub(crate) struct Robots {
     rules: Vec<RobotsRule>,
     crawl_delay_ms: u64,
     /// `Sitemap:` declarations, which are independent of user-agent groups.
@@ -307,7 +307,7 @@ struct RobotsRule {
 }
 
 impl Robots {
-    fn parse(body: &str, user_agent: &str) -> Self {
+    pub(crate) fn parse(body: &str, user_agent: &str) -> Self {
         #[derive(Default)]
         struct Group {
             agents: Vec<String>,
@@ -413,7 +413,7 @@ impl Robots {
         }
     }
 
-    fn allows(&self, path: &str) -> bool {
+    pub(crate) fn allows(&self, path: &str) -> bool {
         let mut best: Option<(usize, bool)> = None;
         for rule in &self.rules {
             if !pattern_matches(&rule.pattern, path) {
@@ -468,7 +468,7 @@ fn pattern_matches(pattern: &str, path: &str) -> bool {
     !anchored || rest.is_empty()
 }
 
-fn request_path(url: &Url) -> Cow<'_, str> {
+pub(crate) fn request_path(url: &Url) -> Cow<'_, str> {
     match url.query() {
         Some(query) => Cow::Owned(format!("{}?{}", url.path(), query)),
         None => Cow::Borrowed(url.path()),

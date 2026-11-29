@@ -90,9 +90,11 @@ The `browser`, `browser-details`, `browser-evidence` (expanded details), and `br
 
 The workflow scenes are offline. `structured-data-pages` and `structured-data-blocks` show the JSON-LD Pages/Blocks views, findings, literal types, incomplete coverage and the raw block inspector. `filter-empty`, `filter-findings` and `filter-incomplete` cover search/check-state outcomes; `titles-duplicate`, `h1-multiple`, `links-detail`, `response-redirect`, `canonical-detail` and `images-detail` open the contextual inspectors; `run-details`, `invalid-input`, `preparing`, `stopping`, `limited` and `failed` show run/setup state. `update-with-results` and `update-ready-with-results` keep an update strip over a populated table. `issues` and `issues-sample` show the Issues view (a homepage error first; a selected duplicate-title finding). `empty` shows the first-run welcome and `preparing` the live crawl panel. Render the views plus Sitemap Files at 880x560 and 1180x740 in both themes, e.g.:
 
+`redirect-map` shows an offline redirect-map preview with passed, warning, attention, timeout and invalid rows, plus the selected row's chain details.
+
 ```sh
 for size in 880x560 1180x740; do for theme in light dark; do
-  for scene in sample issues issues-sample titles meta h1 response canonical images links sitemaps sitemap-files; do
+  for scene in sample issues issues-sample titles meta h1 response canonical images links sitemaps sitemap-files redirect-map; do
     cargo run -- --scene "$scene" --snap "shots/${scene}-${size}-${theme}.png" --size "$size" --theme "$theme"
   done
 done; done
