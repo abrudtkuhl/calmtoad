@@ -166,11 +166,11 @@ fn issues_all_clear(k: &Kit, state: &State) -> El {
 fn issues_list(k: &Kit, state: &State) -> El {
     let review = &state.overview_model.review;
     let selected = selected_issue(state).map(|item| item.kind);
-    let mut list = col().w_full().min_w(0.0).gap(2.0).px(12.0).py(14.0);
+    let mut list = col().w_full().min_w(0.0).gap(2.0).px(8.0).py(14.0);
     list = list.child(
         row()
             .w_full()
-            .px(8.0)
+            .px(12.0)
             .pb(6.0)
             .gap(8.0)
             .center_y()
@@ -185,7 +185,7 @@ fn issues_list(k: &Kit, state: &State) -> El {
             )
             .child(
                 Button::new("Share report")
-                    .variant(ButtonVariant::Ghost)
+                    .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(export_lifecycle_busy(state))
                     .help("Save every issue, fix and coverage gap as one HTML file anyone can open")
@@ -202,7 +202,7 @@ fn issues_list(k: &Kit, state: &State) -> El {
         list = list.child(
             row()
                 .w_full()
-                .px(8.0)
+                .px(12.0)
                 .pt(12.0)
                 .pb(4.0)
                 .gap(8.0)
@@ -233,7 +233,7 @@ fn browse_by_check(k: &Kit, state: &State) -> El {
     col()
         .w_full()
         .gap(6.0)
-        .px(8.0)
+        .px(12.0)
         .pt(18.0)
         .child(micro(k, "Browse by check"))
         .child(check_table_links(k, state, "issues-table"))
