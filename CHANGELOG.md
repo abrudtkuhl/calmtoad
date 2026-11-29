@@ -5,6 +5,8 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-11-29
+
 ### Added
 
 - **See every issue and how to fix it.** A new **Issues** tab lists every finding, not just the top three, grouped into **Fix first**, **Fix next** and **Polish**. Select one to read why it matters, concrete fix steps and the affected URLs; each URL and **Open in table** still opens the exact table, filter, row and inspector.
