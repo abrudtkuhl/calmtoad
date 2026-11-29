@@ -8559,6 +8559,7 @@ fn overview_triage_strip(k: &Kit, state: &State) -> El {
                 label: &'static str,
                 dot_color: Option<Color>,
                 active: bool,
+                enabled: bool,
                 help: &'static str,
                 on_press: TriageAction| {
         let num_font = overview_ledger_num_style();
@@ -8573,6 +8574,7 @@ fn overview_triage_strip(k: &Kit, state: &State) -> El {
         Button::new(format!("{label}: {value}"))
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
+            .disabled(!enabled)
             .label_with(move |_, _| {
                 row()
                     .w_full()
@@ -8669,6 +8671,7 @@ fn overview_triage_strip(k: &Kit, state: &State) -> El {
             "Fix first",
             (first > 0).then_some(k.c.danger.fg),
             first > 0,
+            first > 0,
             "Errors and indexing blocks that stop pages from being reached or listed",
             Box::new(move |state: &mut State| issues::open_issue(state, first_kind)),
         ))
@@ -8678,6 +8681,7 @@ fn overview_triage_strip(k: &Kit, state: &State) -> El {
             next.to_string(),
             "Fix next",
             (next > 0).then_some(k.c.warning.fg),
+            next > 0,
             next > 0,
             "Missing or repeated on-page signals and broken paths",
             Box::new(move |state: &mut State| issues::open_issue(state, next_kind)),
@@ -8689,6 +8693,7 @@ fn overview_triage_strip(k: &Kit, state: &State) -> El {
             "Polish",
             (polish > 0).then_some(k.c.text_faint),
             polish > 0,
+            polish > 0,
             "Length advisories, alt text and redirect hops",
             Box::new(move |state: &mut State| issues::open_issue(state, polish_kind)),
         ))
@@ -8699,6 +8704,7 @@ fn overview_triage_strip(k: &Kit, state: &State) -> El {
             fourth_label,
             fourth_dot,
             fourth_active,
+            true,
             fourth_help,
             fourth_action,
         ))
@@ -20919,6 +20925,25 @@ mod tests {
             rt.state.overview_all_checks_open,
             "clicking Checks clean expands All checks"
         );
+    }
+
+    #[test]
+    fn overview_triage_empty_tiers_cannot_open_an_unrelated_issue() {
+        let mut state = init();
+        scene_overview_clean(&mut state);
+        assert!(state.overview_model.review.is_empty());
+        let mut rt = test_runtime(state);
+        rt.frame(0.016);
+
+        for key in [
+            "overview-triage-first",
+            "overview-triage-next",
+            "overview-triage-polish",
+        ] {
+            click_key(&mut rt, key);
+            assert_eq!(rt.state.tab, Tab::Overview);
+            assert_eq!(rt.state.issue_selected, None);
+        }
     }
 
     #[test]
