@@ -541,6 +541,7 @@ impl ReviewCandidate {
 pub(super) struct CheckRow {
     pub group: OverviewGroup,
     pub status: CheckStatus,
+    pub signal: Signal,
     pub affected: usize,
     pub eligible: usize,
     pub partial: usize,
@@ -578,6 +579,7 @@ pub(super) struct OptionalRow {
     pub key: &'static str,
     pub label: &'static str,
     pub status: CheckStatus,
+    pub signal: Signal,
     pub affected: usize,
     pub eligible: usize,
     pub partial: usize,
@@ -1609,10 +1611,41 @@ fn check_rows(
         ""
     };
 
+    let response_signal =
+        if homepage.affected + server.affected + fetch.affected + client.affected > 0 {
+            Signal::Red
+        } else if oc.response_redirect > 0 {
+            Signal::Amber
+        } else {
+            Signal::Muted
+        };
+    let indexing_signal = if noindex.affected > 0 {
+        Signal::Red
+    } else if canonical_elsewhere.affected + canonical_review.affected > 0 || content_partial > 0 {
+        Signal::Amber
+    } else {
+        Signal::Muted
+    };
+    let status_signal = |status: CheckStatus| match status {
+        CheckStatus::Findings | CheckStatus::Partial => Signal::Amber,
+        CheckStatus::Clean | CheckStatus::NotRun => Signal::Muted,
+    };
+
+    let titles_status = check_status(counts.title, oc.titles_eligible, content_partial);
+    let descriptions_status = check_status(counts.meta, oc.descriptions_eligible, content_partial);
+    let headings_status = check_status(counts.h1, oc.headings_eligible, content_partial);
+    let images_status = if oc.pages > 0 && oc.images_eligible == 0 {
+        CheckStatus::Clean
+    } else {
+        check_status(counts.images, oc.images_eligible, content_partial)
+    };
+    let links_status = check_status(counts.links, oc.links_eligible, content_partial);
+
     let rows = vec![
         CheckRow {
             group: OverviewGroup::Response,
             status: check_status(counts.response, counts.pages, 0),
+            signal: response_signal,
             affected: counts.response,
             eligible: counts.pages,
             partial: 0,
@@ -1622,6 +1655,7 @@ fn check_rows(
         CheckRow {
             group: OverviewGroup::Indexability,
             status: check_status(oc.indexability, counts.pages, content_partial),
+            signal: indexing_signal,
             affected: oc.indexability,
             eligible: counts.pages,
             partial: content_partial,
@@ -1630,7 +1664,8 @@ fn check_rows(
         },
         CheckRow {
             group: OverviewGroup::Titles,
-            status: check_status(counts.title, oc.titles_eligible, content_partial),
+            status: titles_status,
+            signal: status_signal(titles_status),
             affected: counts.title,
             eligible: oc.titles_eligible,
             partial: content_partial,
@@ -1639,7 +1674,8 @@ fn check_rows(
         },
         CheckRow {
             group: OverviewGroup::Descriptions,
-            status: check_status(counts.meta, oc.descriptions_eligible, content_partial),
+            status: descriptions_status,
+            signal: status_signal(descriptions_status),
             affected: counts.meta,
             eligible: oc.descriptions_eligible,
             partial: content_partial,
@@ -1648,7 +1684,8 @@ fn check_rows(
         },
         CheckRow {
             group: OverviewGroup::Headings,
-            status: check_status(counts.h1, oc.headings_eligible, content_partial),
+            status: headings_status,
+            signal: status_signal(headings_status),
             affected: counts.h1,
             eligible: oc.headings_eligible,
             partial: content_partial,
@@ -1657,11 +1694,8 @@ fn check_rows(
         },
         CheckRow {
             group: OverviewGroup::Images,
-            status: if oc.pages > 0 && oc.images_eligible == 0 {
-                CheckStatus::Clean
-            } else {
-                check_status(counts.images, oc.images_eligible, content_partial)
-            },
+            status: images_status,
+            signal: status_signal(images_status),
             affected: counts.images,
             eligible: oc.images_eligible,
             partial: content_partial,
@@ -1670,7 +1704,8 @@ fn check_rows(
         },
         CheckRow {
             group: OverviewGroup::Links,
-            status: check_status(counts.links, oc.links_eligible, content_partial),
+            status: links_status,
+            signal: status_signal(links_status),
             affected: counts.links,
             eligible: oc.links_eligible,
             partial: content_partial,
@@ -1699,10 +1734,16 @@ fn optional_rows(
     accessibility_enabled: bool,
 ) -> Vec<OptionalRow> {
     let mut rows = Vec::new();
+    let status_signal = |status: CheckStatus| match status {
+        CheckStatus::Findings | CheckStatus::Partial => Signal::Amber,
+        CheckStatus::Clean | CheckStatus::NotRun => Signal::Muted,
+    };
+    let sf_status = check_status(oc.sitemap_file_findings, oc.sitemap_file_total, 0);
     let sitemap_files = OptionalRow {
         key: "overview-sitemap-files",
         label: "Sitemap files",
-        status: check_status(oc.sitemap_file_findings, oc.sitemap_file_total, 0),
+        status: sf_status,
+        signal: status_signal(sf_status),
         affected: oc.sitemap_file_findings,
         eligible: oc.sitemap_file_total,
         partial: 0,
@@ -1718,14 +1759,16 @@ fn optional_rows(
     };
     rows.push(sitemap_files);
 
+    let su_status = check_status(
+        oc.sitemap_url_findings,
+        oc.sitemap_checked,
+        oc.sitemap_checked_incomplete,
+    );
     let sitemap_urls = OptionalRow {
         key: "overview-sitemap-urls",
         label: "Sitemap URLs",
-        status: check_status(
-            oc.sitemap_url_findings,
-            oc.sitemap_checked,
-            oc.sitemap_checked_incomplete,
-        ),
+        status: su_status,
+        signal: status_signal(su_status),
         affected: oc.sitemap_url_findings,
         eligible: oc.sitemap_checked,
         partial: oc.sitemap_checked_incomplete,
@@ -1735,14 +1778,16 @@ fn optional_rows(
     };
     rows.push(sitemap_urls);
 
+    let sd_status = check_status(
+        oc.structured_urls,
+        oc.structured_eligible,
+        oc.structured_incomplete,
+    );
     let structured = OptionalRow {
         key: "overview-structured",
         label: "JSON-LD",
-        status: check_status(
-            oc.structured_urls,
-            oc.structured_eligible,
-            oc.structured_incomplete,
-        ),
+        status: sd_status,
+        signal: status_signal(sd_status),
         affected: oc.structured_urls,
         eligible: oc.structured_eligible,
         partial: oc.structured_incomplete,
@@ -1770,14 +1815,20 @@ fn optional_rows(
         } else {
             "No automated violations".into()
         };
+        let a11y_status = check_status(
+            oc.accessibility_urls,
+            oc.accessibility_eligible,
+            oc.accessibility_incomplete,
+        );
         OptionalRow {
             key: "overview-accessibility",
             label: "Accessibility",
-            status: check_status(
-                oc.accessibility_urls,
-                oc.accessibility_eligible,
-                oc.accessibility_incomplete,
-            ),
+            status: a11y_status,
+            signal: if oc.accessibility_urls > 0 {
+                Signal::Red
+            } else {
+                status_signal(a11y_status)
+            },
             affected: oc.accessibility_urls,
             eligible: oc.accessibility_eligible,
             partial: oc.accessibility_incomplete,
@@ -1790,6 +1841,7 @@ fn optional_rows(
             key: "overview-accessibility",
             label: "Accessibility",
             status: CheckStatus::NotRun,
+            signal: Signal::Muted,
             affected: 0,
             eligible: 0,
             partial: 0,
@@ -1832,6 +1884,7 @@ fn optional_rows(
         key: "overview-content-same",
         label: "Same-text pages",
         status: same_status,
+        signal: status_signal(same_status),
         affected: oc.content_same_urls,
         eligible: oc.content_exact_eligible,
         partial: 0,
@@ -1845,6 +1898,7 @@ fn optional_rows(
         key: "overview-content-similar",
         label: "Similar pages",
         status: similar_status,
+        signal: status_signal(similar_status),
         affected: oc.content_similar_urls,
         eligible: oc.content_near_eligible,
         partial: 0,
@@ -1868,6 +1922,7 @@ fn optional_rows(
             key: "overview-optional-link-checks",
             label: "Link checks",
             status,
+            signal: status_signal(status),
             affected: oc.link_findings,
             eligible: 0,
             partial: oc.link_incomplete,
@@ -1892,6 +1947,7 @@ fn optional_rows(
             key: "overview-optional-link-checks",
             label: "Link checks",
             status: CheckStatus::NotRun,
+            signal: Signal::Muted,
             affected: 0,
             eligible: 0,
             partial: 0,
@@ -2345,6 +2401,7 @@ mod tests {
         let check = CheckRow {
             group: OverviewGroup::Titles,
             status: CheckStatus::Findings,
+            signal: Signal::Amber,
             affected: 3,
             eligible: 2,
             partial: 1,
@@ -2357,6 +2414,7 @@ mod tests {
             key: "overview-structured",
             label: "JSON-LD",
             status: CheckStatus::Findings,
+            signal: Signal::Amber,
             affected: 3,
             eligible: 2,
             partial: 1,
@@ -2526,6 +2584,47 @@ mod tests {
                 .urls
                 .iter()
                 .any(|url| url == "https://example.com/pricing")
+        );
+    }
+
+    #[test]
+    fn check_row_signals_distinguish_blocking_warnings_and_clean() {
+        let mut state = init();
+        load_sample(&mut state);
+        let (_, _, model) = build(&state, false);
+        let signal_of = |group: OverviewGroup| {
+            model
+                .checks
+                .iter()
+                .find(|row| row.group == group)
+                .expect("core check row exists")
+                .signal
+        };
+        assert_eq!(
+            signal_of(OverviewGroup::Response),
+            Signal::Red,
+            "server/client errors make Response red"
+        );
+        assert_eq!(
+            signal_of(OverviewGroup::Indexability),
+            Signal::Red,
+            "noindex makes Indexing and canonical red"
+        );
+        assert_eq!(
+            signal_of(OverviewGroup::Titles),
+            Signal::Amber,
+            "title findings stay amber"
+        );
+
+        let mut clean = init();
+        super::super::scene_overview_clean(&mut clean);
+        let (_, _, clean_model) = build(&clean, false);
+        assert!(
+            clean_model
+                .checks
+                .iter()
+                .all(|row| row.signal == Signal::Muted),
+            "clean checks carry a muted signal"
         );
     }
 }

@@ -43,7 +43,7 @@ use rune::{
 };
 use rune_kit::{
     Button, ButtonVariant, Cell, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, Menu,
-    SegmentedControl, SortDir, Table, TableColumn, TableState, TableStyle, root,
+    SortDir, Table, TableColumn, TableState, TableStyle, root,
 };
 use scraper::Html;
 
@@ -6476,7 +6476,7 @@ fn topbar(k: &Kit, state: &State, counts: &Counts, inset: f32) -> El {
         .pl(GUTTER + inset)
         .pr(GUTTER)
         .center_y()
-        .gap(4.0)
+        .gap(10.0)
         .child(icon(&TOAD_MARK, 20.0).key("toad-mark").label("Calm Toad"))
         .child(tabs)
         .child(el().grow(1.0));
@@ -6710,58 +6710,153 @@ fn command_bar(k: &Kit, state: &State) -> El {
     block
 }
 
+/// Near-square segmented control matching the app's 4px-max radius system.
+/// Fits cleanly inside the 40px command bar (28px tall with 5px vertical/horizontal inset)
+/// and toolbar rows without the kit's 6px pill radius.
+struct SegmentOption<'a> {
+    label: &'a str,
+    key: Option<&'a str>,
+    help: Option<&'a str>,
+}
+
+impl<'a> SegmentOption<'a> {
+    fn new(label: &'a str) -> Self {
+        Self {
+            label,
+            key: None,
+            help: None,
+        }
+    }
+
+    fn key(mut self, key: &'a str) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    fn help(mut self, help: &'a str) -> Self {
+        self.help = Some(help);
+        self
+    }
+}
+
+fn segmented_picker(
+    k: &Kit,
+    a11y_label: &'static str,
+    options: &[SegmentOption<'_>],
+    selected: usize,
+    disabled: bool,
+    on_pick: impl Fn(&mut State, usize) + Clone + 'static,
+) -> El {
+    let n = options.len().max(1);
+    let font = TextStyle {
+        line_height: 13.0,
+        ..k.ty.ui
+    };
+    let mut track = row()
+        .role("radiogroup")
+        .focus_group()
+        .label(a11y_label)
+        .h(28.0)
+        .px(2.0)
+        .py(2.0)
+        .gap(2.0)
+        .center_y()
+        .radius(3.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak);
+    for (i, opt) in options.iter().enumerate() {
+        let on = selected == i;
+        let ink = if on { k.c.text_base } else { k.c.text_muted };
+        let mut label = text(opt.label)
+            .key("label")
+            .font(font)
+            .color(ink)
+            .truncate()
+            .a11y_hidden();
+        if !on && !disabled {
+            label = label.group_color(k.c.text_base);
+        }
+        let mut seg = row()
+            .key(
+                opt.key
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("segment{i}")),
+            )
+            .role("radio")
+            .focusable(!disabled)
+            .focus_selected(on)
+            .focus_ring(2.0, 1.0, k.c.border_focus)
+            .disabled(disabled)
+            .label(opt.label)
+            .position_in_set(i + 1, n)
+            .h_full()
+            .px(10.0)
+            .center()
+            .radius(k.radius.md)
+            .child(label);
+        if on {
+            seg = seg.fill(k.c.bg_base).box_shadow(rune::Shadow {
+                spread: 0.5,
+                color: k.c.border_base,
+                ..Default::default()
+            });
+        } else if !disabled {
+            seg = seg.hover(k.c.hover).press(k.c.pressed);
+        }
+        if disabled {
+            seg = seg.layer_opacity(0.45);
+        }
+        if let Some(help) = opt.help {
+            seg = seg.help(help);
+        }
+        if !disabled {
+            let on_pick = on_pick.clone();
+            seg = seg.on_press(move |state: &mut State| on_pick(state, i));
+        }
+        track = track.child(seg);
+    }
+    track
+}
+
 fn mode_picker(k: &Kit, state: &State) -> El {
     let disabled = state.phase.active();
-    let switch = |list_mode: bool| {
-        move |state: &mut State| {
-            if state.list_mode == list_mode {
-                return;
-            }
-            state.list_mode = list_mode;
-            state.field_errors.clear();
-            if !list_mode && state.tab == Tab::Coverage {
-                state.tab = Tab::Overview;
-            }
-            state.message = if list_mode {
-                "Paste URLs or load a TXT/CSV list, then preview it.".into()
-            } else {
-                "Site crawl mode. Enter a site URL to begin.".into()
-            };
-        }
-    };
+    let options = [
+        SegmentOption::new("Site")
+            .key("mode-site")
+            .help("Follow links from the site URL"),
+        SegmentOption::new("URL list")
+            .key("mode-list")
+            .help("Check exactly the URLs in a submitted list"),
+    ];
+    // 6px left accounts for the 1px outer bar border so left, top and bottom inner gaps are all 5px.
     row()
         .h_full()
-        .px(4.0)
-        .gap(1.0)
+        .pl(6.0)
+        .pr(5.0)
         .center_y()
-        .child(
-            Button::new("Site")
-                .variant(if state.list_mode {
-                    ButtonVariant::Ghost
+        .child(segmented_picker(
+            k,
+            "Crawl mode",
+            &options,
+            usize::from(state.list_mode),
+            disabled,
+            |state, index| {
+                let list_mode = index == 1;
+                if state.list_mode == list_mode {
+                    return;
+                }
+                state.list_mode = list_mode;
+                state.field_errors.clear();
+                if !list_mode && state.tab == Tab::Coverage {
+                    state.tab = Tab::Overview;
+                }
+                state.message = if list_mode {
+                    "Paste URLs or load a TXT/CSV list, then preview it.".into()
                 } else {
-                    ButtonVariant::Neutral
-                })
-                .control_size(ControlSize::Small)
-                .disabled(disabled)
-                .help("Follow links from the site URL")
-                .on_press(switch(false))
-                .build(k)
-                .key("mode-site"),
-        )
-        .child(
-            Button::new("URL list")
-                .variant(if state.list_mode {
-                    ButtonVariant::Neutral
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .disabled(disabled)
-                .help("Check exactly the URLs in a submitted list")
-                .on_press(switch(true))
-                .build(k)
-                .key("mode-list"),
-        )
+                    "Site crawl mode. Enter a site URL to begin.".into()
+                };
+            },
+        ))
 }
 
 fn list_can_start(state: &State) -> bool {
@@ -6791,7 +6886,7 @@ fn list_panel(k: &Kit, state: &State) -> El {
         .center_y()
         .child(
             Button::new("Load TXT or CSV…")
-                .variant(ButtonVariant::Ghost)
+                .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(disabled)
                 .on_press_tx(choose_list_file)
@@ -6845,7 +6940,7 @@ fn list_panel(k: &Kit, state: &State) -> El {
             .truncate(),
     );
 
-    let mut body = col().w_full().gap(6.0).pt(6.0).child(actions).child(
+    let mut body = col().w_full().gap(8.0).pt(8.0).child(actions).child(
         rune_kit::TextArea::new(&state.list_input)
             .label("URLs, one per line")
             .placeholder("https://example.com/page\nhttps://example.com/another?x=1")
@@ -6967,8 +7062,8 @@ fn url_field(k: &Kit, state: &State) -> El {
 fn pages_field(k: &Kit, state: &State) -> El {
     row()
         .h_full()
-        .px(8.0)
-        .gap(4.0)
+        .px(10.0)
+        .gap(6.0)
         .center_y()
         .child(micro(k, "Pages"))
         .child(
@@ -7013,33 +7108,32 @@ fn depth_field(k: &Kit, state: &State) -> El {
 }
 
 fn rendering_picker(k: &Kit, state: &State) -> El {
-    let mut picker = SegmentedControl::new(
-        &["HTML", "Browser"],
-        Some(match state.rendering {
-            RenderMode::Html => 0,
-            RenderMode::Browser => 1,
-        }),
-    )
-    .label("Page rendering")
-    .fit();
-    if state.phase.active() {
-        // The running crawl's capture mode was fixed when it started.
-        picker = picker
-            .segment_state(0, rune_kit::State::Disabled)
-            .segment_state(1, rune_kit::State::Disabled);
-    }
-    row().h_full().px(4.0).center_y().child(
-        picker
-            .on_pick(|state: &mut State, index, _tx| {
-                state.rendering = match index {
-                    1 => RenderMode::Browser,
-                    _ => RenderMode::Html,
-                };
-            })
-            .build(k)
+    let options = [SegmentOption::new("HTML"), SegmentOption::new("Browser")];
+    let selected = match state.rendering {
+        RenderMode::Html => 0,
+        RenderMode::Browser => 1,
+    };
+    row()
+        .h_full()
+        .px(5.0)
+        .center_y()
+        .child(
+            segmented_picker(
+                k,
+                "Page rendering",
+                &options,
+                selected,
+                state.phase.active(),
+                |state, index| {
+                    state.rendering = match index {
+                        1 => RenderMode::Browser,
+                        _ => RenderMode::Html,
+                    };
+                },
+            )
             .key("rendering"),
-    )
-    .help("HTML reads the server response. Browser executes scripts in a local Chrome or Chromium before the content checks.")
+        )
+        .help("HTML reads the server response. Browser executes scripts in a local Chrome or Chromium before the content checks.")
 }
 
 fn browser_strip(k: &Kit, state: &State) -> El {
@@ -7336,45 +7430,45 @@ fn extraction_editor_panel(k: &Kit, state: &State) -> El {
                             .key(format!("extract-selector-{index}")),
                     )
                     .child(
-                        SegmentedControl::new(
-                            &["Text", "Attribute"],
-                            Some(if draft.output == extract::ExtractionOutput::Text {
+                        segmented_picker(
+                            k,
+                            "Extraction output",
+                            &[SegmentOption::new("Text"), SegmentOption::new("Attribute")],
+                            if draft.output == extract::ExtractionOutput::Text {
                                 0
                             } else {
                                 1
-                            }),
+                            },
+                            false,
+                            move |state, picked| {
+                                state.extraction_drafts[index].output = if picked == 0 {
+                                    extract::ExtractionOutput::Text
+                                } else {
+                                    extract::ExtractionOutput::Attribute
+                                };
+                            },
                         )
-                        .label("Extraction output")
-                        .fit()
-                        .on_pick(move |state: &mut State, picked, _tx| {
-                            state.extraction_drafts[index].output = if picked == 0 {
-                                extract::ExtractionOutput::Text
-                            } else {
-                                extract::ExtractionOutput::Attribute
-                            };
-                        })
-                        .build(k)
                         .key(format!("extract-output-{index}")),
                     )
                     .child(
-                        SegmentedControl::new(
-                            &["First", "All"],
-                            Some(if draft.mode == extract::MatchMode::First {
+                        segmented_picker(
+                            k,
+                            "Match mode",
+                            &[SegmentOption::new("First"), SegmentOption::new("All")],
+                            if draft.mode == extract::MatchMode::First {
                                 0
                             } else {
                                 1
-                            }),
+                            },
+                            false,
+                            move |state, picked| {
+                                state.extraction_drafts[index].mode = if picked == 0 {
+                                    extract::MatchMode::First
+                                } else {
+                                    extract::MatchMode::All
+                                };
+                            },
                         )
-                        .label("Match mode")
-                        .fit()
-                        .on_pick(move |state: &mut State, picked, _tx| {
-                            state.extraction_drafts[index].mode = if picked == 0 {
-                                extract::MatchMode::First
-                            } else {
-                                extract::MatchMode::All
-                            };
-                        })
-                        .build(k)
                         .key(format!("extract-mode-{index}")),
                     )
                     .child(
@@ -7693,17 +7787,17 @@ fn crawl_options_note(k: &Kit, state: &State) -> El {
         .clip_rounded(k.radius.lg)
         .child(depth_field(k, state))
         .help("How many links away from the start URL to follow (0–10). The start URL is depth 0.");
-    col()
+    let content = col()
         .w_full()
-        .px(GUTTER)
-        .pb(8.0)
-        .gap(4.0)
-        .key("crawl-options-note")
+        .pt(4.0)
+        .pb(12.0)
+        .gap(6.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
         .child(
             row()
                 .w_full()
                 .gap(16.0)
-                .pb(4.0)
+                .pb(2.0)
                 .center_y()
                 .child(depth)
                 .child(sitemaps_checkbox(k, state)),
@@ -7785,10 +7879,11 @@ fn crawl_options_note(k: &Kit, state: &State) -> El {
             row()
                 .w_full()
                 .gap(8.0)
+                .pt(2.0)
                 .center_y()
                 .child(
                     Button::new("Custom extraction…")
-                        .variant(ButtonVariant::Ghost)
+                        .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(state.phase.active())
                         .on_press(|state: &mut State| {
@@ -7808,7 +7903,13 @@ fn crawl_options_note(k: &Kit, state: &State) -> El {
                     .font(k.ty.text_xsmall)
                     .color(k.c.text_muted),
                 ),
-        )
+        );
+    col()
+        .w_full()
+        .px(GUTTER)
+        .pb(4.0)
+        .key("crawl-options-note")
+        .child(content)
 }
 
 /// One-line summary of the next run's hidden options, shown on the Options button.
@@ -7842,33 +7943,45 @@ fn options_button(k: &Kit, state: &State) -> El {
     let mono = k.ty.mono;
     let invalid = !state.field_errors.depth.is_empty();
     let danger = k.c.danger.fg;
-    row().h_full().px(4.0).center_y().child(
-        Button::new(format!("Options: {summary}"))
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
-            .label_with(move |_, ink| {
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(text("Options").font(label_font).color(ink))
-                    .child(
-                        text(summary.clone())
-                            .font(mono)
-                            .color(if invalid { danger } else { muted })
-                            .truncate()
-                            .max_w(190.0),
-                    )
-                    .child(icon(glyph, 10.0).color(muted))
-            })
-            .help(if state.crawl_options_open {
-                "Hide crawl options"
-            } else {
-                "Depth, sitemap URLs, link checks, accessibility and custom extraction"
-            })
-            .on_press(|state: &mut State| state.crawl_options_open ^= true)
-            .build(k)
-            .key("sitemap-options"),
-    )
+    let mut trigger = row()
+        .role("button")
+        .label(format!("Options: {summary}"))
+        .expanded(state.crawl_options_open)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .h(38.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(0.0)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .child(
+            text("Options")
+                .font(label_font)
+                .color(k.c.text_base)
+                .a11y_hidden(),
+        )
+        .child(
+            text(summary)
+                .font(mono)
+                .color(if invalid { danger } else { muted })
+                .truncate()
+                .max_w(190.0)
+                .a11y_hidden(),
+        )
+        .child(icon(glyph, 10.0).color(muted))
+        .help(if state.crawl_options_open {
+            "Hide crawl options"
+        } else {
+            "Depth, sitemap URLs, link checks, accessibility and custom extraction"
+        })
+        .on_press(|state: &mut State| state.crawl_options_open ^= true)
+        .key("sitemap-options");
+    if state.crawl_options_open {
+        trigger = trigger.fill(k.c.layer_01);
+    }
+    row().h_full().center_y().child(trigger)
 }
 
 fn sitemaps_checkbox(k: &Kit, state: &State) -> El {
@@ -7883,62 +7996,90 @@ fn sitemaps_checkbox(k: &Kit, state: &State) -> El {
 
 fn crawl_button(k: &Kit, state: &State) -> El {
     let font = TextStyle::new(10.5, 500.0).mono().lh(14.0).tracking(1.2);
-    if state.phase == RunPhase::Stopping {
-        return Button::new("Stopping")
-            .variant(ButtonVariant::Danger)
-            .disabled(true)
-            .control_size(ControlSize::ExtraLarge)
-            .label_with(move |_, ink| {
-                text("STOPPING")
+    // Flat, square-left action flush with the command bar's clipped right corners.
+    let build_action = |a11y: &'static str,
+                        display: &'static str,
+                        fill: Color,
+                        ink: Color,
+                        hover: Color,
+                        pressed: Color,
+                        left_rule: bool,
+                        disabled: bool| {
+        let mut button = row()
+            .role("button")
+            .label(a11y)
+            .h_full()
+            .px(18.0)
+            .center()
+            .radius(0.0)
+            .fill(fill)
+            .focusable(!disabled)
+            .focus_ring(2.0, 2.0, k.c.border_focus)
+            .disabled(disabled)
+            .child(
+                text(display)
                     .font(font)
                     .color(ink)
                     .text_case(TextCase::Uppercase)
-            })
-            .build(k)
-            .h_full()
-            .key("crawl");
+                    .a11y_hidden(),
+            );
+        if left_rule {
+            button = button.border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_weak);
+        }
+        if disabled {
+            button = button.layer_opacity(0.45);
+        } else {
+            button = button.hover(hover).press(pressed);
+        }
+        button.key("crawl")
+    };
+
+    if state.phase == RunPhase::Stopping {
+        return build_action(
+            "Stopping",
+            "STOPPING",
+            k.c.bg_base,
+            k.c.danger.fg,
+            k.c.hover,
+            k.c.pressed,
+            true,
+            true,
+        );
     }
     if state.phase.active() {
-        Button::new("Stop")
-            .variant(ButtonVariant::Danger)
-            .control_size(ControlSize::ExtraLarge)
-            .label_with(move |_, ink| {
-                text("STOP")
-                    .font(font)
-                    .color(ink)
-                    .text_case(TextCase::Uppercase)
-            })
-            .on_press(stop_crawl)
-            .build(k)
-            .h_full()
-            .key("crawl")
-    } else {
-        let blocked = (state.rendering == RenderMode::Browser && !state.browser.status.is_ready())
-            || (state.list_mode && !list_can_start(state));
-        let label = if state.list_mode {
-            "CHECK LIST"
-        } else {
-            "CRAWL"
-        };
-        Button::new(if state.list_mode {
-            "Check list"
-        } else {
-            "Crawl"
-        })
-        .variant(ButtonVariant::Submit)
-        .disabled(blocked)
-        .control_size(ControlSize::ExtraLarge)
-        .label_with(move |_, ink| {
-            text(label)
-                .font(font)
-                .color(ink)
-                .text_case(TextCase::Uppercase)
-        })
-        .on_press(start_crawl)
-        .build(k)
-        .h_full()
-        .key("crawl")
+        return build_action(
+            "Stop",
+            "STOP",
+            k.c.bg_base,
+            k.c.danger.fg,
+            k.c.hover,
+            k.c.pressed,
+            true,
+            false,
+        )
+        .on_press(stop_crawl);
     }
+    let blocked = (state.rendering == RenderMode::Browser && !state.browser.status.is_ready())
+        || (state.list_mode && !list_can_start(state));
+    let (a11y, display) = if state.list_mode {
+        ("Check list", "CHECK LIST")
+    } else {
+        ("Crawl", "CRAWL")
+    };
+    let mut button = build_action(
+        a11y,
+        display,
+        k.c.text_base,
+        k.c.page,
+        k.on(k.c.submit_hover, k.c.text_base),
+        k.on(k.c.contrast_pressed, k.c.text_base),
+        false,
+        blocked,
+    );
+    if !blocked {
+        button = button.on_press(start_crawl);
+    }
+    button
 }
 
 /// A person choosing a tab: restore that view's own sort and refresh its visible rows.
@@ -7966,7 +8107,7 @@ fn tab_button(k: &Kit, state: &State, tab: Tab, counts: &Counts) -> El {
     // Tab labels stay bare: the old numeric suffixes mixed crawled URLs, findings and listed
     // URLs under one unlabeled style. Explicit counts live in Overview and view summaries.
     Button::new(tab_short(tab))
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .variant(if selected {
             ButtonVariant::Neutral
         } else {
@@ -8035,6 +8176,13 @@ fn overview_item_style() -> TextStyle {
     TextStyle::new(13.0, 500.0).lh(18.0)
 }
 
+fn overview_ledger_num_style() -> TextStyle {
+    TextStyle::new(13.0, 500.0)
+        .mono()
+        .lh(17.0)
+        .features("'tnum' 1")
+}
+
 fn overview_width() -> f32 {
     OVERVIEW_WIDTH
 }
@@ -8049,7 +8197,7 @@ fn overview_view(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
         .min_w(0.0)
         .max_w(overview_width())
         .gap(0.0)
-        .child(overview_heading(k, state));
+        .child(overview_heading(k, state, layer));
     if state.run.is_none() && !overview_setup_failed(state) {
         composition = composition.child(overview_welcome(k, state));
     }
@@ -8057,12 +8205,14 @@ fn overview_view(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
         composition = composition.child(overview_live(k, state));
     }
     if state.run.is_some() {
-        if !state.pages.is_empty() {
-            composition = composition.child(overview_actions(k, state, layer));
-        }
         // Until the first page lands, the live panel says everything there is to say.
         let preparing = state.phase.active() && state.pages.is_empty();
         if !preparing {
+            if !state.pages.is_empty() && !state.phase.active() {
+                composition = composition
+                    .child(overview_hairline(k))
+                    .child(overview_triage_strip(k, state));
+            }
             composition = composition
                 .child(overview_hairline(k))
                 .child(overview_review(k, state))
@@ -8077,7 +8227,7 @@ fn overview_view(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .px(GUTTER)
-        .py(20.0)
+        .py(12.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -8305,7 +8455,7 @@ fn overview_live(k: &Kit, state: &State) -> El {
     panel
 }
 
-fn overview_heading(k: &Kit, state: &State) -> El {
+fn overview_heading(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
     let Some(run) = &state.run else {
         let failed_setup = overview_setup_failed(state);
         let mut heading = col().w_full().gap(6.0).pb(8.0).child(
@@ -8331,11 +8481,10 @@ fn overview_heading(k: &Kit, state: &State) -> El {
         }
         return heading;
     };
-    col()
-        .w_full()
+    let identity = col()
+        .grow(1.0)
         .min_w(0.0)
-        .gap(6.0)
-        .pb(8.0)
+        .gap(3.0)
         .child(
             text(run.host.clone())
                 .font(overview_title_style())
@@ -8354,17 +8503,205 @@ fn overview_heading(k: &Kit, state: &State) -> El {
                 .w_full()
                 .min_w(0.0)
                 .key("overview-run-facts"),
-        )
+        );
+    let mut header_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .center_y()
+        .child(identity);
+    if !state.pages.is_empty() {
+        header_row = header_row.child(overview_actions(k, state, layer));
+    }
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(0.0)
+        .pb(8.0)
+        .child(header_row)
         .children(overview_verdict(state).map(|verdict| {
             text(verdict)
-                .font(TextStyle::new(15.0, 400.0).lh(22.0))
+                .font(TextStyle::new(14.5, 400.0).lh(20.0))
                 .color(k.c.text_base)
                 .wrap()
                 .w_full()
-                .max_w(680.0)
-                .pt(8.0)
+                .max_w(760.0)
+                .pt(6.0)
                 .key("overview-verdict")
         }))
+}
+
+/// Hairline-ruled triage strip directly under the verdict. Zero cards or fills: tabular mono
+/// counts separated by vertical hairlines, each clicking straight into its tier in Issues or
+/// into the active coverage/checks view.
+fn overview_triage_strip(k: &Kit, state: &State) -> El {
+    let model = &state.overview_model;
+    let review = &model.review;
+    let tier_count =
+        |tier: overview::IssueTier| review.iter().filter(|item| item.tier() == tier).count();
+    let first = tier_count(overview::IssueTier::FixFirst);
+    let next = tier_count(overview::IssueTier::FixNext);
+    let polish = tier_count(overview::IssueTier::Polish);
+
+    let first_kind = issues::tier_items(review, overview::IssueTier::FixFirst)
+        .first()
+        .map(|item| item.kind);
+    let next_kind = issues::tier_items(review, overview::IssueTier::FixNext)
+        .first()
+        .map(|item| item.kind);
+    let polish_kind = issues::tier_items(review, overview::IssueTier::Polish)
+        .first()
+        .map(|item| item.kind);
+
+    type TriageAction = Box<dyn Fn(&mut State) + Send + Sync>;
+    let cell = |key: &'static str,
+                value: String,
+                label: &'static str,
+                dot_color: Option<Color>,
+                active: bool,
+                help: &'static str,
+                on_press: TriageAction| {
+        let num_font = overview_ledger_num_style();
+        let label_font = k.ty.small;
+        let num_color = if active {
+            k.c.text_base
+        } else {
+            k.c.text_faint
+        };
+        let label_color = k.c.text_muted;
+        let value_for_label = value.clone();
+        Button::new(format!("{label}: {value}"))
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .label_with(move |_, _| {
+                row()
+                    .w_full()
+                    .gap(7.0)
+                    .center_y()
+                    .children(dot_color.map(dot))
+                    .child(
+                        text(value_for_label.clone())
+                            .font(num_font)
+                            .color(num_color),
+                    )
+                    .child(
+                        text(label.to_ascii_uppercase())
+                            .font(label_font)
+                            .color(label_color)
+                            .truncate(),
+                    )
+            })
+            .help(help)
+            .on_press(move |state: &mut State| on_press(state))
+            .build(k)
+            .grow(1.0)
+            .min_w(0.0)
+            .key(key)
+    };
+
+    let (fourth_value, fourth_label, fourth_dot, fourth_active, fourth_help, fourth_action): (
+        String,
+        &'static str,
+        Option<Color>,
+        bool,
+        &'static str,
+        TriageAction,
+    ) = if !model.coverage.is_empty() {
+        let target = model.coverage.iter().find_map(|row| row.target);
+        if state.overview.sitemap_not_reached > 0 {
+            (
+                state.overview.sitemap_not_reached.to_string(),
+                "Unreached",
+                Some(k.c.warning.fg),
+                true,
+                "Sitemap URLs not reached in this crawl",
+                Box::new(move |state: &mut State| {
+                    if let Some(target) = target {
+                        open_review_target(state, target, None, None);
+                    }
+                }),
+            )
+        } else {
+            let gaps = model.coverage.len();
+            (
+                gaps.to_string(),
+                if gaps == 1 {
+                    "Coverage gap"
+                } else {
+                    "Coverage gaps"
+                },
+                Some(k.c.warning.fg),
+                true,
+                "Checks or URLs that did not finish in this crawl",
+                Box::new(move |state: &mut State| {
+                    if let Some(target) = target {
+                        open_review_target(state, target, None, None);
+                    }
+                }),
+            )
+        }
+    } else {
+        let all_clean = model.clean_checks == model.checks.len() && model.coverage_complete;
+        (
+            format!("{}/{}", model.clean_checks, model.checks.len()),
+            "Checks clean",
+            all_clean.then_some(k.c.success.fg),
+            all_clean,
+            "Core check families with no findings in this crawl",
+            Box::new(|state: &mut State| {
+                state.overview_all_checks_open = true;
+            }),
+        )
+    };
+
+    let vdiv = || el().w(1.0).h(16.0).fill(k.c.border_weak).a11y_hidden();
+
+    row()
+        .w_full()
+        .min_w(0.0)
+        .py(4.0)
+        .gap(6.0)
+        .center_y()
+        .key("overview-triage")
+        .child(cell(
+            "overview-triage-first",
+            first.to_string(),
+            "Fix first",
+            (first > 0).then_some(k.c.danger.fg),
+            first > 0,
+            "Errors and indexing blocks that stop pages from being reached or listed",
+            Box::new(move |state: &mut State| issues::open_issue(state, first_kind)),
+        ))
+        .child(vdiv())
+        .child(cell(
+            "overview-triage-next",
+            next.to_string(),
+            "Fix next",
+            (next > 0).then_some(k.c.warning.fg),
+            next > 0,
+            "Missing or repeated on-page signals and broken paths",
+            Box::new(move |state: &mut State| issues::open_issue(state, next_kind)),
+        ))
+        .child(vdiv())
+        .child(cell(
+            "overview-triage-polish",
+            polish.to_string(),
+            "Polish",
+            (polish > 0).then_some(k.c.text_faint),
+            polish > 0,
+            "Length advisories, alt text and redirect hops",
+            Box::new(move |state: &mut State| issues::open_issue(state, polish_kind)),
+        ))
+        .child(vdiv())
+        .child(cell(
+            "overview-triage-checks",
+            fourth_value,
+            fourth_label,
+            fourth_dot,
+            fourth_active,
+            fourth_help,
+            fourth_action,
+        ))
 }
 
 /// One plain sentence that answers "how is this site doing?" from the same cached review the
@@ -8380,6 +8717,7 @@ fn overview_verdict(state: &State) -> Option<String> {
     let first = count(overview::IssueTier::FixFirst);
     let next = count(overview::IssueTier::FixNext);
     let polish = count(overview::IssueTier::Polish);
+    let site_wide = review.iter().filter(|item| item.site_wide()).count();
     let plural = |n: usize, one: &str, many: &str| {
         if n == 1 {
             format!("1 {one}")
@@ -8392,45 +8730,59 @@ fn overview_verdict(state: &State) -> Option<String> {
             .first()
             .map(|item| item.title.to_lowercase())
             .unwrap_or_default();
-        let mut text = format!(
-            "{} to fix first, starting with: {lead}.",
-            plural(first, "problem", "problems")
-        );
-        if next + polish > 0 {
-            text.push_str(&format!(
-                " Then {} more to fix and {} to polish.",
-                next,
-                plural(polish, "item", "items")
-            ));
+        if first == 1 {
+            format!("Fix the blocking issue first: {lead}.")
+        } else {
+            format!(
+                "{} blocking issues to fix first, starting with {lead}.",
+                first
+            )
         }
-        text
     } else if next > 0 {
-        format!(
-            "No errors or indexing blocks found. {} to fix next and {} to polish.",
-            plural(next, "issue", "issues"),
-            plural(polish, "item", "items")
-        )
+        if site_wide > 0 {
+            format!(
+                "No blocking errors found. {} {} site-wide, so one template change should clear most of it.",
+                site_wide,
+                if site_wide == 1 {
+                    "issue looks"
+                } else {
+                    "issues look"
+                }
+            )
+        } else {
+            format!(
+                "No blocking errors found. Focus on the {} to fix next.",
+                plural(next, "issue", "issues")
+            )
+        }
     } else if polish > 0 {
         format!(
-            "No errors or missing page signals found. {} to polish.",
+            "No blocking errors or missing page signals found. Only {} to polish.",
             plural(polish, "item", "items")
+        )
+    } else if state.overview_model.coverage_complete {
+        let pages = state.counts.pages;
+        format!(
+            "No confirmed findings across the {} {} checked in this crawl.",
+            pages,
+            if pages == 1 { "page" } else { "pages" }
         )
     } else {
         "No confirmed findings in the checks that completed.".to_string()
     };
-    let site_wide = review.iter().filter(|item| item.site_wide()).count();
-    if site_wide > 0 {
+    if first > 0 && site_wide > 0 {
         sentence.push_str(&format!(
             " {} {} site-wide, so one template change could clear most of it.",
             site_wide,
-            if site_wide == 1 { "looks" } else { "look" }
+            if site_wide == 1 {
+                "issue looks"
+            } else {
+                "issues look"
+            }
         ));
     }
     if !state.overview_model.coverage.is_empty() {
-        sentence.push_str(&format!(
-            " This covers the {} pages checked; Coverage lists what was not.",
-            state.counts.pages
-        ));
+        sentence.push_str(" Coverage lists what was not checked.");
     }
     Some(sentence)
 }
@@ -8476,13 +8828,24 @@ fn overview_section_header(k: &Kit, title: &'static str, meta: Option<String>) -
 
 fn overview_review(k: &Kit, state: &State) -> El {
     let model = &state.overview_model;
+    let total = model.review.len();
+    let meta = if total > 3 {
+        Some(format!("Top 3 of {total}"))
+    } else if total > 0 {
+        Some(format!(
+            "{total} {}",
+            if total == 1 { "issue" } else { "issues" }
+        ))
+    } else {
+        None
+    };
     let mut section = col()
         .w_full()
         .min_w(0.0)
-        .gap(10.0)
-        .pt(16.0)
-        .pb(16.0)
-        .child(overview_section_header(k, "Start here", None));
+        .gap(4.0)
+        .pt(10.0)
+        .pb(10.0)
+        .child(overview_section_header(k, "Start here", meta));
     if state.pages.is_empty() {
         section = section.child(
             text(if state.phase.active() {
@@ -8524,7 +8887,11 @@ fn overview_review(k: &Kit, state: &State) -> El {
     } else {
         // Same order as Issues: groups first, site-wide findings first within a group.
         let ordered = issues::display_order(&model.review);
-        for (index, item) in ordered.iter().take(3).enumerate() {
+        let top_count = ordered.len().min(3);
+        for (index, item) in ordered.iter().take(top_count).enumerate() {
+            if index > 0 {
+                section = section.child(overview_hairline(k));
+            }
             section = section.child(overview_review_item(k, item, index));
         }
         if ordered.len() > 3 {
@@ -8537,7 +8904,7 @@ fn overview_review(k: &Kit, state: &State) -> El {
                 }
             }
             section = section.child(
-                row().pl(6.0).child(
+                row().pt(4.0).pl(6.0).child(
                     Button::new(format!("+{} more · {}", rest.len(), parts.join(" · ")))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
@@ -8552,49 +8919,79 @@ fn overview_review(k: &Kit, state: &State) -> El {
     section
 }
 
+fn overview_tier_color(k: &Kit, tier: overview::IssueTier) -> Color {
+    match tier {
+        overview::IssueTier::FixFirst => k.c.danger.fg,
+        overview::IssueTier::FixNext => k.c.warning.fg,
+        overview::IssueTier::Polish => k.c.text_faint,
+    }
+}
+
 fn overview_review_item(k: &Kit, item: &ReviewCandidate, index: usize) -> El {
     let title = item.title.clone();
     let count = item.count_text();
     let why = item.why;
     let sample = item.sample.clone();
     let kind = item.kind;
+    let tier = item.tier();
+    let site_wide = item.site_wide();
     let label = format!("{title} · {count}");
-    let signal = signal_color(k, item.signal);
+    let tier_color = overview_tier_color(k, tier);
     let glyph = k.glyph.triangle_right;
     let muted = k.c.text_muted;
     let item_font = overview_item_style();
     let mono = k.ty.mono;
+    let micro_font = k.ty.small;
+    let danger = k.c.danger.fg;
+    let warning = k.c.warning.fg;
+    let track = k.c.border_weak;
     let count_for_label = count.clone();
+    let fraction = item
+        .eligible
+        .filter(|eligible| *eligible > 0 && *eligible >= item.affected)
+        .map(|eligible| item.affected as f32 / eligible as f32);
     let help = sample
         .as_ref()
         .map_or_else(|| why.to_string(), |sample| format!("{why}\n{sample}"));
-    let mut item_block = col().w_full().min_w(0.0).gap(3.0);
+    let mut item_block = col().w_full().min_w(0.0).gap(2.0).py(2.0);
     item_block = item_block.child(
         Button::new(label)
             .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
+            .control_size(ControlSize::Small)
             .label_with(move |_, ink| {
-                row()
-                    .w_full()
+                let mut left = row()
+                    .grow(1.0)
                     .min_w(0.0)
-                    .gap(9.0)
+                    .gap(8.0)
                     .center_y()
-                    .child(dot(signal))
+                    .child(dot(tier_color))
                     .child(
                         text(title.clone())
                             .font(item_font)
                             .color(ink)
-                            .grow(1.0)
                             .min_w(0.0)
                             .truncate(),
-                    )
+                    );
+                if tier == overview::IssueTier::FixFirst {
+                    left = left.child(text("FIX FIRST").font(micro_font).color(danger));
+                }
+                if site_wide {
+                    left = left.child(text("SITE-WIDE").font(micro_font).color(warning));
+                }
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(left)
                     .child(
                         text(count_for_label.clone())
                             .font(mono)
                             .color(muted)
-                            .w(150.0)
+                            .w(118.0)
                             .align(Align::End),
                     )
+                    .child(check_meter_sized(48.0, fraction, track, tier_color))
                     .child(icon(glyph, 12.0).color(muted))
             })
             .help(help)
@@ -8609,69 +9006,133 @@ fn overview_review_item(k: &Kit, item: &ReviewCandidate, index: usize) -> El {
             .color(k.c.text_muted)
             .wrap()
             .w_full()
-            .max_w(620.0)
+            .max_w(660.0)
             .pl(14.0),
     );
-    let first_step = if item.site_wide() {
-        Some(format!(
-            "Site-wide: {} of {} pages, so check the shared template first.",
-            item.affected,
-            item.eligible.unwrap_or(item.affected)
-        ))
+    let (step_tag, step_color, step_text) = if site_wide {
+        (
+            "TEMPLATE",
+            k.c.warning.fg,
+            Some(format!(
+                "{} of {} pages share this, so check the shared layout first.",
+                item.affected,
+                item.eligible.unwrap_or(item.affected)
+            )),
+        )
     } else {
-        item.kind
-            .fix()
-            .first()
-            .map(|step| format!("First step: {step}"))
+        (
+            "NEXT",
+            k.c.text_faint,
+            item.kind.fix().first().map(|step| (*step).to_string()),
+        )
     };
-    if let Some(step) = first_step {
+    if let Some(step) = step_text {
         item_block = item_block.child(
-            text(step)
-                .font(k.ty.text_small)
-                .color(k.c.text_base)
-                .wrap()
+            row()
                 .w_full()
-                .max_w(620.0)
+                .min_w(0.0)
+                .gap(8.0)
                 .pl(14.0)
+                .child(text(step_tag).font(k.ty.small).color(step_color).pt(2.0))
+                .child(
+                    text(step)
+                        .font(k.ty.text_small)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_w(620.0),
+                )
                 .key(format!("overview-review-step-{index}")),
         );
+    }
+    if let Some(sample) = sample {
+        let mut example = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .pl(14.0)
+            .center_y()
+            .child(
+                text(sample)
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_faint)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        if item.affected > 1 {
+            example = example.child(
+                text(format!("+{} more", item.affected - 1))
+                    .font(k.ty.mono)
+                    .color(k.c.text_faint),
+            );
+        }
+        item_block = item_block.child(example);
     }
     item_block
 }
 
 fn overview_coverage(k: &Kit, state: &State) -> El {
     let model = &state.overview_model;
-    let mut section = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .pt(16.0)
-        .pb(16.0)
-        .child(overview_section_header(k, "Coverage", None));
     if !model.coverage.is_empty() {
+        let gaps = model.coverage.len();
+        let mut section =
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .pt(10.0)
+                .pb(10.0)
+                .child(overview_section_header(
+                    k,
+                    "Coverage",
+                    Some(format!("{gaps} {}", if gaps == 1 { "gap" } else { "gaps" })),
+                ));
         for row in &model.coverage {
             section = section.child(overview_coverage_row(k, row));
         }
-    } else if model.coverage_complete {
-        section = section.child(
-            text("Every captured page finished its checks. This covers this crawl only, not the whole site.")
-                .font(k.ty.text_small)
+        return section;
+    }
+    if model.coverage_complete {
+        let pages = state.counts.pages;
+        return row()
+            .w_full()
+            .min_w(0.0)
+            .py(10.0)
+            .gap(8.0)
+            .center_y()
+            .child(dot(k.c.success.fg))
+            .child(
+                text("Coverage complete")
+                    .font(k.ty.text_small_medium)
+                    .color(k.c.text_base),
+            )
+            .child(
+                text(format!(
+                    "All {pages} captured {} finished checks · this crawl only",
+                    if pages == 1 { "page" } else { "pages" }
+                ))
+                .font(k.ty.mono)
                 .color(k.c.text_muted)
-                .wrap()
-                .w_full()
-                .key("overview-coverage-complete"),
-        );
-    } else {
-        section = section.child(
+                .grow(1.0)
+                .min_w(0.0)
+                .align(Align::End)
+                .truncate(),
+            )
+            .key("overview-coverage-complete");
+    }
+    row()
+        .w_full()
+        .min_w(0.0)
+        .py(10.0)
+        .child(
             text("Coverage appears as pages are checked.")
                 .font(k.ty.text_small)
                 .color(k.c.text_muted)
                 .wrap()
-                .w_full()
-                .key("overview-coverage-pending"),
-        );
-    }
-    section
+                .w_full(),
+        )
+        .key("overview-coverage-pending")
 }
 
 fn overview_coverage_row(k: &Kit, coverage: &CoverageRow) -> El {
@@ -8710,6 +9171,7 @@ fn overview_coverage_row(k: &Kit, coverage: &CoverageRow) -> El {
                 .min_w(0.0)
                 .gap(8.0)
                 .center_y()
+                .child(dot(signal_color(k, coverage.signal)))
                 .child(
                     text(coverage.label.clone())
                         .font(overview_item_style())
@@ -8728,6 +9190,7 @@ fn overview_coverage_row(k: &Kit, coverage: &CoverageRow) -> El {
                 .truncate()
                 .w_full()
                 .min_w(0.0)
+                .pl(13.0)
                 .help(coverage.reason.clone()),
         )
         .key(coverage.key)
@@ -8810,12 +9273,51 @@ fn overview_all_checks(k: &Kit, state: &State) -> El {
             .key("overview-all-checks"),
     );
     if open {
+        let header_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .px(10.0)
+            .pt(4.0)
+            .pb(4.0)
+            .center_y()
+            .child(
+                text("CHECK")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                text("TOP FINDING")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w(150.0)
+                    .align(Align::End),
+            )
+            .child(
+                text("PAGES")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w(140.0)
+                    .align(Align::End),
+            )
+            .child(el().w(64.0).h(1.0).a11y_hidden())
+            .child(
+                text("STATUS")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w(64.0)
+                    .align(Align::End),
+            );
         let mut body = col()
             .w_full()
             .min_w(0.0)
             .gap(1.0)
-            .pt(4.0)
-            .key("overview-all-checks-body");
+            .pt(2.0)
+            .key("overview-all-checks-body")
+            .child(header_row)
+            .child(overview_hairline(k));
         for row in &model.checks {
             body = body.child(overview_check_row(k, row));
         }
@@ -8920,7 +9422,7 @@ fn overview_check_row(k: &Kit, row: &CheckRow) -> El {
     let note = row.note.clone();
     let count = row.count_text();
     let status = check_status_label(row.status);
-    let status_color = check_status_color(k, row.status);
+    let status_color = check_status_color(k, row.status, row.signal);
     let count_color = if row.affected > 0 {
         k.c.text_base
     } else {
@@ -8934,7 +9436,7 @@ fn overview_check_row(k: &Kit, row: &CheckRow) -> El {
     let fraction = (row.affected > 0 && row.eligible >= row.affected)
         .then(|| row.affected as f32 / row.eligible as f32);
     let track = k.c.border_weak;
-    let fill = k.c.warning.fg;
+    let fill = signal_color(k, row.signal);
     Button::new(label_for_button)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -8966,7 +9468,7 @@ fn overview_optional_row(k: &Kit, optional: &OptionalRow) -> El {
     let note = optional.note.clone();
     let count = optional.count_text();
     let status = check_status_label(optional.status);
-    let status_color = check_status_color(k, optional.status);
+    let status_color = check_status_color(k, optional.status, optional.signal);
     let count_color = if optional.affected > 0 {
         k.c.text_base
     } else {
@@ -8979,7 +9481,7 @@ fn overview_optional_row(k: &Kit, optional: &OptionalRow) -> El {
     let fraction = (optional.affected > 0 && optional.eligible >= optional.affected)
         .then(|| optional.affected as f32 / optional.eligible as f32);
     let track = k.c.border_weak;
-    let fill = k.c.warning.fg;
+    let fill = signal_color(k, optional.signal);
     let line = move |ink: Color| {
         overview_check_line(
             item_font,
@@ -9013,28 +9515,31 @@ fn overview_optional_row(k: &Kit, optional: &OptionalRow) -> El {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-/// A 64px hairline meter for one check: the affected share of its eligible pages. It shows a
-/// measured proportion, never a score, and stays empty when nothing is affected.
-fn check_meter(fraction: Option<f32>, track: Color, fill: Color) -> El {
+/// A hairline meter for one check or finding: the affected share of its eligible pages. It shows
+/// a measured proportion, never a score, and stays empty when nothing is affected.
+fn check_meter_sized(width: f32, fraction: Option<f32>, track: Color, fill: Color) -> El {
     let Some(fraction) = fraction.filter(|fraction| *fraction > 0.0) else {
         // Nothing affected: keep the column aligned but draw no track.
-        return el().w(64.0).h(3.0).a11y_hidden();
+        return el().w(width).h(3.0).a11y_hidden();
     };
     let fraction = fraction.clamp(0.0, 1.0);
     // A tiny share still shows a visible sliver.
     let shown = if fraction > 0.0 {
-        fraction.max(0.04)
+        fraction.max(0.06)
     } else {
         0.0
     };
     row()
-        .w(64.0)
+        .w(width)
         .h(3.0)
         .fill(track)
         .child(el().h_full().w_frac(shown).fill(fill))
         .child(el().grow(1.0))
         .a11y_hidden()
+}
+
+fn check_meter(fraction: Option<f32>, track: Color, fill: Color) -> El {
+    check_meter_sized(64.0, fraction, track, fill)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9098,9 +9603,13 @@ fn check_status_label(status: CheckStatus) -> &'static str {
     }
 }
 
-fn check_status_color(k: &Kit, status: CheckStatus) -> Color {
+fn check_status_color(k: &Kit, status: CheckStatus, signal: Signal) -> Color {
     match status {
-        CheckStatus::Findings | CheckStatus::Partial => k.c.warning.fg,
+        CheckStatus::Findings => match signal {
+            Signal::Red => k.c.danger.fg,
+            Signal::Amber | Signal::Muted => k.c.warning.fg,
+        },
+        CheckStatus::Partial => k.c.warning.fg,
         CheckStatus::Clean => k.c.text_muted,
         CheckStatus::NotRun => k.c.text_faint,
     }
@@ -9126,7 +9635,7 @@ fn overview_actions(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
     let muted = k.c.text_muted;
     let export_trigger = Button::new("Export")
         .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Regular)
+        .control_size(ControlSize::Small)
         .expanded(state.export_menu_open)
         .help("Save a shareable HTML report, the URL table or a full inventory")
         .label_with(move |font, ink| {
@@ -9172,11 +9681,8 @@ fn overview_actions(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
         .build(k, layer);
     let issue_count = state.overview_model.review.len();
     row()
-        .w_full()
-        .gap(8.0)
+        .gap(4.0)
         .center_y()
-        .pt(4.0)
-        .pb(12.0)
         .children((issue_count > 0).then(|| {
             Button::new(format!(
                 "See {} {}",
@@ -9188,7 +9694,7 @@ fn overview_actions(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
                 }
             ))
             .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Regular)
+            .control_size(ControlSize::Small)
             .help("Every finding with why it matters, how to fix it and the affected URLs")
             .on_press(|state: &mut State| issues::open_issue(state, None))
             .build(k)
@@ -9197,7 +9703,7 @@ fn overview_actions(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
         .child(
             Button::new("Share report")
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
+                .control_size(ControlSize::Small)
                 .disabled(export_busy || !report::report_available(state))
                 .help("Save issues, fixes and coverage as one HTML file anyone can open")
                 .on_press_tx(report::export_report)
@@ -9207,7 +9713,7 @@ fn overview_actions(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
         .child(
             Button::new("Open URL table")
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
+                .control_size(ControlSize::Small)
                 .disabled(!has_pages)
                 .help("Show every crawled URL with its indexability evidence")
                 .on_press(|state: &mut State| {
@@ -9891,39 +10397,45 @@ fn structured_internal_view_controls(k: &Kit, state: &State) -> El {
         InternalView::Accessibility => 3,
     };
     row().center_y().child(
-        SegmentedControl::new(&["URLs", "Dupes", "JSON-LD", "Access"], Some(selected))
-        .label("Internal view")
-        .fit()
-        .on_pick(|state: &mut State, index, _tx| {
-            state.internal_view = match index {
-                0 => InternalView::Urls,
-                1 => InternalView::DuplicateContent,
-                2 => InternalView::StructuredData,
-                _ => InternalView::Accessibility,
-            };
-            if state.internal_view != InternalView::StructuredData {
-                cancel_structured_refresh(state);
-            }
-            if state.internal_view != InternalView::Accessibility {
-                cancel_accessibility_refresh(state);
-            }
-            if state.internal_view == InternalView::DuplicateContent
-                && state.content_phase == ContentPhase::Idle
-                && !state.pages.is_empty()
-                && !state.phase.active()
-            {
-                start_content_analysis(state);
-            }
-            if state.internal_view == InternalView::Accessibility
-                && state.pages.is_empty()
-            {
-                state.accessibility_index_limited = None;
-            }
-            let (column, dir) = state.view().sort.clone();
-            state.table.set_sort(column, dir);
-            refresh_visible_forced(state);
-        })
-        .build(k)
+        segmented_picker(
+            k,
+            "Internal view",
+            &[
+                SegmentOption::new("URLs"),
+                SegmentOption::new("Dupes"),
+                SegmentOption::new("JSON-LD"),
+                SegmentOption::new("Access"),
+            ],
+            selected,
+            false,
+            |state, index| {
+                state.internal_view = match index {
+                    0 => InternalView::Urls,
+                    1 => InternalView::DuplicateContent,
+                    2 => InternalView::StructuredData,
+                    _ => InternalView::Accessibility,
+                };
+                if state.internal_view != InternalView::StructuredData {
+                    cancel_structured_refresh(state);
+                }
+                if state.internal_view != InternalView::Accessibility {
+                    cancel_accessibility_refresh(state);
+                }
+                if state.internal_view == InternalView::DuplicateContent
+                    && state.content_phase == ContentPhase::Idle
+                    && !state.pages.is_empty()
+                    && !state.phase.active()
+                {
+                    start_content_analysis(state);
+                }
+                if state.internal_view == InternalView::Accessibility && state.pages.is_empty() {
+                    state.accessibility_index_limited = None;
+                }
+                let (column, dir) = state.view().sort.clone();
+                state.table.set_sort(column, dir);
+                refresh_visible_forced(state);
+            },
+        )
         .key("internal-menu")
         .help("Switch between Internal URLs, Duplicate content, Structured data and Accessibility"),
     )
@@ -20366,6 +20878,46 @@ mod tests {
             rt.state.tab,
             Tab::Issues,
             "the breadcrumb returns to Issues"
+        );
+    }
+
+    #[test]
+    fn overview_triage_strip_navigates_to_tiers_and_checks() {
+        let mut state = init();
+        scene_overview_serious(&mut state);
+        let mut rt = test_runtime(state);
+        rt.frame(0.016);
+        assert!(rt.find("overview-triage").is_some());
+        assert!(rt.find("overview-triage-first").is_some());
+        assert!(rt.find("overview-triage-next").is_some());
+        assert!(rt.find("overview-triage-polish").is_some());
+        assert!(rt.find("overview-triage-checks").is_some());
+
+        click_key(&mut rt, "overview-triage-first");
+        assert_eq!(rt.state.tab, Tab::Issues);
+        assert_eq!(
+            rt.state.issue_selected,
+            Some(super::overview::ReviewKind::HomepageError)
+        );
+
+        rt.update(|state: &mut State, _| switch_tab(state, Tab::Overview));
+        rt.frame(0.016);
+        click_key(&mut rt, "overview-triage-next");
+        assert_eq!(rt.state.tab, Tab::Issues);
+        assert_eq!(
+            rt.state.issue_selected,
+            Some(super::overview::ReviewKind::MissingTitle)
+        );
+
+        rt.update(|state: &mut State, _| {
+            switch_tab(state, Tab::Overview);
+            state.overview_all_checks_open = false;
+        });
+        rt.frame(0.016);
+        click_key(&mut rt, "overview-triage-checks");
+        assert!(
+            rt.state.overview_all_checks_open,
+            "clicking Checks clean expands All checks"
         );
     }
 
