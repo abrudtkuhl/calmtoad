@@ -78,6 +78,8 @@ cargo flamegraph --example profile -- counts --seconds 5
 
 ## UI changes and screenshots
 
+Read `DESIGN.md` first; it holds the design rules and a checklist every UI change should pass. Update it in the same pull request when a rule or component changes.
+
 The `sample` scene is an offline fixture and can render a local screenshot:
 
 ```sh

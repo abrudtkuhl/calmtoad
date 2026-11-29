@@ -95,6 +95,29 @@ components:
 
 # Design System: Calm Toad
 
+## How to use this file
+
+Read this file and `PRODUCT.md` before changing any UI. `PRODUCT.md` says who the app is for and what it will not do; this file says how it looks and behaves.
+
+1. Start from the rules below, not from a screenshot of another tool. If a change needs a card, a tile, a fill or a second accent, it is probably the wrong change.
+2. Render the affected scenes offline (`cargo run -- --scene <name> --snap shots/<name>.png --size 1180x740 --theme dark`, see `CONTRIBUTING.md`) in both themes and at 880x560 and 1180x740, and look at them before calling the work done.
+3. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`. UI behavior (tab switches, links into Issues, disabled states) has runtime tests; add one for any new interaction.
+4. Update this file in the same pull request when a rule or component changes.
+
+### Design rules checklist
+
+Check each of these before shipping UI:
+
+- No cards, KPI tiles, shadows, gradients or raised surfaces. Group with a 1px hairline and spacing.
+- Two voices: sans for anything the crawled page says (URLs, titles, descriptions); mono for anything the tool measures or names (counts, labels, status codes, tab names).
+- Color is status only: green, amber and red. Healthy rows stay quiet. The only filled control is CRAWL (STOP while crawling).
+- One 20px gutter, 30px rows, 32px headers. Overview is one readable column.
+- Missing values show a faint em dash, never an invented zero.
+- No em dashes in user-facing copy, and no keyboard tips on Overview.
+- Placeholder text hides when the input is focused.
+- Every finding says what is wrong, why it matters and how to fix it. Counts always link to the thing they count.
+- Desktop scope: export (CSV, HTML report) yes; save/reopen or crawl history no. Those belong to the future cloud product.
+
 ## Overview
 
 **Creative North Star: "The Crawl Ledger"**
@@ -350,3 +373,15 @@ A 2px full-width track in hairline weak with an ink fill for pages found against
 - **Don't** set URLs or page content in mono just to look technical.
 - **Don't** add icons, illustrations, empty-state art, or a wordmark. The header is nameless while the product name is provisional.
 - **Don't** animate page-load sequences or add motion that does not report state.
+
+## Decisions and why
+
+A short log so future work does not re-litigate settled choices.
+
+- **Overview is a hairline-ruled triage strip, not tiles.** Fix first, Fix next and Polish are tabular mono counts separated by vertical hairlines, each opening its tier in Issues. Tiles read as a marketing dashboard and break the one-column ledger.
+- **Issues are tiered and guided.** Severity ordering, a plain-language reason and numbered fix steps answer the main complaint against incumbent crawlers: a wall of data with no priority. Site-wide findings are collapsed into one entry instead of one row per page.
+- **The rendering mode is a segmented control in the command bar.** HTML is the obvious default and Browser is one click away, so the choice is visible without opening Options. It is disabled during a run because capture mode is fixed when Crawl starts.
+- **The first-run empty state teaches one action.** A single input and a Crawl button, with the placeholder clearing on focus, rather than a feature tour.
+- **A shareable single-file HTML report, plus CSV.** Sharing results does not need saved crawls.
+- **No save, reopen or history on desktop.** Persistence and collaboration are reserved for the paid cloud product; do not add them here.
+- **Structured data that does not apply is not a failure.** Pages with no JSON-LD where none is expected report as not applicable, so the score does not punish normal sites.
