@@ -963,6 +963,12 @@ fn canonical_has_issue(page: &Page, auditable: bool) -> bool {
     auditable && page.indexability.canonical_needs_attention()
 }
 
+/// True when the server gave a complete answer that is not an HTML 200 document, so no
+/// selected DOM could exist for document-level inspections.
+fn parsed_html_missing_by_response(had_html: bool, status: u16, content_type: &str) -> bool {
+    !had_html && status != 0 && (status != 200 || !is_html(content_type, ""))
+}
+
 pub fn auditable(page: &Page) -> bool {
     page.status == 200
         && is_html(&page.content_type, "")
@@ -3052,6 +3058,15 @@ fn crawl_engine(
                     String::new(),
                 ))
             };
+            // A complete non-HTML or non-200 answer has no HTML document that could carry
+            // JSON-LD. That is outside the check, not an unfinished inspection; fetch failures
+            // (status 0) stay unavailable because nothing is known about them.
+            let structured =
+                if parsed_html_missing_by_response(had_html, fetched.status, &content_type) {
+                    Arc::new(structured_data::PageReport::not_applicable(content_stage))
+                } else {
+                    structured
+                };
             let page = Page {
                 url,
                 status: fetched.status,

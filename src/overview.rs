@@ -276,6 +276,188 @@ impl ReviewKind {
     }
 }
 
+/// Plain-language severity groups for the Issues view, derived from the existing signal and
+/// priority. It is a grouping, not a score.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum IssueTier {
+    FixFirst,
+    FixNext,
+    Polish,
+}
+
+impl IssueTier {
+    pub(super) const ALL: [IssueTier; 3] = [Self::FixFirst, Self::FixNext, Self::Polish];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::FixFirst => "Fix first",
+            Self::FixNext => "Fix next",
+            Self::Polish => "Polish",
+        }
+    }
+
+    pub(super) fn help(self) -> &'static str {
+        match self {
+            Self::FixFirst => {
+                "Errors and indexing blocks that stop pages from being reached or listed"
+            }
+            Self::FixNext => "Missing or repeated on-page signals and broken paths",
+            Self::Polish => "Length advisories, alt text and redirect hops",
+        }
+    }
+}
+
+impl ReviewKind {
+    pub(super) fn tier(self) -> IssueTier {
+        match self.signal() {
+            Signal::Red => IssueTier::FixFirst,
+            _ if self.priority() >= 30 => IssueTier::FixNext,
+            _ => IssueTier::Polish,
+        }
+    }
+
+    /// Concrete next steps. They describe what to change in the page or server, never a promise
+    /// about how a search engine will respond.
+    pub(super) fn fix(self) -> &'static [&'static str] {
+        match self {
+            Self::HomepageError => &[
+                "Load the homepage in a browser and check the server or application log for the error.",
+                "Fix the cause so the homepage answers with 200 OK.",
+                "If the homepage moved on purpose, send a 301 redirect to its new address.",
+            ],
+            Self::ServerError => &[
+                "Open an affected URL and check the server or application log at that time.",
+                "5xx errors usually come from crashes, timeouts or misconfiguration in the app or host.",
+                "Crawl again after the fix to confirm each page answers with 200 OK.",
+            ],
+            Self::FetchFailure => &[
+                "Check that the site is reachable and is not blocking the crawler (firewall, bot protection or rate limits).",
+                "If pages are slow, raise server timeouts or reduce the work done per request.",
+                "Crawl again to confirm the pages respond.",
+            ],
+            Self::ClientError => &[
+                "Restore the page, or 301-redirect the URL to the page that replaced it.",
+                "Update the internal links that point at it; the Links view lists each page's outbound links.",
+                "If the URL should not exist, remove every link to it.",
+            ],
+            Self::SitemapFile => &[
+                "Open the sitemap file and confirm it answers with 200 OK.",
+                "Validate the XML: it should use the sitemaps.org namespace and list absolute URLs on this host.",
+                "Keep each file under 50,000 URLs and 50 MB uncompressed.",
+            ],
+            Self::Noindex => &[
+                "If these pages should appear in search, remove noindex from the robots meta tag and the X-Robots-Tag header.",
+                "Check CMS, SEO plugin and staging settings, which often add noindex site-wide.",
+                "If hiding them is intentional, leave them, and consider removing them from your sitemap.",
+            ],
+            Self::Accessibility => &[
+                "Open the Accessibility view to see each failing rule, the element selector and its HTML.",
+                "Fix the markup the rule names: labels, accessible names, contrast or ARIA attributes.",
+                "Crawl again in Browser mode with accessibility checks on to confirm.",
+            ],
+            Self::CanonicalElsewhere => &[
+                "Confirm each page really should defer to the URL in its canonical tag.",
+                "If the page should rank on its own, point its canonical at its own URL.",
+                "If it is a true duplicate, consider redirecting it to the canonical URL.",
+            ],
+            Self::CanonicalReview => &[
+                "Keep exactly one rel=canonical per page, with an absolute and valid URL.",
+                "Remove duplicate or conflicting tags, including ones added by plugins, headers or scripts.",
+            ],
+            Self::MissingTitle => &[
+                "Add a <title> inside <head> that names the page's topic.",
+                "Aim for 30–60 characters, with the most specific words first.",
+            ],
+            Self::DuplicateTitle => &[
+                "Give each page a title that says what is different about it.",
+                "If a template sets one title everywhere, have it use the page's own name or heading.",
+            ],
+            Self::MissingMeta => &[
+                "Add <meta name=\"description\" content=\"…\"> inside <head>.",
+                "Write a 70–160 character summary that would make someone choose this page.",
+            ],
+            Self::DuplicateMeta => &[
+                "Write a distinct description for each page.",
+                "If a template fills in one default, generate it from each page's own content or leave it out.",
+            ],
+            Self::BrokenLinks => &[
+                "Open an affected page and check its outbound links for targets that failed.",
+                "Point each broken link at a working URL, or remove it.",
+            ],
+            Self::MissingH1 => {
+                &["Add one <h1> that states the page's main topic, usually its visible heading."]
+            }
+            Self::MultipleH1 => &[
+                "Keep one <h1> for the page's main heading.",
+                "Change the others to <h2>–<h6>. Logos, navigation and footers often use <h1> by mistake.",
+            ],
+            Self::DuplicateH1 => &[
+                "Make each page's H1 describe that page specifically.",
+                "If a template repeats one heading, use the page's own title there instead.",
+            ],
+            Self::Structured => &[
+                "Open the JSON-LD view to see the parse error or duplicate key and the exact block.",
+                "Fix the script contents, then check the block with a JSON-LD validator.",
+            ],
+            Self::ContentSame => &[
+                "Decide which URL should rank for this content.",
+                "Merge or rewrite the others, redirect them, or point their canonical at the preferred URL.",
+            ],
+            Self::ContentSimilar => &[
+                "Give each page content that is clearly its own.",
+                "Or combine them into one page and redirect the rest to it.",
+            ],
+            Self::LinkFinding => &[
+                "Open Link evidence to see which destinations failed and where they are linked from.",
+                "Update or remove those links.",
+            ],
+            Self::TitleTooLong => &[
+                "Shorten titles to about 60 characters.",
+                "Put the distinctive words first, and trim long site-name or keyword suffixes.",
+            ],
+            Self::TitleTooShort => &[
+                "Expand titles toward 30–60 characters with the page's topic and a useful qualifier.",
+            ],
+            Self::MetaTooLong => {
+                &["Trim descriptions to about 160 characters, with the key message first."]
+            }
+            Self::MetaTooShort => &[
+                "Expand descriptions toward 70–160 characters with a concrete summary of the page.",
+            ],
+            Self::MissingAlt => &[
+                "Add a short alt attribute describing each meaningful image.",
+                "Give purely decorative images an empty alt=\"\" so screen readers skip them.",
+            ],
+            Self::Redirect => &[
+                "Update internal links to point straight at the final URL.",
+                "Keep the redirect in place for visitors and links from other sites.",
+            ],
+        }
+    }
+
+    /// Whether a finding on nearly every page most likely comes from one shared template. Server
+    /// and fetch failures are excluded: those are rarely fixed in page markup.
+    fn template_prone(self) -> bool {
+        !matches!(
+            self,
+            Self::HomepageError
+                | Self::ServerError
+                | Self::FetchFailure
+                | Self::ClientError
+                | Self::SitemapFile
+                | Self::ContentSame
+                | Self::ContentSimilar
+                | Self::LinkFinding
+                | Self::Redirect
+        )
+    }
+}
+
+/// The smallest affected count, and the share of eligible pages, at which a finding reads as
+/// site-wide rather than page-by-page.
+const TEMPLATE_MIN_PAGES: usize = 5;
+const TEMPLATE_SHARE_PERCENT: usize = 80;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReviewTarget {
     Response,
@@ -314,9 +496,29 @@ pub(super) struct ReviewCandidate {
     pub target: ReviewTarget,
     pub query: Option<&'static str>,
     pub priority: u8,
+    /// Up to [`REVIEW_URL_CAP`] affected URLs in crawl order; empty when the finding is not a
+    /// per-page tally (files, occurrences, content pairs).
+    pub urls: Vec<String>,
 }
 
 impl ReviewCandidate {
+    pub(super) fn tier(&self) -> IssueTier {
+        self.kind.tier()
+    }
+
+    /// True when the finding covers most eligible pages, which usually means one shared
+    /// template or layout produces it and one change there fixes most rows.
+    pub(super) fn site_wide(&self) -> bool {
+        let Some(eligible) = self.eligible.filter(|eligible| *eligible > 0) else {
+            return false;
+        };
+        self.unit == Unit::Pages
+            && self.kind.template_prone()
+            && self.affected >= TEMPLATE_MIN_PAGES
+            && self.affected <= eligible
+            && self.affected * 100 >= eligible * TEMPLATE_SHARE_PERCENT
+    }
+
     pub(super) fn count_text(&self) -> String {
         // A confirmed finding can coexist with incomplete coverage, so a small complete
         // denominator must never be printed below a larger affected count.
@@ -343,7 +545,7 @@ pub(super) struct CheckRow {
     pub eligible: usize,
     pub partial: usize,
     pub unit: Unit,
-    pub note: &'static str,
+    pub note: String,
 }
 
 impl CheckRow {
@@ -435,16 +637,24 @@ pub(super) struct OverviewModel {
     pub coverage_complete: bool,
 }
 
+/// Affected URLs retained per review item for the Issues view and report. The count stays exact;
+/// only the listed examples are bounded.
+pub(super) const REVIEW_URL_CAP: usize = 200;
+
 #[derive(Default)]
 struct Tally {
     affected: usize,
     sample: Option<String>,
+    urls: Vec<String>,
 }
 
 impl Tally {
     fn add(&mut self, page: &Page) {
         if self.affected == 0 {
             self.sample = Some(page.url.clone());
+        }
+        if self.urls.len() < REVIEW_URL_CAP {
+            self.urls.push(page.url.clone());
         }
         self.affected += 1;
     }
@@ -470,18 +680,13 @@ impl FieldTally {
         }
     }
 
-    fn note(&self) -> &'static str {
-        let counts = [
+    fn note(&self) -> String {
+        subtype_note(&[
             (self.missing.affected, "Missing"),
             (self.duplicate.affected, "Duplicate"),
             (self.too_long.affected, "Too long"),
             (self.too_short.affected, "Too short"),
-        ];
-        counts
-            .into_iter()
-            .max_by_key(|(count, _)| *count)
-            .filter(|(count, _)| *count > 0)
-            .map_or("", |(_, label)| label)
+        ])
     }
 }
 
@@ -501,17 +706,29 @@ impl H1Tally {
         }
     }
 
-    fn note(&self) -> &'static str {
-        let counts = [
+    fn note(&self) -> String {
+        subtype_note(&[
             (self.missing.affected, "Missing"),
             (self.multiple.affected, "Multiple"),
             (self.duplicate.affected, "Duplicate"),
-        ];
-        counts
-            .into_iter()
-            .max_by_key(|(count, _)| *count)
-            .filter(|(count, _)| *count > 0)
-            .map_or("", |(_, label)| label)
+        ])
+    }
+}
+
+/// Names the largest subtype and how many others contribute, so a row reading "Too long" never
+/// sits beside a count that also includes short or duplicate findings.
+fn subtype_note(counts: &[(usize, &'static str)]) -> String {
+    let present: Vec<_> = counts.iter().filter(|(count, _)| *count > 0).collect();
+    let Some((_, label)) = present
+        .iter()
+        .copied()
+        .max_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(left.1)))
+    else {
+        return String::new();
+    };
+    match present.len() {
+        1 => (*label).to_string(),
+        n => format!("{label} +{} more", n - 1),
     }
 }
 
@@ -805,7 +1022,7 @@ fn model_from(
                 "The homepage is the first page visitors and search engines see; an error there costs the whole site.",
             )
         };
-        review.push(candidate(
+        let mut item = candidate(
             ReviewKind::HomepageError,
             name,
             why,
@@ -815,7 +1032,9 @@ fn model_from(
             Some(sample.to_string()),
             ReviewTarget::Response,
             None,
-        ));
+        );
+        item.urls = vec![sample.to_string()];
+        review.push(item);
     }
     push_pages(
         &mut review,
@@ -881,7 +1100,7 @@ fn model_from(
         ReviewKind::Noindex,
         "page is set to noindex",
         "pages are set to noindex",
-        "The page can appear in results, but search engines are told not to index it.",
+        "Search engines are told to keep this page out of their results.",
         noindex,
         pages_eligible,
         ReviewTarget::InternalFindings,
@@ -1106,7 +1325,7 @@ fn model_from(
         ReviewKind::TitleTooLong,
         "title is too long",
         "titles are too long",
-        "Search results truncate a title that runs past the tool's 60-character range.",
+        "Search results cut off titles past about 60 characters, so the end of the title is hidden.",
         &title.too_long,
         auditable_eligible,
         ReviewTarget::Titles,
@@ -1117,7 +1336,7 @@ fn model_from(
         ReviewKind::TitleTooShort,
         "title is too short",
         "titles are too short",
-        "A short title leaves relevance and click-through on the table.",
+        "A very short title gives searchers little reason to choose this result.",
         &title.too_short,
         auditable_eligible,
         ReviewTarget::Titles,
@@ -1128,7 +1347,7 @@ fn model_from(
         ReviewKind::MetaTooLong,
         "meta description is too long",
         "meta descriptions are too long",
-        "Search results cut off a description that runs past the tool's 160-character range.",
+        "Search results cut off descriptions past about 160 characters.",
         &description.too_long,
         auditable_eligible,
         ReviewTarget::Meta,
@@ -1263,6 +1482,7 @@ fn candidate(
         target,
         query,
         priority: kind.priority(),
+        urls: Vec::new(),
     }
 }
 
@@ -1286,7 +1506,7 @@ fn push_pages(
     } else {
         format!("{} {plural}", tally.affected)
     };
-    out.push(candidate(
+    let mut item = candidate(
         kind,
         phrase,
         why,
@@ -1296,7 +1516,9 @@ fn push_pages(
         tally.sample.clone(),
         target,
         query,
-    ));
+    );
+    item.urls = tally.urls.clone();
+    out.push(item);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1319,7 +1541,7 @@ fn push_field(
     } else {
         format!("{} {plural}", tally.affected)
     };
-    out.push(candidate(
+    let mut item = candidate(
         kind,
         phrase,
         why,
@@ -1329,7 +1551,9 @@ fn push_field(
         tally.sample.clone(),
         target,
         query,
-    ));
+    );
+    item.urls = tally.urls.clone();
+    out.push(item);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1393,7 +1617,7 @@ fn check_rows(
             eligible: counts.pages,
             partial: 0,
             unit: Unit::Pages,
-            note: response_note,
+            note: response_note.into(),
         },
         CheckRow {
             group: OverviewGroup::Indexability,
@@ -1402,7 +1626,7 @@ fn check_rows(
             eligible: counts.pages,
             partial: content_partial,
             unit: Unit::Pages,
-            note: indexing_note,
+            note: indexing_note.into(),
         },
         CheckRow {
             group: OverviewGroup::Titles,
@@ -1442,7 +1666,7 @@ fn check_rows(
             eligible: oc.images_eligible,
             partial: content_partial,
             unit: Unit::Pages,
-            note: image_note,
+            note: image_note.into(),
         },
         CheckRow {
             group: OverviewGroup::Links,
@@ -1451,7 +1675,7 @@ fn check_rows(
             eligible: oc.links_eligible,
             partial: content_partial,
             unit: Unit::Pages,
-            note: link_note,
+            note: link_note.into(),
         },
     ];
     rows
@@ -2125,7 +2349,7 @@ mod tests {
             eligible: 2,
             partial: 1,
             unit: Unit::Pages,
-            note: "Missing",
+            note: "Missing".into(),
         };
         assert_eq!(check.count_text(), "3 pages");
 
@@ -2192,6 +2416,116 @@ mod tests {
                 .coverage
                 .iter()
                 .any(|row| row.key == "overview-sitemap-not-reached")
+        );
+    }
+
+    fn issue(kind: ReviewKind, affected: usize, eligible: usize) -> ReviewCandidate {
+        candidate(
+            kind,
+            format!("{affected} pages"),
+            "why",
+            affected,
+            Some(eligible),
+            Unit::Pages,
+            None,
+            ReviewTarget::H1,
+            None,
+        )
+    }
+
+    #[test]
+    fn a_finding_on_nearly_every_page_reads_as_one_template_fix() {
+        assert!(issue(ReviewKind::MultipleH1, 30, 31).site_wide());
+        assert!(issue(ReviewKind::TitleTooLong, 8, 10).site_wide());
+        assert!(
+            !issue(ReviewKind::MultipleH1, 7, 10).site_wide(),
+            "70% is not site-wide"
+        );
+        assert!(
+            !issue(ReviewKind::MultipleH1, 4, 4).site_wide(),
+            "too few pages to call it"
+        );
+        assert!(
+            !issue(ReviewKind::ServerError, 40, 40).site_wide(),
+            "server failures are not fixed in a page template"
+        );
+    }
+
+    #[test]
+    fn issue_tiers_follow_signal_and_priority() {
+        assert_eq!(ReviewKind::HomepageError.tier(), IssueTier::FixFirst);
+        assert_eq!(ReviewKind::Noindex.tier(), IssueTier::FixFirst);
+        assert_eq!(ReviewKind::DuplicateTitle.tier(), IssueTier::FixNext);
+        assert_eq!(ReviewKind::MultipleH1.tier(), IssueTier::FixNext);
+        assert_eq!(ReviewKind::TitleTooLong.tier(), IssueTier::Polish);
+        assert_eq!(ReviewKind::MissingAlt.tier(), IssueTier::Polish);
+        assert_eq!(ReviewKind::Redirect.tier(), IssueTier::Polish);
+    }
+
+    #[test]
+    fn every_review_kind_has_fix_steps() {
+        for kind in [
+            ReviewKind::HomepageError,
+            ReviewKind::ServerError,
+            ReviewKind::FetchFailure,
+            ReviewKind::ClientError,
+            ReviewKind::SitemapFile,
+            ReviewKind::Noindex,
+            ReviewKind::Accessibility,
+            ReviewKind::CanonicalElsewhere,
+            ReviewKind::CanonicalReview,
+            ReviewKind::MissingTitle,
+            ReviewKind::DuplicateTitle,
+            ReviewKind::MissingMeta,
+            ReviewKind::DuplicateMeta,
+            ReviewKind::BrokenLinks,
+            ReviewKind::MissingH1,
+            ReviewKind::MultipleH1,
+            ReviewKind::DuplicateH1,
+            ReviewKind::Structured,
+            ReviewKind::ContentSame,
+            ReviewKind::ContentSimilar,
+            ReviewKind::LinkFinding,
+            ReviewKind::TitleTooLong,
+            ReviewKind::TitleTooShort,
+            ReviewKind::MetaTooLong,
+            ReviewKind::MetaTooShort,
+            ReviewKind::MissingAlt,
+            ReviewKind::Redirect,
+        ] {
+            assert!(!kind.fix().is_empty(), "{kind:?} has no fix steps");
+        }
+    }
+
+    #[test]
+    fn check_row_note_names_every_contributing_subtype() {
+        assert_eq!(
+            subtype_note(&[(14, "Too long"), (5, "Too short")]),
+            "Too long +1 more"
+        );
+        assert_eq!(
+            subtype_note(&[(0, "Missing"), (3, "Duplicate")]),
+            "Duplicate"
+        );
+        assert_eq!(subtype_note(&[(0, "Missing")]), "");
+    }
+
+    #[test]
+    fn review_items_carry_their_affected_urls() {
+        let mut state = init();
+        load_sample(&mut state);
+        let (_, _, model) = build(&state, false);
+        let duplicate = model
+            .review
+            .iter()
+            .find(|item| item.kind == ReviewKind::DuplicateTitle)
+            .expect("the sample shares a title");
+        assert_eq!(duplicate.urls.len(), duplicate.affected);
+        assert!(
+            duplicate
+                .urls
+                .iter()
+                .any(|url| url == "https://example.com/pricing")
         );
     }
 }

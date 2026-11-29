@@ -154,15 +154,21 @@ fn html_crawl_inventories_mixed_blocks_without_fetching_src_or_near_misses() {
 }
 
 #[test]
-fn a_non_html_response_is_unavailable_evidence_not_an_absence_claim() {
+fn a_non_html_response_is_not_applicable_never_incomplete_or_an_absence_claim() {
     let (outcome, _) = crawl("/file");
     let page = outcome
         .pages
         .first()
         .unwrap_or_else(|| panic!("no page: {}", outcome.message));
     let report = &page.structured;
+    // A complete non-HTML answer has no document to inspect: outside the check, not unfinished.
     assert_eq!(report.capture, CaptureCompleteness::Unavailable);
-    assert_eq!(report.inspection, InspectionCoverage::Unavailable);
+    assert_eq!(report.inspection, InspectionCoverage::NotApplicable);
+    assert!(report.is_not_applicable());
+    assert!(
+        !report.is_incomplete(),
+        "a .docx or .md file is not incomplete coverage"
+    );
     assert!(!report.observed_known);
     assert!(!report.can_assert_absence());
     assert_eq!(report.blocks_observed_label(), "—");

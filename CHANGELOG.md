@@ -5,6 +5,27 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+### Added
+
+- **See every issue and how to fix it.** A new **Issues** tab lists every finding, not just the top three, grouped into **Fix first**, **Fix next** and **Polish**. Select one to read why it matters, concrete fix steps and the affected URLs; each URL and **Open in table** still opens the exact table, filter, row and inspector.
+- **Spot template-wide problems.** When a finding covers 80% or more of eligible pages (at least five), Issues marks it **Site-wide**, lists it first in its group and explains that one change to a shared template should clear most of them.
+- **Share a report.** **Export → Shareable report (HTML)…** and **Issues → Share report** save one self-contained HTML file with the issues, fixes, coverage and checks. It has no scripts or remote assets, follows light and dark mode, prints cleanly and fits a phone.
+- **Watch the crawl.** While a crawl runs, Overview shows pages checked against the limit, pages per second, the latest URL and a link to the issues found so far.
+
+### Improved
+
+- **Five tabs instead of ten.** The strip is Overview, Issues, Internal, Links and Sitemaps. Titles, Meta, H1, Response, Canonical and Images open from Issues and Overview, keep their own search, sort and exports, and show an **All issues** breadcrumb back.
+- **A shorter crawl bar.** URL, Pages, HTML/Browser, **Options** and Crawl. Depth and **Use sitemap URLs** move into the Options panel with the optional checks; the button summarizes them ("Sitemaps · depth 3"), and an invalid depth opens the panel.
+- **A first-run welcome.** Before the first crawl, Overview shows three steps from address to fix list, what gets checked and how the crawl behaves. The address field starts empty and its hint disappears when you click it.
+- **Overview answers "how is this site doing?"** A one-sentence verdict, a See all issues / Share report action row, **Start here** items with their first fix step (or a site-wide note), and a small meter on each check showing the affected share.
+- Overview review rows open the guided issue; **See all N issues** replaces the "more findings are reflected below" note.
+- All checks names every contributing subtype ("Too long +1 more") so the label matches the count.
+- Plainer wording for noindex and title/description length findings.
+
+### Fixed
+
+- JSON-LD coverage no longer reports non-HTML files (for example `.docx` or `.md`) and error responses as "inspection did not finish"; they are **Not applicable**.
+
 ## [0.13.0] - 2026-11-27
 
 ### Added
