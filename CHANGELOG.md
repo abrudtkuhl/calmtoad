@@ -5,6 +5,13 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-11-29
+
+### Improved
+
+- **See what needs attention at a glance.** Overview adds a triage strip that groups findings into **Fix first**, **Fix next** and **Polish**, with counts that open the matching issue list. Empty groups are disabled so they cannot lead to an unrelated issue.
+- **Choose how pages are captured.** HTML and Browser modes use a compact segmented picker, with clearer spacing across the crawl controls.
+
 ## [0.14.0] - 2026-11-29
 
 ### Added
