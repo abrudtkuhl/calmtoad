@@ -9,6 +9,7 @@ pub mod extract;
 pub mod indexability;
 pub mod inventory;
 pub mod links;
+pub mod redirect_map;
 pub mod render;
 pub mod sitemap;
 pub mod structured_data;

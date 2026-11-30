@@ -5,6 +5,10 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+### Added
+
+- **Validate redirects after a site move.** Load a CSV with `old_url` and `expected_url` columns to check that each old address reaches its expected destination. Preview flags invalid URLs, duplicate sources and conflicts; results show the full redirect chain, warnings and rows that need attention. Export keeps every input row.
+
 ## [0.15.0] - 2026-11-29
 
 ### Improved

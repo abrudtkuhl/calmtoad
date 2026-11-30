@@ -18,7 +18,7 @@ pub const MAX_RECORDS: usize = 50_000;
 /// The maximum bytes retained for one URL field.
 pub const MAX_URL_BYTES: usize = 8 * 1024;
 /// The CSV parser retains one header plus the data-row budget.
-const MAX_CSV_RECORDS: usize = MAX_RECORDS + 1;
+pub(crate) const MAX_CSV_RECORDS: usize = MAX_RECORDS + 1;
 
 /// How a URL list arrived. Only the source label differs; parsing rules are otherwise shared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,7 +374,7 @@ fn check_size(bytes: u64) -> Result<(), ListError> {
     }
 }
 
-fn strip_bom(text: &str) -> &str {
+pub(crate) fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
@@ -498,9 +498,9 @@ fn validate(raw: &str, scope: &Scope) -> Result<String, Rejected> {
 }
 
 #[derive(Clone, Debug)]
-struct CsvRecord {
-    number: u64,
-    fields: Vec<String>,
+pub(crate) struct CsvRecord {
+    pub(crate) number: u64,
+    pub(crate) fields: Vec<String>,
 }
 
 fn finish_csv_field(fields: &mut Vec<String>, field: &mut String, field_started: &mut bool) {
@@ -510,7 +510,7 @@ fn finish_csv_field(fields: &mut Vec<String>, field: &mut String, field_started:
 
 /// A blank physical record is one empty field. Whitespace-only lines are treated the same way,
 /// matching TXT/paste input, but a record with multiple empty columns remains an invalid row.
-fn csv_record_is_blank(fields: &[String]) -> bool {
+pub(crate) fn csv_record_is_blank(fields: &[String]) -> bool {
     fields.len() == 1 && fields[0].trim().is_empty()
 }
 
@@ -547,7 +547,7 @@ fn push_csv_record(
 
 /// A small RFC-4180-style parser: quoted fields, doubled quotes, embedded newlines, CRLF, and
 /// one record counter for source rows. Malformed quoting rejects the whole file.
-fn parse_csv_records(text: &str) -> Result<Vec<CsvRecord>, ListError> {
+pub(crate) fn parse_csv_records(text: &str) -> Result<Vec<CsvRecord>, ListError> {
     let mut records = Vec::new();
     let mut fields: Vec<String> = Vec::new();
     let mut field = String::new();
