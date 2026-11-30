@@ -3,6 +3,13 @@
 User-facing changes are recorded here as work ships. Versions without a release
 date are being prepared for release.
 
+## [0.17.0] - 2026-11-30
+
+### Added
+
+- **Connect an AI assistant to Calm Toad.** Pair OpenCode with the desktop app through a local authenticated MCP connection. Approve crawls in the app, then let the assistant read crawl status, findings and page evidence or request an export.
+- **License the desktop app for sharing and modification.** Calm Toad's desktop application and MCP adapter are GPL-3.0-only. Downloads include the license, third-party notices and a link to the exact source revision and build scripts.
+
 ## [0.16.0] - 2026-11-30
 
 ### Added
