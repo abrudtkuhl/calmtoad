@@ -42,7 +42,7 @@ jobs:
           set -eu
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends \
-            binutils build-essential ca-certificates curl git libxkbcommon-dev pkg-config
+            binutils build-essential ca-certificates curl git libxkbcommon-dev pkg-config python3
 
       - uses: actions/checkout@v7
         with:
