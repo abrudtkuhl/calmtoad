@@ -4,11 +4,31 @@
 //! app is authoritative for pairing, approval, crawling, evidence projection, and file export.
 
 use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use interprocess::ConnectWaitMode;
+use interprocess::local_socket::Stream as LocalSocketStream;
+use interprocess::local_socket::tokio::prelude::*;
+use interprocess::local_socket::tokio::{Listener as TokioListener, Stream as TokioStream};
+use interprocess::local_socket::{ConnectOptions, GenericNamespaced, ListenerOptions, ToNsName};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Semaphore, oneshot, watch};
 
 pub const IPC_PROTOCOL_VERSION: u16 = 1;
 pub const CONNECTION_FILE_NAME: &str = "desktop-mcp-session.json";
 pub const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
+pub const MAX_IPC_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_PAGE_SIZE: usize = 50;
+const MAX_IPC_CONNECTIONS: usize = 8;
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const IPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Session-scoped endpoint file written only while pairing is enabled. It lives under
 /// [`crate::update::app_dir`] and must be owner-readable only on Unix; on Windows, inherit the
@@ -21,7 +41,260 @@ pub struct IpcEndpoint {
     pub access_token: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+/// A validated IPC call awaiting the UI thread's typed projection or lifecycle action.
+pub struct IpcCall {
+    pub request: IpcRequest,
+    pub reply: oneshot::Sender<IpcResponse>,
+}
+
+/// Owns the app-side local socket. Dropping it revokes the session file and stops the listener.
+pub struct ServiceHandle {
+    stop: watch::Sender<bool>,
+    thread: Option<JoinHandle<()>>,
+    endpoint_path: PathBuf,
+    stopped: AtomicBool,
+}
+
+impl ServiceHandle {
+    pub fn start() -> io::Result<(Self, Receiver<IpcCall>)> {
+        Self::start_at(endpoint_file_path())
+    }
+
+    fn start_at(endpoint_path: PathBuf) -> io::Result<(Self, Receiver<IpcCall>)> {
+        let socket_name = format!("calmtoad-mcp-{}", uuid::Uuid::new_v4().simple());
+        let name = socket_name
+            .clone()
+            .to_ns_name::<GenericNamespaced>()
+            .map_err(io::Error::other)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let listener =
+            runtime.block_on(async { ListenerOptions::new().name(name).create_tokio() })?;
+
+        let access_token = uuid::Uuid::new_v4().simple().to_string();
+        let endpoint = IpcEndpoint {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            socket_name,
+            access_token: access_token.clone(),
+        };
+        write_endpoint(&endpoint_path, &endpoint)?;
+
+        let (request_tx, request_rx) = mpsc::sync_channel(16);
+        let (stop, stop_rx) = watch::channel(false);
+        let thread = thread::Builder::new()
+            .name("calmtoad-desktop-mcp".into())
+            .spawn(move || {
+                runtime.block_on(serve(listener, access_token, request_tx, stop_rx));
+            });
+        let thread = match thread {
+            Ok(thread) => thread,
+            Err(error) => {
+                let _ = fs::remove_file(&endpoint_path);
+                return Err(error);
+            }
+        };
+
+        Ok((
+            Self {
+                stop,
+                thread: Some(thread),
+                endpoint_path,
+                stopped: AtomicBool::new(false),
+            },
+            request_rx,
+        ))
+    }
+
+    pub fn disconnect(&mut self) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.stop.send(true);
+        let _ = fs::remove_file(&self.endpoint_path);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ServiceHandle {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
+pub fn endpoint_file_path() -> PathBuf {
+    crate::update::app_dir().join(CONNECTION_FILE_NAME)
+}
+
+fn write_endpoint(path: &std::path::Path, endpoint: &IpcEndpoint) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "endpoint has no directory"))?;
+    fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    if path.exists() {
+        if existing_session_is_live(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another Calm Toad MCP session is already paired",
+            ));
+        }
+        // The app may have been force-quit while paired. Recover only when the stored endpoint
+        // no longer accepts local connections; a reachable endpoint belongs to a live instance.
+        fs::remove_file(path)?;
+    }
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let bytes = serde_json::to_vec(endpoint).map_err(io::Error::other)?;
+        use std::io::Write as _;
+        options.open(&temporary)?.write_all(&bytes)?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn existing_session_is_live(path: &std::path::Path) -> bool {
+    let Ok(contents) = fs::read(path) else {
+        return false;
+    };
+    let Ok(endpoint) = serde_json::from_slice::<IpcEndpoint>(&contents) else {
+        return false;
+    };
+    if endpoint.protocol_version != IPC_PROTOCOL_VERSION
+        || endpoint.socket_name.is_empty()
+        || endpoint.socket_name.len() > 256
+        || endpoint.socket_name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let Ok(name) = endpoint.socket_name.to_ns_name::<GenericNamespaced>() else {
+        return false;
+    };
+    ConnectOptions::new()
+        .name(name)
+        .wait_mode(ConnectWaitMode::Timeout(Duration::from_millis(100)))
+        .connect_sync_as::<LocalSocketStream>()
+        .is_ok()
+}
+
+async fn serve(
+    listener: TokioListener,
+    access_token: String,
+    requests: SyncSender<IpcCall>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let token = Arc::new(access_token);
+    let slots = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
+    loop {
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let Ok(stream) = accepted else { continue; };
+                let Ok(slot) = slots.clone().try_acquire_owned() else { continue; };
+                let token = token.clone();
+                let requests = requests.clone();
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    handle_connection(stream, token, requests).await;
+                });
+            }
+        }
+    }
+}
+
+async fn handle_connection(
+    stream: TokioStream,
+    access_token: Arc<String>,
+    requests: SyncSender<IpcCall>,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut frame = Vec::new();
+    let read = {
+        let mut limited = (&mut reader).take((MAX_IPC_FRAME_BYTES + 1) as u64);
+        tokio::time::timeout(IPC_READ_TIMEOUT, limited.read_until(b'\n', &mut frame)).await
+    };
+    let Ok(Ok(_)) = read else {
+        return;
+    };
+    if frame.len() > MAX_IPC_FRAME_BYTES || !frame.ends_with(b"\n") {
+        return;
+    }
+    let mut request: IpcRequest = match serde_json::from_slice(&frame[..frame.len() - 1]) {
+        Ok(request) => request,
+        Err(_) => return,
+    };
+    let request_id = request.request_id.clone();
+    let failure = if request.protocol_version != IPC_PROTOCOL_VERSION {
+        Some(DesktopError {
+            code: ErrorCode::UnsupportedVersion,
+            message: "This desktop MCP protocol version is not supported.".into(),
+        })
+    } else if request.access_token.as_bytes() != access_token.as_bytes() {
+        Some(DesktopError {
+            code: ErrorCode::Unauthenticated,
+            message: "Calm Toad MCP is not paired with this client.".into(),
+        })
+    } else {
+        None
+    };
+    request.access_token.clear();
+    let response = if let Some(error) = failure {
+        IpcResponse::Failure { request_id, error }
+    } else {
+        let (reply, result) = oneshot::channel();
+        match requests.try_send(IpcCall { request, reply }) {
+            Ok(()) => match tokio::time::timeout(IPC_RESPONSE_TIMEOUT, result).await {
+                Ok(Ok(response)) => response,
+                _ => IpcResponse::Failure {
+                    request_id,
+                    error: DesktopError {
+                        code: ErrorCode::AppUnavailable,
+                        message: "Calm Toad did not answer the request.".into(),
+                    },
+                },
+            },
+            Err(_) => IpcResponse::Failure {
+                request_id,
+                error: DesktopError {
+                    code: ErrorCode::Busy,
+                    message: "Calm Toad is busy. Try again shortly.".into(),
+                },
+            },
+        }
+    };
+    let Ok(mut bytes) = serde_json::to_vec(&response) else {
+        return;
+    };
+    if bytes.len() >= MAX_IPC_RESPONSE_BYTES {
+        return;
+    }
+    bytes.push(b'\n');
+    let stream = reader.get_mut();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&bytes)).await;
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct IpcRequest {
     pub protocol_version: u16,
     pub request_id: String,
@@ -200,6 +473,27 @@ pub enum FindingFilter {
     Canonicals,
     Images,
     Links,
+    Accessibility,
+    StructuredData,
+    Content,
+    Sitemaps,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingCategory {
+    Response,
+    Indexing,
+    Titles,
+    MetaDescriptions,
+    H1,
+    Canonicals,
+    Images,
+    Links,
+    Accessibility,
+    StructuredData,
+    Content,
+    Sitemaps,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -212,7 +506,7 @@ pub struct FindingPage {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct FindingSummary {
     pub id: String,
-    pub category: FindingFilter,
+    pub category: FindingCategory,
     pub url: String,
     pub title: Option<String>,
     pub summary: String,
@@ -249,6 +543,7 @@ pub enum ExportFormat {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportState {
+    Preparing,
     AwaitingDestination,
     Writing,
     Completed,
@@ -263,4 +558,116 @@ pub struct ExportStatus {
     pub format: ExportFormat,
     pub state: ExportState,
     pub message: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop_mcp_adapter::{DesktopTransport, SessionFileTransport};
+
+    #[test]
+    fn corrupt_or_stale_session_file_does_not_block_pairing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(CONNECTION_FILE_NAME);
+        fs::write(&path, b"not an endpoint").expect("stale file");
+        let endpoint = IpcEndpoint {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            socket_name: format!("calmtoad-test-{}", uuid::Uuid::new_v4().simple()),
+            access_token: "secret".into(),
+        };
+
+        write_endpoint(&path, &endpoint).expect("replace stale session");
+
+        let stored: IpcEndpoint = serde_json::from_slice(&fs::read(path).expect("read endpoint"))
+            .expect("valid endpoint");
+        assert_eq!(stored, endpoint);
+    }
+
+    #[test]
+    fn a_live_session_file_is_never_replaced() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(CONNECTION_FILE_NAME);
+        let socket_name = format!("calmtoad-test-{}", uuid::Uuid::new_v4().simple());
+        let name = socket_name
+            .clone()
+            .to_ns_name::<GenericNamespaced>()
+            .expect("namespace name");
+        let _listener = ListenerOptions::new()
+            .name(name)
+            .create_sync()
+            .expect("bind local listener");
+        let endpoint = IpcEndpoint {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            socket_name,
+            access_token: "secret".into(),
+        };
+        write_endpoint(&path, &endpoint).expect("write first session");
+
+        assert!(existing_session_is_live(&path));
+        let replacement = IpcEndpoint {
+            access_token: "replacement".into(),
+            ..endpoint.clone()
+        };
+        assert_eq!(
+            write_endpoint(&path, &replacement)
+                .expect_err("active owner must be preserved")
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+        let stored: IpcEndpoint = serde_json::from_slice(&fs::read(path).expect("read endpoint"))
+            .expect("valid endpoint");
+        assert_eq!(stored, endpoint);
+    }
+
+    #[test]
+    fn running_service_authenticates_the_adapter_and_revokes_on_disconnect() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(CONNECTION_FILE_NAME);
+        let (mut service, calls) = ServiceHandle::start_at(path.clone()).expect("start service");
+        let request = IpcRequest {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: "request-1".into(),
+            access_token: "placeholder".into(),
+            command: DesktopCommand::GetCrawlStatus {
+                request_id: "crawl-1".into(),
+            },
+        };
+        let exchange = thread::spawn(move || {
+            SessionFileTransport::new(path)
+                .exchange(request)
+                .expect("authenticated exchange")
+        });
+
+        let call = calls
+            .recv_timeout(Duration::from_secs(2))
+            .expect("request delivered to app thread");
+        assert_eq!(call.request.request_id, "request-1");
+        assert!(
+            call.request.access_token.is_empty(),
+            "token must not reach UI state"
+        );
+        call.reply
+            .send(IpcResponse::Success {
+                request_id: "request-1".into(),
+                payload: DesktopPayload::CrawlStatus {
+                    status: CrawlStatus {
+                        request_id: "crawl-1".into(),
+                        state: CrawlState::Running,
+                        run_id: Some("run-1".into()),
+                        site: "https://example.com/".into(),
+                        page_limit: 40,
+                        captured_pages: 3,
+                        stop_reason: None,
+                    },
+                },
+            })
+            .expect("send app response");
+        assert!(matches!(
+            exchange.join().expect("transport response"),
+            IpcResponse::Success { .. }
+        ));
+
+        service.disconnect();
+        assert!(!dir.path().join(CONNECTION_FILE_NAME).exists());
+    }
 }

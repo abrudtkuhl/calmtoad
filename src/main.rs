@@ -22,6 +22,12 @@ use calmtoad::crawl::{
     h1_issue_kind, image_issue, links_issue, meta_issue, meta_issue_kind, redirect_issue,
     response_issue, title_issue, title_issue_kind,
 };
+use calmtoad::desktop_mcp::{
+    self as mcp, CoverageSummary, CrawlState, CrawlStatus, CrawlSummary, DesktopCommand,
+    DesktopError, DesktopPayload, ErrorCode, EvidenceFact, EvidencePage, ExportFormat, ExportState,
+    ExportStatus, FindingCategory, FindingFilter, FindingPage, FindingSummary, IpcCall,
+    IpcResponse, ServiceHandle, UrlEvidence,
+};
 use calmtoad::extract::{self, ExtractionRule};
 use calmtoad::indexability::{
     Assessment, CaptureInfo, CaptureMode, EvidenceStage, FindingCode, Label, ReadState,
@@ -1757,6 +1763,59 @@ struct AccessibilityExportSource {
     slug: &'static str,
 }
 
+#[derive(Default)]
+struct DesktopMcpUi {
+    service: Option<ServiceHandle>,
+    calls: Option<mpsc::Receiver<IpcCall>>,
+    panel_open: bool,
+    notice: Option<String>,
+    crawl: Option<DesktopMcpCrawl>,
+    exports: HashMap<String, DesktopMcpExport>,
+}
+
+struct DesktopMcpCrawl {
+    request_id: String,
+    request_key: String,
+    seed_url: String,
+    page_limit: usize,
+    state: CrawlState,
+    run_id: Option<String>,
+    run_epoch: Option<u64>,
+    captured_pages: usize,
+    stop_reason: Option<String>,
+    approval_expires: Instant,
+}
+
+struct DesktopMcpExport {
+    status: ExportStatus,
+    preparation: Option<McpExportPreparation>,
+    prepare_result: Option<mpsc::Receiver<Result<Vec<u8>, String>>>,
+    result: Option<mpsc::Receiver<Result<(), String>>>,
+}
+
+struct McpExportPreparation {
+    next_page: usize,
+    page_count: usize,
+    pages: Vec<Page>,
+    run_epoch: u64,
+}
+
+impl McpExportPreparation {
+    fn advance(&mut self, pages: &[Page], run_epoch: u64, chunk_size: usize) -> Result<bool, ()> {
+        if self.run_epoch != run_epoch || pages.len() < self.page_count {
+            return Err(());
+        }
+        let end = self
+            .next_page
+            .saturating_add(chunk_size)
+            .min(self.page_count);
+        self.pages
+            .extend(pages[self.next_page..end].iter().cloned());
+        self.next_page = end;
+        Ok(end == self.page_count)
+    }
+}
+
 struct State {
     url: TextEdit,
     rendering: RenderMode,
@@ -1960,6 +2019,7 @@ struct State {
     next_update_check: Option<Instant>,
     /// The first frame has been laid out, so a pending update can keep its new copy.
     update_confirmed: bool,
+    desktop_mcp: DesktopMcpUi,
 }
 
 fn init() -> State {
@@ -2154,6 +2214,7 @@ fn init() -> State {
         settings,
         next_update_check: None,
         update_confirmed: false,
+        desktop_mcp: DesktopMcpUi::default(),
     }
 }
 
@@ -2367,6 +2428,7 @@ fn poll(state: &mut State, _t: f64, tx: &mut Tx) -> bool {
     let structured_view_changed = poll_structured_view(state);
     let accessibility_view_changed =
         poll_accessibility_view(state) | poll_accessibility_export(state, tx);
+    let mcp_changed = poll_desktop_mcp(state, tx);
     if state.inventory_prepare.is_some() || state.content_prepare.is_some() {
         tx.wake_after(Duration::from_millis(1));
     }
@@ -2394,6 +2456,920 @@ fn poll(state: &mut State, _t: f64, tx: &mut Tx) -> bool {
         || structured_changed
         || structured_view_changed
         || accessibility_view_changed
+        || mcp_changed
+}
+
+fn start_desktop_mcp(state: &mut State) {
+    if state.desktop_mcp.service.is_some() {
+        return;
+    }
+    match ServiceHandle::start() {
+        Ok((service, calls)) => {
+            state.desktop_mcp.service = Some(service);
+            state.desktop_mcp.calls = Some(calls);
+            state.desktop_mcp.notice =
+                Some("Local MCP connection is ready. Approve each crawl in Calm Toad.".into());
+        }
+        Err(error) => {
+            state.desktop_mcp.notice = Some(format!("Could not connect AI tools: {error}"));
+        }
+    }
+}
+
+fn disconnect_desktop_mcp(state: &mut State) {
+    if let Some(mut service) = state.desktop_mcp.service.take() {
+        service.disconnect();
+    }
+    state.desktop_mcp.calls = None;
+    let stop_active = state.desktop_mcp.crawl.as_ref().is_some_and(|crawl| {
+        crawl.state == CrawlState::Running && crawl.run_epoch == Some(state.pages_epoch)
+    });
+    if let Some(crawl) = state.desktop_mcp.crawl.as_mut() {
+        if crawl.state == CrawlState::PendingApproval {
+            crawl.state = CrawlState::Expired;
+            crawl.stop_reason = Some("AI tools were disconnected before approval.".into());
+        } else if stop_active {
+            crawl.stop_reason = Some("AI tools disconnected; stopped the active crawl.".into());
+        }
+    }
+    if stop_active {
+        stop_crawl(state);
+    }
+    state.desktop_mcp.notice = Some("AI tools disconnected.".into());
+}
+
+fn mcp_state_label(state: &CrawlState) -> &'static str {
+    match state {
+        CrawlState::PendingApproval => "Waiting for approval",
+        CrawlState::Declined => "Declined",
+        CrawlState::Expired => "Approval expired",
+        CrawlState::Running => "Crawling",
+        CrawlState::Completed => "Complete",
+        CrawlState::Stopped => "Stopped",
+        CrawlState::Failed => "Failed",
+    }
+}
+
+fn desktop_mcp_status(crawl: &DesktopMcpCrawl) -> CrawlStatus {
+    CrawlStatus {
+        request_id: crawl.request_id.clone(),
+        state: crawl.state.clone(),
+        run_id: crawl.run_id.clone(),
+        site: crawl.seed_url.clone(),
+        page_limit: crawl.page_limit,
+        captured_pages: crawl.captured_pages,
+        stop_reason: crawl.stop_reason.clone(),
+    }
+}
+
+fn mcp_response(request_id: String, payload: DesktopPayload) -> IpcResponse {
+    IpcResponse::Success {
+        request_id,
+        payload,
+    }
+}
+
+fn mcp_error(request_id: String, code: ErrorCode, message: impl Into<String>) -> IpcResponse {
+    IpcResponse::Failure {
+        request_id,
+        error: DesktopError {
+            code,
+            message: message.into(),
+        },
+    }
+}
+
+fn poll_desktop_mcp(state: &mut State, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if state.desktop_mcp.service.is_some() {
+        tx.wake_after(Duration::from_millis(100));
+    }
+    if let Some(crawl) = state.desktop_mcp.crawl.as_mut() {
+        if crawl.state == CrawlState::PendingApproval && Instant::now() >= crawl.approval_expires {
+            crawl.state = CrawlState::Expired;
+            crawl.stop_reason = Some("The approval request expired without a decision.".into());
+            changed = true;
+        } else if crawl.state == CrawlState::Running {
+            if crawl.run_epoch != Some(state.pages_epoch) {
+                crawl.state = CrawlState::Failed;
+                crawl.stop_reason =
+                    Some("This crawl's results were replaced by a newer run.".into());
+                changed = true;
+            } else {
+                crawl.captured_pages = state.pages.len();
+                if !state.phase.active() {
+                    crawl.state = match state.phase {
+                        RunPhase::Stopped => CrawlState::Stopped,
+                        RunPhase::Failed | RunPhase::Blocked => CrawlState::Failed,
+                        RunPhase::Ready
+                        | RunPhase::Preparing
+                        | RunPhase::Crawling
+                        | RunPhase::Stopping => CrawlState::Running,
+                        RunPhase::Completed | RunPhase::Limited => CrawlState::Completed,
+                    };
+                    if matches!(state.phase, RunPhase::Limited) {
+                        crawl.stop_reason = Some("The page limit was reached.".into());
+                    } else if let Some(outcome) = &state.run_outcome
+                        && crawl.state != CrawlState::Completed
+                    {
+                        crawl.stop_reason = Some(outcome.clone());
+                    }
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    for _ in 0..16 {
+        let next = state
+            .desktop_mcp
+            .calls
+            .as_ref()
+            .map(mpsc::Receiver::try_recv);
+        match next {
+            Some(Ok(call)) => {
+                dispatch_desktop_mcp(state, tx, call);
+                changed = true;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => break,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                state.desktop_mcp.calls = None;
+                state.desktop_mcp.notice = Some("The AI tools connection closed.".into());
+                changed = true;
+                break;
+            }
+        }
+    }
+    changed |= poll_desktop_mcp_exports(state, tx);
+    for export in state.desktop_mcp.exports.values_mut() {
+        let Some(receiver) = export.result.as_ref() else {
+            continue;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(())) => {
+                export.status.state = ExportState::Completed;
+                export.status.message = Some("The report was saved.".into());
+                export.result = None;
+                changed = true;
+            }
+            Ok(Err(error)) => {
+                export.status.state = ExportState::Failed;
+                export.status.message = Some(error);
+                export.result = None;
+                changed = true;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                export.status.state = ExportState::Failed;
+                export.status.message = Some("The report writer stopped unexpectedly.".into());
+                export.result = None;
+                changed = true;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    if state
+        .desktop_mcp
+        .exports
+        .values()
+        .any(|export| export.result.is_some())
+    {
+        tx.wake_after(Duration::from_millis(25));
+    }
+    changed
+}
+
+fn poll_desktop_mcp_exports(state: &mut State, tx: &mut Tx) -> bool {
+    const SNAPSHOT_CHUNK: usize = 512;
+    let mut changed = false;
+    let mut ready_dialogs = Vec::new();
+    let epoch = state.pages_epoch;
+    for (export_id, export) in &mut state.desktop_mcp.exports {
+        if let Some(preparation) = export.preparation.as_mut() {
+            let ready = preparation.advance(&state.pages, epoch, SNAPSHOT_CHUNK);
+            if ready.is_err() {
+                export.status.state = ExportState::Failed;
+                export.status.message =
+                    Some("The crawl changed before the inventory snapshot was complete.".into());
+                export.preparation = None;
+                changed = true;
+            } else {
+                if ready == Ok(true) {
+                    let preparation = export.preparation.take().expect("preparation exists");
+                    let (sender, receiver) = mpsc::channel();
+                    export.prepare_result = Some(receiver);
+                    let wake = state.waker.clone();
+                    std::thread::spawn(move || {
+                        let bytes = desktop_mcp_inventory_csv(&preparation.pages);
+                        let _ = sender.send(Ok(bytes));
+                        if let Some(wake) = &wake {
+                            wake();
+                        }
+                    });
+                }
+                changed = true;
+            }
+        }
+        let Some(receiver) = export.prepare_result.as_ref() else {
+            continue;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(bytes)) => {
+                ready_dialogs.push((export_id.clone(), export.status.format.clone(), bytes));
+                changed = true;
+            }
+            Ok(Err(error)) => {
+                export.status.state = ExportState::Failed;
+                export.status.message = Some(error);
+                export.prepare_result = None;
+                changed = true;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                export.status.state = ExportState::Failed;
+                export.status.message =
+                    Some("The inventory preparation stopped unexpectedly.".into());
+                export.prepare_result = None;
+                changed = true;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    for (export_id, format, bytes) in ready_dialogs {
+        open_desktop_mcp_save_dialog(state, tx, &export_id, format, bytes);
+    }
+    if state
+        .desktop_mcp
+        .exports
+        .values()
+        .any(|export| export.preparation.is_some() || export.prepare_result.is_some())
+    {
+        tx.wake_after(Duration::from_millis(1));
+    }
+    changed
+}
+
+fn desktop_mcp_inventory_csv(pages: &[Page]) -> Vec<u8> {
+    let headers = [
+        "URL",
+        "Status",
+        "Content type",
+        "Title",
+        "Meta description",
+        "H1",
+        "Canonical",
+        "Words",
+    ];
+    let rows = pages
+        .iter()
+        .map(|page| {
+            vec![
+                page.url.clone(),
+                page.status.to_string(),
+                page.content_type.clone(),
+                page.title.clone(),
+                page.meta_description.clone(),
+                page.h1(),
+                page.canonical.clone(),
+                page.words.to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    calmtoad::export::to_csv(&headers, &rows).into_bytes()
+}
+
+fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
+    let rpc_id = call.request.request_id.clone();
+    let response = match call.request.command {
+        DesktopCommand::StartCrawl {
+            request_key,
+            seed_url,
+            page_limit,
+        } => {
+            let parsed = url::Url::parse(&seed_url);
+            let valid = parsed.as_ref().is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            });
+            if !valid
+                || page_limit == 0
+                || page_limit > 100_000
+                || request_key.is_empty()
+                || request_key.len() > 128
+            {
+                mcp_error(
+                    rpc_id,
+                    ErrorCode::InvalidRequest,
+                    "Use an HTTP or HTTPS URL and a page limit from 1 to 100,000.",
+                )
+            } else if let Some(existing) = state.desktop_mcp.crawl.as_ref().filter(|crawl| {
+                matches!(
+                    crawl.state,
+                    CrawlState::PendingApproval | CrawlState::Running
+                )
+            }) {
+                if existing.request_key == request_key {
+                    mcp_response(
+                        rpc_id,
+                        DesktopPayload::CrawlRequest {
+                            request_id: existing.request_id.clone(),
+                            status: desktop_mcp_status(existing),
+                        },
+                    )
+                } else {
+                    mcp_error(
+                        rpc_id,
+                        ErrorCode::Busy,
+                        "Calm Toad already has a pending approval or active AI crawl.",
+                    )
+                }
+            } else if state.phase.active() {
+                mcp_error(
+                    rpc_id,
+                    ErrorCode::Busy,
+                    "Stop the current crawl before asking Calm Toad to start another.",
+                )
+            } else {
+                let site = parsed.unwrap().to_string();
+                let request_id = format!("crawl-{}", uuid::Uuid::new_v4().simple());
+                let crawl = DesktopMcpCrawl {
+                    request_id: request_id.clone(),
+                    request_key,
+                    seed_url: site,
+                    page_limit,
+                    state: CrawlState::PendingApproval,
+                    run_id: None,
+                    run_epoch: None,
+                    captured_pages: 0,
+                    stop_reason: None,
+                    approval_expires: Instant::now() + Duration::from_secs(300),
+                };
+                let status = desktop_mcp_status(&crawl);
+                state.desktop_mcp.crawl = Some(crawl);
+                state.desktop_mcp.panel_open = true;
+                state.desktop_mcp.notice =
+                    Some("OpenCode is waiting for your approval to crawl.".into());
+                mcp_response(rpc_id, DesktopPayload::CrawlRequest { request_id, status })
+            }
+        }
+        DesktopCommand::GetCrawlStatus { request_id } => {
+            match state
+                .desktop_mcp
+                .crawl
+                .as_ref()
+                .filter(|crawl| crawl.request_id == request_id)
+            {
+                Some(crawl) => mcp_response(
+                    rpc_id,
+                    DesktopPayload::CrawlStatus {
+                        status: desktop_mcp_status(crawl),
+                    },
+                ),
+                None => mcp_error(
+                    rpc_id,
+                    ErrorCode::NotFound,
+                    "That crawl request is not in this Calm Toad session.",
+                ),
+            }
+        }
+        DesktopCommand::CancelCrawl { request_id } => {
+            let stop_active = state.desktop_mcp.crawl.as_ref().is_some_and(|crawl| {
+                crawl.request_id == request_id
+                    && crawl.state == CrawlState::Running
+                    && crawl.run_epoch == Some(state.pages_epoch)
+            });
+            if stop_active {
+                stop_crawl(state);
+            }
+            if let Some(crawl) = state
+                .desktop_mcp
+                .crawl
+                .as_mut()
+                .filter(|crawl| crawl.request_id == request_id)
+            {
+                if crawl.state == CrawlState::PendingApproval {
+                    crawl.state = CrawlState::Declined;
+                    crawl.stop_reason = Some("The pending crawl was cancelled.".into());
+                } else if stop_active {
+                    crawl.stop_reason = Some("Stop requested by OpenCode.".into());
+                }
+                mcp_response(
+                    rpc_id,
+                    DesktopPayload::Cancellation {
+                        status: desktop_mcp_status(crawl),
+                    },
+                )
+            } else {
+                mcp_error(
+                    rpc_id,
+                    ErrorCode::NotFound,
+                    "That crawl request is not in this Calm Toad session.",
+                )
+            }
+        }
+        DesktopCommand::GetCrawlSummary { run_id } => match mcp_current_run(state, &run_id) {
+            Ok(crawl) => {
+                let coverage_notes = state
+                    .overview_model
+                    .coverage
+                    .iter()
+                    .take(32)
+                    .map(|row| row.reason.clone())
+                    .collect::<Vec<_>>();
+                let summary = CrawlSummary {
+                    run_id: crawl.run_id.clone().unwrap_or_default(),
+                    site: crawl.seed_url.clone(),
+                    page_limit: crawl.page_limit,
+                    outcome: mcp_state_label(&crawl.state).to_lowercase(),
+                    counts: mcp_overview_counts(state),
+                    coverage: CoverageSummary {
+                        incomplete: !state.overview_model.coverage_complete || state.phase.active(),
+                        notes: coverage_notes,
+                    },
+                };
+                mcp_response(rpc_id, DesktopPayload::CrawlSummary { summary })
+            }
+            Err((code, message)) => mcp_error(rpc_id, code, message),
+        },
+        DesktopCommand::ListFindings {
+            run_id,
+            filter,
+            cursor,
+        } => match mcp_current_run(state, &run_id) {
+            Ok(crawl) => {
+                let all = state
+                    .overview_model
+                    .review
+                    .iter()
+                    .filter(|candidate| {
+                        let category = mcp_finding_category(candidate.kind);
+                        filter
+                            .as_ref()
+                            .is_none_or(|filter| mcp_filter_matches(filter, &category))
+                    })
+                    .collect::<Vec<_>>();
+                let offset = mcp_cursor_offset(cursor.as_deref());
+                let items = all
+                    .iter()
+                    .skip(offset)
+                    .take(mcp::MAX_PAGE_SIZE)
+                    .map(|candidate| {
+                        let key = mcp_finding_key(candidate.kind);
+                        let url = candidate
+                            .urls
+                            .first()
+                            .cloned()
+                            .or_else(|| candidate.sample.clone())
+                            .unwrap_or_else(|| crawl.seed_url.clone());
+                        FindingSummary {
+                            id: format!("{}:{key}", crawl.run_id.as_deref().unwrap_or_default()),
+                            category: mcp_finding_category(candidate.kind),
+                            url,
+                            title: Some(candidate.title.clone()),
+                            summary: format!("{} ({})", candidate.why, candidate.count_text()),
+                            affected_urls: candidate.affected,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let next =
+                    (offset + items.len() < all.len()).then(|| (offset + items.len()).to_string());
+                mcp_response(
+                    rpc_id,
+                    DesktopPayload::Findings {
+                        page: FindingPage {
+                            run_id: crawl.run_id.clone().unwrap_or_default(),
+                            items,
+                            next_cursor: next,
+                        },
+                    },
+                )
+            }
+            Err((code, message)) => mcp_error(rpc_id, code, message),
+        },
+        DesktopCommand::GetFindingEvidence {
+            run_id,
+            finding_id,
+            cursor,
+        } => match mcp_current_run(state, &run_id) {
+            Ok(crawl) => {
+                let candidate = state.overview_model.review.iter().find(|candidate| {
+                    format!("{}:{}", run_id, mcp_finding_key(candidate.kind)) == finding_id
+                });
+                if let Some(candidate) = candidate {
+                    let offset = mcp_cursor_offset(cursor.as_deref());
+                    let urls = &candidate.urls;
+                    let items = urls
+                        .iter()
+                        .skip(offset)
+                        .take(mcp::MAX_PAGE_SIZE)
+                        .map(|url| {
+                            let facts = state
+                                .pages
+                                .iter()
+                                .find(|page| &page.url == url)
+                                .map(mcp_page_facts)
+                                .unwrap_or_default();
+                            UrlEvidence {
+                                url: url.clone(),
+                                facts,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let next = (offset + items.len() < urls.len())
+                        .then(|| (offset + items.len()).to_string());
+                    mcp_response(
+                        rpc_id,
+                        DesktopPayload::FindingEvidence {
+                            page: EvidencePage {
+                                run_id: crawl.run_id.clone().unwrap_or_default(),
+                                finding_id,
+                                items,
+                                next_cursor: next,
+                            },
+                        },
+                    )
+                } else {
+                    mcp_error(
+                        rpc_id,
+                        ErrorCode::NotFound,
+                        "That finding is not part of this crawl.",
+                    )
+                }
+            }
+            Err((code, message)) => mcp_error(rpc_id, code, message),
+        },
+        DesktopCommand::ExportCrawl { run_id, format } => match mcp_current_run(state, &run_id) {
+            Err((code, message)) => mcp_error(rpc_id, code, message),
+            Ok(_) => begin_desktop_mcp_export(state, tx, rpc_id, run_id, format),
+        },
+        DesktopCommand::GetExportStatus { export_request_id } => {
+            match state.desktop_mcp.exports.get(&export_request_id) {
+                Some(export) => mcp_response(
+                    rpc_id,
+                    DesktopPayload::ExportStatus {
+                        status: export.status.clone(),
+                    },
+                ),
+                None => mcp_error(
+                    rpc_id,
+                    ErrorCode::NotFound,
+                    "That export request is not in this Calm Toad session.",
+                ),
+            }
+        }
+        DesktopCommand::Disconnect => mcp_error(
+            rpc_id,
+            ErrorCode::Unsupported,
+            "Disconnect Calm Toad from the AI tools panel.",
+        ),
+    };
+    let _ = call.reply.send(response);
+}
+
+fn mcp_current_run<'a>(
+    state: &'a State,
+    run_id: &str,
+) -> Result<&'a DesktopMcpCrawl, (ErrorCode, &'static str)> {
+    match state.desktop_mcp.crawl.as_ref() {
+        Some(crawl) if crawl.run_id.as_deref() != Some(run_id) => {
+            Err((ErrorCode::StaleRun, "That run is no longer current."))
+        }
+        Some(crawl) if crawl.run_epoch != Some(state.pages_epoch) => Err((
+            ErrorCode::StaleRun,
+            "Those results were replaced by a newer crawl.",
+        )),
+        Some(crawl) => Ok(crawl),
+        None => Err((
+            ErrorCode::NotFound,
+            "No AI crawl exists in this Calm Toad session.",
+        )),
+    }
+}
+
+fn mcp_overview_counts(state: &State) -> mcp::OverviewCounts {
+    mcp::OverviewCounts {
+        pages: state.counts.pages,
+        response: state.overview.response,
+        indexing: state.overview.indexability,
+        titles: state.overview.titles,
+        meta_descriptions: state.overview.descriptions,
+        h1: state.overview.headings,
+        canonicals: state.overview.canonical_elsewhere + state.overview.canonical_review,
+        images: state.overview.images,
+        links: state.overview.links,
+    }
+}
+
+fn mcp_cursor_offset(cursor: Option<&str>) -> usize {
+    cursor
+        .and_then(|cursor| cursor.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(100_000)
+}
+
+fn mcp_finding_key(kind: overview::ReviewKind) -> &'static str {
+    use overview::ReviewKind::*;
+    match kind {
+        HomepageError => "homepage_error",
+        ServerError => "server_error",
+        FetchFailure => "fetch_failure",
+        ClientError => "client_error",
+        SitemapFile => "sitemap_file",
+        Noindex => "noindex",
+        Accessibility => "accessibility",
+        CanonicalElsewhere => "canonical_elsewhere",
+        CanonicalReview => "canonical_review",
+        MissingTitle => "missing_title",
+        DuplicateTitle => "duplicate_title",
+        MissingMeta => "missing_meta",
+        DuplicateMeta => "duplicate_meta",
+        BrokenLinks => "broken_links",
+        MissingH1 => "missing_h1",
+        MultipleH1 => "multiple_h1",
+        DuplicateH1 => "duplicate_h1",
+        Structured => "structured",
+        ContentSame => "content_same",
+        ContentSimilar => "content_similar",
+        LinkFinding => "link_finding",
+        TitleTooLong => "title_too_long",
+        TitleTooShort => "title_too_short",
+        MetaTooLong => "meta_too_long",
+        MetaTooShort => "meta_too_short",
+        MissingAlt => "missing_alt",
+        Redirect => "redirect",
+    }
+}
+
+fn mcp_finding_category(kind: overview::ReviewKind) -> FindingCategory {
+    use overview::ReviewKind::*;
+    match kind {
+        HomepageError | ServerError | FetchFailure | ClientError | Redirect => {
+            FindingCategory::Response
+        }
+        Noindex => FindingCategory::Indexing,
+        CanonicalElsewhere | CanonicalReview => FindingCategory::Canonicals,
+        MissingTitle | DuplicateTitle | TitleTooLong | TitleTooShort => FindingCategory::Titles,
+        MissingMeta | DuplicateMeta | MetaTooLong | MetaTooShort => {
+            FindingCategory::MetaDescriptions
+        }
+        MissingH1 | MultipleH1 | DuplicateH1 => FindingCategory::H1,
+        MissingAlt => FindingCategory::Images,
+        BrokenLinks | LinkFinding => FindingCategory::Links,
+        SitemapFile => FindingCategory::Sitemaps,
+        Accessibility => FindingCategory::Accessibility,
+        Structured => FindingCategory::StructuredData,
+        ContentSame | ContentSimilar => FindingCategory::Content,
+    }
+}
+
+fn mcp_filter_matches(filter: &FindingFilter, category: &FindingCategory) -> bool {
+    match filter {
+        FindingFilter::All => true,
+        FindingFilter::Response => *category == FindingCategory::Response,
+        FindingFilter::Indexing => *category == FindingCategory::Indexing,
+        FindingFilter::Titles => *category == FindingCategory::Titles,
+        FindingFilter::MetaDescriptions => *category == FindingCategory::MetaDescriptions,
+        FindingFilter::H1 => *category == FindingCategory::H1,
+        FindingFilter::Canonicals => *category == FindingCategory::Canonicals,
+        FindingFilter::Images => *category == FindingCategory::Images,
+        FindingFilter::Links => *category == FindingCategory::Links,
+        FindingFilter::Accessibility => *category == FindingCategory::Accessibility,
+        FindingFilter::StructuredData => *category == FindingCategory::StructuredData,
+        FindingFilter::Content => *category == FindingCategory::Content,
+        FindingFilter::Sitemaps => *category == FindingCategory::Sitemaps,
+    }
+}
+
+fn mcp_page_facts(page: &Page) -> Vec<EvidenceFact> {
+    let mut facts = vec![
+        EvidenceFact {
+            label: "HTTP status".into(),
+            value: page.status.to_string(),
+        },
+        EvidenceFact {
+            label: "Content type".into(),
+            value: page.content_type.clone(),
+        },
+        EvidenceFact {
+            label: "Title".into(),
+            value: page.title.clone(),
+        },
+        EvidenceFact {
+            label: "Meta description".into(),
+            value: page.meta_description.clone(),
+        },
+        EvidenceFact {
+            label: "H1".into(),
+            value: page.h1(),
+        },
+        EvidenceFact {
+            label: "Canonical".into(),
+            value: page.canonical.clone(),
+        },
+        EvidenceFact {
+            label: "Word count".into(),
+            value: page.words.to_string(),
+        },
+        EvidenceFact {
+            label: "Indexability".into(),
+            value: page.indexability.label.text().into(),
+        },
+    ];
+    facts.retain(|fact| !fact.value.is_empty());
+    facts.truncate(32);
+    facts
+}
+
+fn begin_desktop_mcp_export(
+    state: &mut State,
+    tx: &mut Tx,
+    rpc_id: String,
+    run_id: String,
+    format: ExportFormat,
+) -> IpcResponse {
+    let request_id = format!("export-{}", uuid::Uuid::new_v4().simple());
+    if state.desktop_mcp.exports.len() >= 64 {
+        state.desktop_mcp.exports.retain(|_, export| {
+            matches!(
+                export.status.state,
+                ExportState::Preparing | ExportState::AwaitingDestination | ExportState::Writing
+            )
+        });
+        if state.desktop_mcp.exports.len() >= 64 {
+            return mcp_error(
+                rpc_id,
+                ErrorCode::Busy,
+                "Too many MCP exports are still active. Finish or cancel one, then try again.",
+            );
+        }
+    }
+    let csv = format == ExportFormat::Csv;
+    let status = ExportStatus {
+        request_id: request_id.clone(),
+        run_id,
+        format: format.clone(),
+        state: if csv {
+            ExportState::Preparing
+        } else {
+            ExportState::AwaitingDestination
+        },
+        message: None,
+    };
+    state.desktop_mcp.exports.insert(
+        request_id.clone(),
+        DesktopMcpExport {
+            status: status.clone(),
+            preparation: csv.then(|| McpExportPreparation {
+                next_page: 0,
+                page_count: state.pages.len(),
+                pages: Vec::new(),
+                run_epoch: state.pages_epoch,
+            }),
+            prepare_result: None,
+            result: None,
+        },
+    );
+    if csv {
+        return mcp_response(rpc_id, DesktopPayload::ExportStatus { status });
+    }
+    let bytes = report::render(
+        state,
+        &httpdate::fmt_http_date(std::time::SystemTime::now()),
+    )
+    .into_bytes();
+    open_desktop_mcp_save_dialog(state, tx, &request_id, format, bytes);
+    mcp_response(rpc_id, DesktopPayload::ExportStatus { status })
+}
+
+fn open_desktop_mcp_save_dialog(
+    state: &mut State,
+    tx: &mut Tx,
+    export_id: &str,
+    format: ExportFormat,
+    bytes: Vec<u8>,
+) {
+    let (title, file_name, extension, filter) = match format {
+        ExportFormat::Csv => (
+            "Export crawl inventory",
+            "calmtoad-inventory.csv",
+            "csv",
+            ("CSV files", vec!["csv"]),
+        ),
+        ExportFormat::Html => (
+            "Export crawl report",
+            "calmtoad-report.html",
+            "html",
+            ("HTML files", vec!["html"]),
+        ),
+    };
+    if let Some(export) = state.desktop_mcp.exports.get_mut(export_id) {
+        export.status.state = ExportState::AwaitingDestination;
+        export.prepare_result = None;
+        export.preparation = None;
+    }
+    let options = FileDialogOptions {
+        title: title.into(),
+        file_name: Some(file_name.into()),
+        ..Default::default()
+    }
+    .filter(filter.0, &filter.1);
+    let export_id = export_id.to_owned();
+    tx.save_file(options, move |state: &mut State, result, tx| {
+        let Some(export) = state.desktop_mcp.exports.get_mut(&export_id) else {
+            return;
+        };
+        match result {
+            Ok(Some(mut path)) => {
+                if !path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+                {
+                    path.set_extension(extension);
+                }
+                export.status.state = ExportState::Writing;
+                let (sender, receiver) = mpsc::channel();
+                export.result = Some(receiver);
+                let waker = state.waker.clone();
+                std::thread::spawn(move || {
+                    let result = match write_inventory_file(&bytes, &path, &AtomicBool::new(false))
+                    {
+                        InventoryWriteOutcome::Complete(_) => Ok(()),
+                        InventoryWriteOutcome::Cancelled => Err("Export cancelled.".into()),
+                        InventoryWriteOutcome::Failed(message) => Err(message),
+                    };
+                    let _ = sender.send(result);
+                    if let Some(wake) = &waker {
+                        wake();
+                    }
+                });
+                tx.wake_after(Duration::from_millis(25));
+            }
+            Ok(None) => {
+                export.status.state = ExportState::Cancelled;
+                export.status.message = Some("Save dialog cancelled.".into());
+            }
+            Err(error) => {
+                export.status.state = ExportState::Failed;
+                export.status.message = Some(format!("Could not open save dialog: {error}"));
+            }
+        }
+    });
+}
+
+fn approve_desktop_mcp_crawl(state: &mut State) {
+    let Some(crawl) = state.desktop_mcp.crawl.as_mut() else {
+        return;
+    };
+    if crawl.state != CrawlState::PendingApproval || Instant::now() >= crawl.approval_expires {
+        return;
+    }
+    let seed = crawl.seed_url.clone();
+    let limit = crawl.page_limit;
+    crawl.run_id = Some(format!("run-{}", uuid::Uuid::new_v4().simple()));
+    state.url.replace_text(&seed);
+    state.pages_limit.replace_text(limit.to_string());
+    state.rendering = RenderMode::Html;
+    state.list_mode = false;
+    state.redirect_mode = false;
+    start_crawl(state);
+    if let Some(crawl) = state.desktop_mcp.crawl.as_mut() {
+        if state.phase.active() {
+            crawl.state = CrawlState::Running;
+            crawl.run_epoch = Some(state.pages_epoch);
+            crawl.captured_pages = 0;
+            state.desktop_mcp.notice =
+                Some("AI crawl approved and running. You can stop it here.".into());
+        } else {
+            crawl.state = CrawlState::Failed;
+            crawl.stop_reason = Some(state.message.clone());
+        }
+    }
+}
+
+fn decline_desktop_mcp_crawl(state: &mut State) {
+    if let Some(crawl) = state
+        .desktop_mcp
+        .crawl
+        .as_mut()
+        .filter(|crawl| crawl.state == CrawlState::PendingApproval)
+    {
+        crawl.state = CrawlState::Declined;
+        crawl.stop_reason = Some("Declined in Calm Toad.".into());
+    }
+    state.desktop_mcp.notice = Some("The crawl request was declined.".into());
+}
+
+fn stop_desktop_mcp_crawl(state: &mut State) {
+    let stop_active = state.desktop_mcp.crawl.as_ref().is_some_and(|crawl| {
+        crawl.state == CrawlState::Running && crawl.run_epoch == Some(state.pages_epoch)
+    });
+    if stop_active {
+        stop_crawl(state);
+        if let Some(crawl) = state.desktop_mcp.crawl.as_mut() {
+            crawl.stop_reason = Some("Stop requested in Calm Toad.".into());
+        }
+    }
 }
 
 fn cancel_content_analysis(state: &mut State, keep_worker: bool) {
@@ -6679,6 +7655,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         app = app.child(progress_line(&k, state));
     }
     app = app.child(command_bar(&k, state));
+    if state.desktop_mcp.panel_open {
+        app = app.child(desktop_mcp_panel(&k, state));
+    }
     if state.crawl_options_open && !state.list_mode && !state.redirect_mode {
         app = app.child(crawl_options_note(&k, state));
     }
@@ -6952,7 +7931,159 @@ fn topbar(k: &Kit, state: &State, counts: &Counts, inset: f32) -> El {
         .child(icon(&TOAD_MARK, 20.0).key("toad-mark").label("Calm Toad"))
         .child(tabs)
         .child(el().grow(1.0));
-    bar.border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+    bar.child(
+        Button::new(if state.desktop_mcp.service.is_some() {
+            "AI tools · connected"
+        } else {
+            "AI tools"
+        })
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(|state: &mut State| {
+            state.desktop_mcp.panel_open = !state.desktop_mcp.panel_open;
+        })
+        .build(k)
+        .key("desktop-mcp-toggle"),
+    )
+    .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+}
+
+fn desktop_mcp_config() -> String {
+    let executable = std::env::current_exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "PATH_TO_CALM_TOAD".into());
+    serde_json::to_string_pretty(&serde_json::json!({
+        "$schema": "https://opencode.ai/config.json",
+        "mcp": {
+            "servers": {
+                "calmtoad": {
+                    "type": "local",
+                    "command": [executable, "--mcp-stdio"]
+                }
+            }
+        }
+    }))
+    .unwrap_or_else(|_| String::new())
+}
+
+fn desktop_mcp_panel(k: &Kit, state: &State) -> El {
+    let paired = state.desktop_mcp.service.is_some();
+    let config = desktop_mcp_config();
+    let mut panel = col()
+        .w_full()
+        .gap(8.0)
+        .px(12.0)
+        .py(12.0)
+        .fill(k.c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("OPEN CODE MCP")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted),
+                )
+                .child(el().grow(1.0))
+                .child(if paired {
+                    Button::new("Disconnect")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(disconnect_desktop_mcp)
+                        .build(k)
+                } else {
+                    Button::new("Connect")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(start_desktop_mcp)
+                        .build(k)
+                        .key("mcp-connect")
+                }),
+        );
+    if let Some(notice) = &state.desktop_mcp.notice {
+        panel = panel.child(text(notice.clone()).font(k.ty.small).color(k.c.text_muted));
+    }
+    if paired {
+        panel = panel
+            .child(text("Paste this into Terminal to add Calm Toad to OpenCode:").font(k.ty.small))
+            .child(
+                text(config.clone())
+                    .font(k.ty.mono)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            )
+            .child(
+                Button::new("Copy OpenCode config")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(config.clone()))
+                    .build(k),
+            );
+    } else {
+        panel = panel.child(text(
+            "Connect to let OpenCode ask for crawls and inspect results. Calm Toad asks you before a crawl starts.",
+        ).font(k.ty.small).color(k.c.text_muted));
+    }
+    if let Some(crawl) = &state.desktop_mcp.crawl {
+        if crawl.state == CrawlState::PendingApproval {
+            panel = panel.child(
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        text(format!(
+                            "OpenCode wants to crawl {} (up to {} pages). Allow it?",
+                            crawl.seed_url, crawl.page_limit
+                        ))
+                        .font(k.ty.small)
+                        .wrap()
+                        .grow(1.0),
+                    )
+                    .child(
+                        Button::new("Allow crawl")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(approve_desktop_mcp_crawl)
+                            .build(k)
+                            .key("mcp-approve-crawl"),
+                    )
+                    .child(
+                        Button::new("Decline")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(decline_desktop_mcp_crawl)
+                            .build(k)
+                            .key("mcp-decline-crawl"),
+                    ),
+            );
+        } else {
+            panel = panel.child(
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        text(format!(
+                            "{} · {} pages captured",
+                            mcp_state_label(&crawl.state),
+                            crawl.captured_pages
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                    )
+                    .child(el().grow(1.0))
+                    .children((crawl.state == CrawlState::Running).then(|| {
+                        Button::new("Stop")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(stop_desktop_mcp_crawl)
+                            .build(k)
+                    })),
+            );
+        }
+    }
+    panel
 }
 
 fn update_banner(k: &Kit, state: &State) -> Option<El> {
@@ -20058,6 +21189,12 @@ fn scene_complete_assessment(page: &Page) -> Assessment {
 }
 
 fn scene_empty(_state: &mut State) {}
+
+fn scene_desktop_mcp(state: &mut State) {
+    scene_sample(state);
+    state.desktop_mcp.panel_open = true;
+}
+
 fn scene_sample(state: &mut State) {
     load_sample(state);
 }
@@ -21454,6 +22591,12 @@ fn scene_issues_sample(state: &mut State) {
 }
 
 fn main() {
+    if std::env::args_os()
+        .skip(1)
+        .any(|arg| arg.to_string_lossy() == "--mcp-stdio")
+    {
+        std::process::exit(calmtoad::desktop_mcp_adapter::run_mcp_stdio());
+    }
     if let Some(code) = update::install::apply_from_env() {
         std::process::exit(code);
     }
@@ -21463,6 +22606,7 @@ fn main() {
     rune::App::new(AppSpec {
         scenes: &[
             ("empty", scene_empty),
+            ("desktop-mcp", scene_desktop_mcp),
             ("sample", scene_sample),
             ("overview", scene_overview),
             ("overview-clean", scene_overview_clean),
@@ -21602,6 +22746,67 @@ mod tests {
                 scale: 1.0,
             },
         )
+    }
+
+    #[test]
+    fn desktop_mcp_panel_renders_an_explicit_crawl_approval() {
+        let mut state = init();
+        state.desktop_mcp.panel_open = true;
+        state.desktop_mcp.crawl = Some(DesktopMcpCrawl {
+            request_id: "crawl-test".into(),
+            request_key: "test".into(),
+            seed_url: "https://example.com/".into(),
+            page_limit: 40,
+            state: CrawlState::PendingApproval,
+            run_id: None,
+            run_epoch: None,
+            captured_pages: 0,
+            stop_reason: None,
+            approval_expires: Instant::now() + Duration::from_secs(60),
+        });
+
+        let mut runtime = test_runtime(state);
+        runtime.frame(0.016);
+
+        assert!(runtime.find("mcp-approve-crawl").is_some());
+        assert!(runtime.find("mcp-decline-crawl").is_some());
+        assert!(runtime.find("mcp-connect").is_some());
+    }
+
+    #[test]
+    fn desktop_mcp_csv_projects_the_captured_page_inventory() {
+        let pages = crawl::sample_pages();
+        let csv = String::from_utf8(desktop_mcp_inventory_csv(&pages)).expect("UTF-8 CSV");
+        let rows = csv.lines().collect::<Vec<_>>();
+
+        assert_eq!(rows.len(), pages.len() + 1);
+        assert_eq!(
+            rows[0],
+            "\"URL\",\"Status\",\"Content type\",\"Title\",\"Meta description\",\"H1\",\"Canonical\",\"Words\""
+        );
+        assert!(
+            rows.iter()
+                .skip(1)
+                .any(|row| row.contains("https://example.com/"))
+        );
+    }
+
+    #[test]
+    fn desktop_mcp_inventory_snapshot_advances_in_bounded_chunks() {
+        let pages = crawl::sample_pages();
+        let page_count = 3;
+        let mut preparation = McpExportPreparation {
+            next_page: 0,
+            page_count,
+            pages: Vec::new(),
+            run_epoch: 7,
+        };
+
+        assert_eq!(preparation.advance(&pages, 7, 2), Ok(false));
+        assert_eq!(preparation.pages.len(), 2);
+        assert_eq!(preparation.advance(&pages, 7, 2), Ok(true));
+        assert_eq!(preparation.pages.len(), page_count);
+        assert_eq!(preparation.advance(&pages, 8, 2), Err(()));
     }
 
     #[test]

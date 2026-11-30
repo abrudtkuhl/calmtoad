@@ -4,7 +4,7 @@ Calm Toad checks a website for common problems like missing page titles, broken 
 
 [![Watch Calm Toad crawl pmprompt.com](assets/pmprompt-crawl.png)](https://cdn2.48web.com/assets/frogvtoad%202026-11-10%20at%2013.40.39.mp4)
 
-[Watch the side-by-side demo](https://cdn2.48web.com/assets/frogvtoad%202026-11-10%20at%2013.40.39.mp4) · [Calm Toad website source on GitHub](https://github.com/abrudtkuhl/calmtoad-website)
+[Watch the side-by-side demo](https://cdn2.48web.com/assets/frogvtoad%202026-11-10%20at%2013.40.39.mp4)
 
 ## Install Calm Toad
 
@@ -120,3 +120,19 @@ Use **Export CSV** above the results to save the active tab or Sitemaps view. Th
 Developers: see [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks, pull requests, and releases.
 
 For automated installs, the downloads are also available through [GitHub Packages](https://github.com/abrudtkuhl/calmtoad/pkgs/container/calmtoad).
+
+### Connect an AI assistant
+
+Calm Toad includes a local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for OpenCode. Open Calm Toad, choose **AI tools**, then **Connect**. In OpenCode, register the app:
+
+```sh
+opencode mcp add calmtoad --global -- "/Applications/Calm Toad.app/Contents/MacOS/calmtoad" --mcp-stdio
+```
+
+For Linux or Windows, use the path to the installed `calmtoad` executable instead. The integration can request a crawl, read its findings and page evidence, and export a report. **Every crawl waits for approval in Calm Toad first.** The local connection is authenticated and only accepts requests while the app is open. See [OpenCode MCP setup](https://opencode.ai/docs/mcp-servers/) for client details.
+
+### License and project name
+
+Copyright © 2026 Andy Brudtkuhl. The Calm Toad desktop application and MCP adapter are licensed under [GNU GPL version 3 only](LICENSE). Third-party components keep their own licenses; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The Calm Toad name and toad logo are reserved project branding; the code license does not grant rights to use them. Forks may use and modify the code under GPL-3.0-only, but should choose their own name and artwork and must not imply that they are the official Calm Toad project.
+
+Release downloads include the license, third-party notices, and a `SOURCE-CODE.txt` link to the exact source revision and build scripts used for that release.

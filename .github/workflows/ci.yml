@@ -13,6 +13,21 @@ permissions:
   contents: read
 
 jobs:
+  license-notices:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-about
+        run: cargo install cargo-about --locked --features cli --version 0.9.3
+
+      - name: Verify packaged third-party notices
+        run: |
+          scripts/update-third-party-notices.sh
+          git diff --exit-code -- THIRD-PARTY-NOTICES.md
+
   check:
     strategy:
       fail-fast: false

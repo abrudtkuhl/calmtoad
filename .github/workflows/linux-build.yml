@@ -89,6 +89,13 @@ jobs:
           mkdir -p "$package"
           cp target/release/calmtoad "$package/Calm Toad"
           cp README.md "$package/"
+          cp LICENSE "$package/"
+          cp THIRD-PARTY-NOTICES.md "$package/"
+          version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
+          scripts/write-source-code-notice.sh "$version" "$package/SOURCE-CODE.txt"
+          mkdir -p "$package/Third-Party/axe-core-4.14.1"
+          cp assets/axe/4.14.1/axe.js assets/axe/4.14.1/LICENSE \
+            assets/axe/4.14.1/LICENSE-3RD-PARTY.txt "$package/Third-Party/axe-core-4.14.1/"
           tar -C dist -czf "dist/${DOWNLOAD}" "${package#dist/}"
 
       - uses: actions/upload-artifact@v7
