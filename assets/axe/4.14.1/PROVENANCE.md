@@ -26,6 +26,7 @@ official npm distributable for the same release:
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |
 | `axe.min.js` | 653,780 | `29348999450cdf2849a8e70b7912fc2da85a849da39c0d0d5394f51d4a9ed95c` |
+| `axe.js` | 1,482,679 | `fd334aa2da229d401b8f58a11644cd1ae520d8a2418a74905988f2db940ffd4b` |
 | `LICENSE` | 15,921 | `af175b9d96ee93c21a036152e1b905b0b95304d4ae8c2c921c7609100ba8df7e` |
 | `LICENSE-3RD-PARTY.txt` | 3,766 | `4f8563870d0fca38bbc3e00b6f670cb7fa9f380ba9f26a7f7d1184a6b18b1653` |
 
@@ -47,6 +48,8 @@ The bundle header identifies `axe v4.14.1` and carries the Deque copyright and M
 ## Distributed-code obligations
 
 The vendored `axe.min.js` remains covered by MPL-2.0. Its license and third-party notices ship with
-the application and remain in this directory. Calm Toad does not modify the minified bundle; if a
-future build step does, matching source availability for the modified covered code must be
-provided. The rest of Calm Toad is a larger work under its own terms.
+the application and remain in this directory. The official unminified `axe.js` from the same npm
+package is included here as the source form. Calm Toad does not modify the minified bundle. MPL 2.0
+permits GPLv3 compatibility for a larger work unless a covered file is marked incompatible with
+secondary licenses; no such notice is attached to this bundle. The axe files remain available
+under MPL 2.0, alongside Calm Toad's GPL-3.0-only license for its first-party code.

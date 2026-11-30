@@ -4,6 +4,8 @@
 pub mod accessibility;
 pub mod content;
 pub mod crawl;
+pub mod desktop_mcp;
+pub mod desktop_mcp_adapter;
 pub mod export;
 pub mod extract;
 pub mod indexability;

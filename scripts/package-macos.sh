@@ -120,6 +120,19 @@ chmod 755 "$APP/Contents/MacOS/calmtoad"
 if [ -f "$ROOT/README.md" ]; then
   cp "$ROOT/README.md" "$PACKAGE/README.md"
 fi
+cp "$ROOT/LICENSE" "$PACKAGE/LICENSE"
+cp "$ROOT/THIRD-PARTY-NOTICES.md" "$PACKAGE/THIRD-PARTY-NOTICES.md"
+"$ROOT/scripts/write-source-code-notice.sh" "$VERSION" "$PACKAGE/SOURCE-CODE.txt"
+mkdir -p "$PACKAGE/Third-Party/axe-core-4.14.1"
+cp "$ROOT/assets/axe/4.14.1/axe.js" "$ROOT/assets/axe/4.14.1/LICENSE" \
+  "$ROOT/assets/axe/4.14.1/LICENSE-3RD-PARTY.txt" "$PACKAGE/Third-Party/axe-core-4.14.1/"
+cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
+cp "$ROOT/THIRD-PARTY-NOTICES.md" "$APP/Contents/Resources/THIRD-PARTY-NOTICES.md"
+cp "$PACKAGE/SOURCE-CODE.txt" "$APP/Contents/Resources/SOURCE-CODE.txt"
+mkdir -p "$APP/Contents/Resources/Third-Party/axe-core-4.14.1"
+cp "$ROOT/assets/axe/4.14.1/axe.js" "$ROOT/assets/axe/4.14.1/LICENSE" \
+  "$ROOT/assets/axe/4.14.1/LICENSE-3RD-PARTY.txt" \
+  "$APP/Contents/Resources/Third-Party/axe-core-4.14.1/"
 
 cat >"$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

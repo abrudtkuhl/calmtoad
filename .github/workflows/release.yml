@@ -301,11 +301,35 @@ jobs:
         shell: pwsh
         env:
           DOWNLOAD: ${{ matrix.download }}
+          VERSION: ${{ needs.create_tag.outputs.version }}
         run: |
           $package = "dist/Calm Toad"
           New-Item -ItemType Directory -Force -Path $package | Out-Null
           Copy-Item target/release/calmtoad.exe "$package/Calm Toad.exe"
-          Copy-Item README.md $package
+          Copy-Item README.md, LICENSE, THIRD-PARTY-NOTICES.md $package
+          $axe = "$package/Third-Party/axe-core-4.14.1"
+          New-Item -ItemType Directory -Force -Path $axe | Out-Null
+          Copy-Item assets/axe/4.14.1/axe.js, assets/axe/4.14.1/LICENSE, assets/axe/4.14.1/LICENSE-3RD-PARTY.txt $axe
+          $commit = (git rev-parse HEAD).Trim()
+          @"
+Corresponding Source for Calm Toad $env:VERSION
+
+Calm Toad's desktop application and MCP adapter are licensed under GPL-3.0-only.
+The exact source commit used for this download is:
+
+  https://github.com/abrudtkuhl/calmtoad/tree/$commit
+
+Download the source archive:
+
+  https://github.com/abrudtkuhl/calmtoad/archive/$commit.tar.gz
+
+The source includes Cargo.lock, vendored axe-core files and notices, release and
+packaging scripts, and the GitHub Actions build workflow. Build instructions are
+in CONTRIBUTING.md. The build does not require private keys; without Apple's
+Developer ID credentials it produces an ad-hoc-signed Mac app.
+
+The application does not require a key or password to install modified builds.
+"@ | Set-Content -Encoding utf8 "$package/SOURCE-CODE.txt"
           Compress-Archive -Path "$package/*" -DestinationPath "dist/$env:DOWNLOAD" -Force
 
       - uses: actions/upload-artifact@v7
