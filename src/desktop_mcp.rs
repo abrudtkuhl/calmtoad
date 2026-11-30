@@ -587,21 +587,11 @@ mod tests {
     fn a_live_session_file_is_never_replaced() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(CONNECTION_FILE_NAME);
-        let socket_name = format!("calmtoad-test-{}", uuid::Uuid::new_v4().simple());
-        let name = socket_name
-            .clone()
-            .to_ns_name::<GenericNamespaced>()
-            .expect("namespace name");
-        let _listener = ListenerOptions::new()
-            .name(name)
-            .create_sync()
-            .expect("bind local listener");
-        let endpoint = IpcEndpoint {
-            protocol_version: IPC_PROTOCOL_VERSION,
-            socket_name,
-            access_token: "secret".into(),
-        };
-        write_endpoint(&path, &endpoint).expect("write first session");
+        let (mut service, _calls) =
+            ServiceHandle::start_at(path.clone()).expect("start live service");
+        let endpoint: IpcEndpoint =
+            serde_json::from_slice(&fs::read(&path).expect("read endpoint"))
+                .expect("valid endpoint");
 
         assert!(existing_session_is_live(&path));
         let replacement = IpcEndpoint {
@@ -614,9 +604,10 @@ mod tests {
                 .kind(),
             io::ErrorKind::AddrInUse
         );
-        let stored: IpcEndpoint = serde_json::from_slice(&fs::read(path).expect("read endpoint"))
+        let stored: IpcEndpoint = serde_json::from_slice(&fs::read(&path).expect("read endpoint"))
             .expect("valid endpoint");
         assert_eq!(stored, endpoint);
+        service.disconnect();
     }
 
     #[test]
