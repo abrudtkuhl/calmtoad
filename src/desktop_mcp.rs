@@ -6,6 +6,20 @@
 use serde::{Deserialize, Serialize};
 
 pub const IPC_PROTOCOL_VERSION: u16 = 1;
+pub const CONNECTION_FILE_NAME: &str = "desktop-mcp-session.json";
+pub const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
+pub const MAX_PAGE_SIZE: usize = 50;
+
+/// Session-scoped endpoint file written only while pairing is enabled. It lives under
+/// [`crate::update::app_dir`] and must be owner-readable only on Unix; on Windows, inherit the
+/// user-private application-data directory ACL. Deleting this file and stopping the listener
+/// invalidates access when the user disconnects or the app exits.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct IpcEndpoint {
+    pub protocol_version: u16,
+    pub socket_name: String,
+    pub access_token: String,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct IpcRequest {
