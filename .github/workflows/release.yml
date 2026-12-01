@@ -321,7 +321,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $axe | Out-Null
           Copy-Item assets/axe/4.14.1/axe.js, assets/axe/4.14.1/LICENSE, assets/axe/4.14.1/LICENSE-3RD-PARTY.txt $axe
           $commit = (git rev-parse HEAD).Trim()
-          @"
+          $sourceNotice = @"
           Corresponding Source for Calm Toad $env:VERSION
 
           Calm Toad's desktop application and MCP adapter are licensed under GPL-3.0-only.
@@ -339,7 +339,8 @@ jobs:
           Developer ID credentials it produces an ad-hoc-signed Mac app.
 
           The application does not require a key or password to install modified builds.
-          "@ | Set-Content -Encoding utf8 "$package/SOURCE-CODE.txt"
+          "@
+          $sourceNotice | Set-Content -Encoding utf8 "$package/SOURCE-CODE.txt"
           Compress-Archive -Path "$package/*" -DestinationPath "dist/$env:DOWNLOAD" -Force
 
       - uses: actions/upload-artifact@v7
