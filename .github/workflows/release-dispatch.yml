@@ -17,6 +17,7 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       version: ${{ inputs.version }}
+    secrets: inherit
     permissions:
       contents: write
       packages: write
