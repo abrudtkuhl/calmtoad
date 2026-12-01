@@ -7,6 +7,12 @@ on:
         description: Version from Cargo.toml, without the v prefix (for example 0.2.0)
         required: true
         type: string
+  workflow_call:
+    inputs:
+      version:
+        description: Version from Cargo.toml, without the v prefix
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -50,6 +56,10 @@ jobs:
         run: |
           set -euo pipefail
 
+          if [[ "$GITHUB_REPOSITORY" != "abrudtkuhl/calmtoad" ]]; then
+            echo "Run releases from the Calm Toad repository." >&2
+            exit 1
+          fi
           if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
             echo "Run releases from the main branch." >&2
             exit 1
