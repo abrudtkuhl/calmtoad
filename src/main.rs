@@ -1763,11 +1763,35 @@ struct AccessibilityExportSource {
     slug: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum McpClient {
+    #[default]
+    OpenCode,
+    ClaudeCode,
+    Cursor,
+    VsCode,
+    Other,
+}
+
+impl McpClient {
+    fn label(self) -> &'static str {
+        match self {
+            Self::OpenCode => "OpenCode",
+            Self::ClaudeCode => "Claude Code",
+            Self::Cursor => "Cursor",
+            Self::VsCode => "VS Code",
+            Self::Other => "Other stdio client",
+        }
+    }
+}
+
 #[derive(Default)]
 struct DesktopMcpUi {
     service: Option<ServiceHandle>,
     calls: Option<mpsc::Receiver<IpcCall>>,
     panel_open: bool,
+    client: McpClient,
+    manual_config_open: bool,
     notice: Option<String>,
     crawl: Option<DesktopMcpCrawl>,
     exports: HashMap<String, DesktopMcpExport>,
@@ -1783,7 +1807,6 @@ struct DesktopMcpCrawl {
     run_epoch: Option<u64>,
     captured_pages: usize,
     stop_reason: Option<String>,
-    approval_expires: Instant,
 }
 
 struct DesktopMcpExport {
@@ -2221,6 +2244,9 @@ fn init() -> State {
 fn setup(state: &mut State, waker: Waker) {
     state.waker = Some(waker);
     update::install::cleanup_stale();
+    if state.settings.desktop_mcp_enabled {
+        start_desktop_mcp(state);
+    }
 }
 
 /// The per-check URL tables opened from Issues. They are not in the tab strip.
@@ -2463,15 +2489,21 @@ fn start_desktop_mcp(state: &mut State) {
     if state.desktop_mcp.service.is_some() {
         return;
     }
+    state.settings.desktop_mcp_enabled = true;
+    let settings_error = state.settings.save().err();
     match ServiceHandle::start() {
         Ok((service, calls)) => {
             state.desktop_mcp.service = Some(service);
             state.desktop_mcp.calls = Some(calls);
-            state.desktop_mcp.notice =
-                Some("Local MCP connection is ready. Approve each crawl in Calm Toad.".into());
+            state.desktop_mcp.notice = Some(match settings_error {
+                Some(error) => format!(
+                    "MCP is on for this session, but the opt-in could not be saved: {error}"
+                ),
+                None => "MCP is on. OpenCode can start crawls while Calm Toad is open; stop one any time from the crawl bar.".into(),
+            });
         }
         Err(error) => {
-            state.desktop_mcp.notice = Some(format!("Could not connect AI tools: {error}"));
+            state.desktop_mcp.notice = Some(format!("Could not start the MCP connection: {error}"));
         }
     }
 }
@@ -2487,7 +2519,7 @@ fn disconnect_desktop_mcp(state: &mut State) {
     if let Some(crawl) = state.desktop_mcp.crawl.as_mut() {
         if crawl.state == CrawlState::PendingApproval {
             crawl.state = CrawlState::Expired;
-            crawl.stop_reason = Some("AI tools were disconnected before approval.".into());
+            crawl.stop_reason = Some("AI tools were disconnected before the crawl started.".into());
         } else if stop_active {
             crawl.stop_reason = Some("AI tools disconnected; stopped the active crawl.".into());
         }
@@ -2495,7 +2527,11 @@ fn disconnect_desktop_mcp(state: &mut State) {
     if stop_active {
         stop_crawl(state);
     }
-    state.desktop_mcp.notice = Some("AI tools disconnected.".into());
+    state.settings.desktop_mcp_enabled = false;
+    state.desktop_mcp.notice = Some(match state.settings.save() {
+        Ok(()) => "MCP is off. OpenCode can no longer start crawls until you connect again.".into(),
+        Err(error) => format!("MCP disconnected, but the opt-in could not be cleared: {error}"),
+    });
 }
 
 fn mcp_state_label(state: &CrawlState) -> &'static str {
@@ -2545,11 +2581,7 @@ fn poll_desktop_mcp(state: &mut State, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(100));
     }
     if let Some(crawl) = state.desktop_mcp.crawl.as_mut() {
-        if crawl.state == CrawlState::PendingApproval && Instant::now() >= crawl.approval_expires {
-            crawl.state = CrawlState::Expired;
-            crawl.stop_reason = Some("The approval request expired without a decision.".into());
-            changed = true;
-        } else if crawl.state == CrawlState::Running {
+        if crawl.state == CrawlState::Running {
             if crawl.run_epoch != Some(state.pages_epoch) {
                 crawl.state = CrawlState::Failed;
                 crawl.stop_reason =
@@ -2762,12 +2794,12 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
                     ErrorCode::InvalidRequest,
                     "Use an HTTP or HTTPS URL and a page limit from 1 to 100,000.",
                 )
-            } else if let Some(existing) = state.desktop_mcp.crawl.as_ref().filter(|crawl| {
-                matches!(
-                    crawl.state,
-                    CrawlState::PendingApproval | CrawlState::Running
-                )
-            }) {
+            } else if let Some(existing) = state
+                .desktop_mcp
+                .crawl
+                .as_ref()
+                .filter(|crawl| crawl.state == CrawlState::Running)
+            {
                 if existing.request_key == request_key {
                     mcp_response(
                         rpc_id,
@@ -2780,7 +2812,7 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
                     mcp_error(
                         rpc_id,
                         ErrorCode::Busy,
-                        "Calm Toad already has a pending approval or active AI crawl.",
+                        "Calm Toad already has an active OpenCode crawl.",
                     )
                 }
             } else if state.phase.active() {
@@ -2792,24 +2824,24 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
             } else {
                 let site = parsed.unwrap().to_string();
                 let request_id = format!("crawl-{}", uuid::Uuid::new_v4().simple());
-                let crawl = DesktopMcpCrawl {
-                    request_id: request_id.clone(),
+                let status = start_desktop_mcp_crawl(
+                    state,
+                    request_id.clone(),
                     request_key,
-                    seed_url: site,
+                    site,
                     page_limit,
-                    state: CrawlState::PendingApproval,
-                    run_id: None,
-                    run_epoch: None,
-                    captured_pages: 0,
-                    stop_reason: None,
-                    approval_expires: Instant::now() + Duration::from_secs(300),
-                };
-                let status = desktop_mcp_status(&crawl);
-                state.desktop_mcp.crawl = Some(crawl);
-                state.desktop_mcp.panel_open = true;
-                state.desktop_mcp.notice =
-                    Some("OpenCode is waiting for your approval to crawl.".into());
-                mcp_response(rpc_id, DesktopPayload::CrawlRequest { request_id, status })
+                );
+                if status.state == CrawlState::Failed {
+                    mcp_error(
+                        rpc_id,
+                        ErrorCode::InvalidRequest,
+                        status
+                            .stop_reason
+                            .unwrap_or_else(|| "The crawl could not start.".into()),
+                    )
+                } else {
+                    mcp_response(rpc_id, DesktopPayload::CrawlRequest { request_id, status })
+                }
             }
         }
         DesktopCommand::GetCrawlStatus { request_id } => {
@@ -3317,47 +3349,57 @@ fn open_desktop_mcp_save_dialog(
     });
 }
 
-fn approve_desktop_mcp_crawl(state: &mut State) {
-    let Some(crawl) = state.desktop_mcp.crawl.as_mut() else {
-        return;
-    };
-    if crawl.state != CrawlState::PendingApproval || Instant::now() >= crawl.approval_expires {
-        return;
+fn start_desktop_mcp_crawl(
+    state: &mut State,
+    request_id: String,
+    request_key: String,
+    seed_url: String,
+    page_limit: usize,
+) -> CrawlStatus {
+    let run_id = format!("run-{}", uuid::Uuid::new_v4().simple());
+    state.desktop_mcp.crawl = Some(DesktopMcpCrawl {
+        request_id,
+        request_key,
+        seed_url: seed_url.clone(),
+        page_limit,
+        state: CrawlState::Running,
+        run_id: Some(run_id),
+        run_epoch: None,
+        captured_pages: 0,
+        stop_reason: None,
+    });
+    state.url.replace_text(&seed_url);
+    state.pages_limit.replace_text(page_limit.to_string());
+    if !state
+        .depth_limit
+        .text
+        .trim()
+        .parse::<u8>()
+        .is_ok_and(|depth| depth <= 10)
+    {
+        state.depth_limit.replace_text(MAX_DEPTH.to_string());
     }
-    let seed = crawl.seed_url.clone();
-    let limit = crawl.page_limit;
-    crawl.run_id = Some(format!("run-{}", uuid::Uuid::new_v4().simple()));
-    state.url.replace_text(&seed);
-    state.pages_limit.replace_text(limit.to_string());
     state.rendering = RenderMode::Html;
     state.list_mode = false;
     state.redirect_mode = false;
     start_crawl(state);
-    if let Some(crawl) = state.desktop_mcp.crawl.as_mut() {
-        if state.phase.active() {
-            crawl.state = CrawlState::Running;
+    if state.phase.active() {
+        if let Some(crawl) = state.desktop_mcp.crawl.as_mut() {
             crawl.run_epoch = Some(state.pages_epoch);
-            crawl.captured_pages = 0;
-            state.desktop_mcp.notice =
-                Some("AI crawl approved and running. You can stop it here.".into());
-        } else {
-            crawl.state = CrawlState::Failed;
-            crawl.stop_reason = Some(state.message.clone());
         }
+        state.desktop_mcp.notice = Some(
+            "OpenCode crawl started with the current depth and crawl options. Stop it with the main Stop button any time.".into(),
+        );
+    } else if let Some(crawl) = state.desktop_mcp.crawl.as_mut() {
+        crawl.state = CrawlState::Failed;
+        crawl.stop_reason = Some(state.message.clone());
     }
-}
-
-fn decline_desktop_mcp_crawl(state: &mut State) {
-    if let Some(crawl) = state
+    state
         .desktop_mcp
         .crawl
-        .as_mut()
-        .filter(|crawl| crawl.state == CrawlState::PendingApproval)
-    {
-        crawl.state = CrawlState::Declined;
-        crawl.stop_reason = Some("Declined in Calm Toad.".into());
-    }
-    state.desktop_mcp.notice = Some("The crawl request was declined.".into());
+        .as_ref()
+        .map(desktop_mcp_status)
+        .expect("crawl state was just created")
 }
 
 fn stop_desktop_mcp_crawl(state: &mut State) {
@@ -4209,6 +4251,52 @@ fn start_install(state: &mut State, tx: &mut Tx) {
 fn check_for_updates_menu(state: &mut State, _tx: &mut Tx) {
     state.settings.clear_skip().ok();
     start_check(state, true);
+}
+
+fn new_site_crawl(state: &mut State, tx: &mut Tx) {
+    if state.phase.active() {
+        return;
+    }
+    state.list_mode = false;
+    state.redirect_mode = false;
+    if matches!(state.tab, Tab::Coverage | Tab::Redirects) {
+        state.tab = Tab::Overview;
+    }
+    state.field_errors.clear();
+    state.message = "Site crawl mode. Enter a site URL to begin.".into();
+    tx.blur();
+    focus_url_state(state);
+}
+
+fn new_url_list_crawl(state: &mut State, tx: &mut Tx) {
+    if state.phase.active() {
+        return;
+    }
+    tx.blur();
+    state.list_mode = true;
+    state.redirect_mode = false;
+    if state.tab == Tab::Redirects {
+        state.tab = Tab::Overview;
+    }
+    state.field_errors.clear();
+    state.message = "Paste URLs or load a TXT/CSV list, then preview it.".into();
+    state.url.focused = false;
+    state.pages_limit.focused = false;
+    state.depth_limit.focused = false;
+    state.view_mut().query.focused = false;
+    state.list_input.focused = true;
+}
+
+fn toggle_desktop_mcp_panel(state: &mut State, _tx: &mut Tx) {
+    state.desktop_mcp.panel_open = !state.desktop_mcp.panel_open;
+}
+
+fn open_calmtoad_website(_state: &mut State, tx: &mut Tx) {
+    let _ = tx.open_url("https://calmtoad.com");
+}
+
+fn open_calmtoad_github(_state: &mut State, tx: &mut Tx) {
+    let _ = tx.open_url("https://github.com/abrudtkuhl/calmtoad");
 }
 
 fn retry_update(state: &mut State) {
@@ -7931,47 +8019,123 @@ fn topbar(k: &Kit, state: &State, counts: &Counts, inset: f32) -> El {
         .child(icon(&TOAD_MARK, 20.0).key("toad-mark").label("Calm Toad"))
         .child(tabs)
         .child(el().grow(1.0));
-    bar.child(
-        Button::new(if state.desktop_mcp.service.is_some() {
-            "AI tools · connected"
-        } else {
-            "AI tools"
-        })
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press(|state: &mut State| {
-            state.desktop_mcp.panel_open = !state.desktop_mcp.panel_open;
-        })
-        .build(k)
-        .key("desktop-mcp-toggle"),
-    )
-    .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+    bar.border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
 }
 
-fn desktop_mcp_config() -> String {
+fn desktop_mcp_executable() -> String {
     let executable = std::env::current_exe()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "PATH_TO_CALM_TOAD".into());
-    serde_json::to_string_pretty(&serde_json::json!({
-        "$schema": "https://opencode.ai/config.json",
-        "mcp": {
-            "servers": {
-                "calmtoad": {
-                    "type": "local",
-                    "command": [executable, "--mcp-stdio"]
+    executable
+}
+
+fn desktop_mcp_config(client: McpClient) -> String {
+    let executable = desktop_mcp_executable();
+    let server = serde_json::json!({
+        "command": executable,
+        "args": ["--mcp-stdio"]
+    });
+    let config = match client {
+        McpClient::OpenCode => serde_json::json!({
+            "$schema": "https://opencode.ai/config.json",
+            "mcp": {
+                "servers": {
+                    "calmtoad": {
+                        "type": "local",
+                        "command": [executable, "--mcp-stdio"]
+                    }
                 }
             }
+        }),
+        McpClient::ClaudeCode | McpClient::Cursor | McpClient::VsCode | McpClient::Other => {
+            serde_json::json!({ "mcpServers": { "calmtoad": {
+                "type": "stdio",
+                "command": server["command"],
+                "args": server["args"]
+            }}})
         }
-    }))
-    .unwrap_or_else(|_| String::new())
+    };
+    serde_json::to_string_pretty(&config).unwrap_or_else(|_| String::new())
+}
+
+fn desktop_mcp_shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn desktop_mcp_setup_prompt(client: McpClient) -> String {
+    let executable = desktop_mcp_executable();
+    let quoted_executable = desktop_mcp_shell_quote(&executable);
+    let command = match client {
+        McpClient::OpenCode => {
+            format!("opencode mcp add calmtoad --global -- {quoted_executable} --mcp-stdio")
+        }
+        McpClient::ClaudeCode => format!(
+            "claude mcp add --scope user --transport stdio calmtoad -- {quoted_executable} --mcp-stdio"
+        ),
+        _ => String::new(),
+    };
+    match client {
+        McpClient::OpenCode => format!(
+            "Please add Calm Toad as a global OpenCode MCP server by running:\n\n{command}\n\nThen run `opencode mcp list` and confirm it is connected. Do not start a crawl."
+        ),
+        McpClient::ClaudeCode => format!(
+            "Please add Calm Toad as a user-scoped Claude Code MCP server by running:\n\n{command}\n\nThen run `claude mcp get calmtoad` and confirm it is connected. Do not start a crawl."
+        ),
+        McpClient::Cursor => format!(
+            "Please add Calm Toad to Cursor's global MCP config at `~/.cursor/mcp.json`. Under `mcpServers`, add `calmtoad` as a stdio server with command `{executable}` and args `[\"--mcp-stdio\"]`. Preserve all existing server entries, then verify Calm Toad's tools are available. Do not start a crawl."
+        ),
+        McpClient::VsCode => format!(
+            "Please add Calm Toad to VS Code Copilot's user MCP config at `~/.copilot/mcp-config.json` (or `$COPILOT_HOME/mcp-config.json` when set). Under `mcpServers`, add `calmtoad` as a stdio server with command `{executable}` and args `[\"--mcp-stdio\"]`. Preserve all existing entries, then verify Calm Toad's tools are available. Do not start a crawl."
+        ),
+        McpClient::Other => format!(
+            "Please add Calm Toad to this assistant as a local MCP server over stdio. Use executable `{executable}` with the single argument `--mcp-stdio`. Follow this client's own MCP setup flow, preserve any existing server configuration, and verify Calm Toad's tools are available. Do not start a crawl."
+        ),
+    }
+}
+
+fn select_desktop_mcp_client(state: &mut State, client: McpClient) {
+    state.desktop_mcp.client = client;
+    state.desktop_mcp.manual_config_open = false;
+}
+
+fn desktop_mcp_manual_note(client: McpClient) -> &'static str {
+    match client {
+        McpClient::OpenCode => {
+            "Merge under `mcp.servers` in OpenCode's config. This is a server entry, not a complete replacement config."
+        }
+        McpClient::ClaudeCode => {
+            "Merge under `mcpServers` in Claude Code's user config. This is a server entry, not a complete replacement config."
+        }
+        McpClient::Cursor => {
+            "Merge under `mcpServers` in `~/.cursor/mcp.json`. Keep every other server in the file."
+        }
+        McpClient::VsCode => {
+            "Merge under `mcpServers` in VS Code Copilot's user MCP config (`~/.copilot/mcp-config.json`, or `$COPILOT_HOME/mcp-config.json`). Keep every other server in the file."
+        }
+        McpClient::Other => {
+            "This common stdio shape may need small changes for your client's config format. Check that client's MCP docs before merging."
+        }
+    }
+}
+
+fn desktop_mcp_client_button(k: &Kit, state: &State, client: McpClient) -> El {
+    Button::new(client.label())
+        .variant(if state.desktop_mcp.client == client {
+            ButtonVariant::Neutral
+        } else {
+            ButtonVariant::Ghost
+        })
+        .control_size(ControlSize::Small)
+        .on_press(move |state: &mut State| select_desktop_mcp_client(state, client))
+        .build(k)
+        .key(format!("mcp-client-{client:?}").to_lowercase())
 }
 
 fn desktop_mcp_panel(k: &Kit, state: &State) -> El {
     let paired = state.desktop_mcp.service.is_some();
-    let config = desktop_mcp_config();
     let mut panel = col()
         .w_full()
-        .gap(8.0)
+        .gap(10.0)
         .px(12.0)
         .py(12.0)
         .fill(k.c.layer_01)
@@ -7981,11 +8145,21 @@ fn desktop_mcp_panel(k: &Kit, state: &State) -> El {
                 .center_y()
                 .gap(8.0)
                 .child(
-                    text("OPEN CODE MCP")
+                    text("AI CONNECTIONS")
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted),
                 )
                 .child(el().grow(1.0))
+                .child(
+                    Button::new("Close")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press(|state: &mut State| {
+                            state.desktop_mcp.panel_open = false;
+                        })
+                        .build(k)
+                        .key("mcp-close"),
+                )
                 .child(if paired {
                     Button::new("Disconnect")
                         .variant(ButtonVariant::Ghost)
@@ -7993,7 +8167,7 @@ fn desktop_mcp_panel(k: &Kit, state: &State) -> El {
                         .on_press(disconnect_desktop_mcp)
                         .build(k)
                 } else {
-                    Button::new("Connect")
+                    Button::new("Enable AI access")
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(start_desktop_mcp)
@@ -8005,83 +8179,103 @@ fn desktop_mcp_panel(k: &Kit, state: &State) -> El {
         panel = panel.child(text(notice.clone()).font(k.ty.small).color(k.c.text_muted));
     }
     if paired {
+        let client = state.desktop_mcp.client;
+        let setup_prompt = desktop_mcp_setup_prompt(client);
         panel = panel
-            .child(text("Paste this into Terminal to add Calm Toad to OpenCode:").font(k.ty.small))
+            .child(text("Choose your AI assistant").font(k.ty.small))
+            .child(row().gap(6.0).children([
+                desktop_mcp_client_button(k, state, McpClient::OpenCode),
+                desktop_mcp_client_button(k, state, McpClient::ClaudeCode),
+                desktop_mcp_client_button(k, state, McpClient::Cursor),
+                desktop_mcp_client_button(k, state, McpClient::VsCode),
+                desktop_mcp_client_button(k, state, McpClient::Other),
+            ]))
+            .child(text("Setup prompt").font(k.ty.small))
             .child(
-                text(config.clone())
-                    .font(k.ty.mono)
+                text(setup_prompt.clone())
+                    .font(k.ty.small)
                     .color(k.c.text_muted)
                     .wrap()
                     .w_full(),
             )
             .child(
-                Button::new("Copy OpenCode config")
-                    .variant(ButtonVariant::Ghost)
+                Button::new("Copy setup prompt")
+                    .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(config.clone()))
-                    .build(k),
+                    .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(setup_prompt.clone()))
+                    .build(k)
+                    .key("mcp-copy-setup-prompt"),
             );
+        let manual_label = if state.desktop_mcp.manual_config_open {
+            "Hide manual config"
+        } else {
+            "Manual setup"
+        };
+        panel = panel.child(
+            Button::new(manual_label)
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|state: &mut State| {
+                    state.desktop_mcp.manual_config_open = !state.desktop_mcp.manual_config_open;
+                })
+                .build(k)
+                .key("mcp-manual-toggle"),
+        );
+        if state.desktop_mcp.manual_config_open {
+            let config = desktop_mcp_config(client);
+            panel = panel
+                .child(
+                    text(desktop_mcp_manual_note(client))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    text(config.clone())
+                        .font(k.ty.mono)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    Button::new("Copy config snippet")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(config.clone()))
+                        .build(k)
+                        .key("mcp-copy-config"),
+                );
+        }
     } else {
         panel = panel.child(text(
-            "Connect to let OpenCode ask for crawls and inspect results. Calm Toad asks you before a crawl starts.",
+            "Enable AI access once. The connection is remembered, works with local stdio MCP clients, and lets an assistant start a crawl without a prompt each time. You can stop it from the main Crawl button.",
         ).font(k.ty.small).color(k.c.text_muted));
     }
     if let Some(crawl) = &state.desktop_mcp.crawl {
-        if crawl.state == CrawlState::PendingApproval {
-            panel = panel.child(
-                row()
-                    .center_y()
-                    .gap(8.0)
-                    .child(
-                        text(format!(
-                            "OpenCode wants to crawl {} (up to {} pages). Allow it?",
-                            crawl.seed_url, crawl.page_limit
-                        ))
-                        .font(k.ty.small)
-                        .wrap()
-                        .grow(1.0),
-                    )
-                    .child(
-                        Button::new("Allow crawl")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Small)
-                            .on_press(approve_desktop_mcp_crawl)
-                            .build(k)
-                            .key("mcp-approve-crawl"),
-                    )
-                    .child(
-                        Button::new("Decline")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(decline_desktop_mcp_crawl)
-                            .build(k)
-                            .key("mcp-decline-crawl"),
-                    ),
-            );
-        } else {
-            panel = panel.child(
-                row()
-                    .center_y()
-                    .gap(8.0)
-                    .child(
-                        text(format!(
-                            "{} · {} pages captured",
-                            mcp_state_label(&crawl.state),
-                            crawl.captured_pages
-                        ))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                    )
-                    .child(el().grow(1.0))
-                    .children((crawl.state == CrawlState::Running).then(|| {
-                        Button::new("Stop")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(stop_desktop_mcp_crawl)
-                            .build(k)
-                    })),
-            );
-        }
+        panel = panel.child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(format!(
+                        "{} · {} pages captured · {}",
+                        mcp_state_label(&crawl.state),
+                        crawl.captured_pages,
+                        crawl.seed_url
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .grow(1.0),
+                )
+                .children((crawl.state == CrawlState::Running).then(|| {
+                    Button::new("Stop")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(stop_desktop_mcp_crawl)
+                        .build(k)
+                })),
+        );
     }
     panel
 }
@@ -22723,7 +22917,23 @@ fn main() {
             .menu("Edit")
             .key_equivalent("escape".parse::<Shortcut>().expect("valid shortcut")),
     )
-    .menu_item(MenuItem::new("Check for Updates…", check_for_updates_menu))
+    .menu_item(
+        MenuItem::new("New Site Crawl", new_site_crawl)
+            .menu("File")
+            .key_equivalent("mod+n".parse::<Shortcut>().expect("valid shortcut")),
+    )
+    .menu_item(MenuItem::new("New URL List Crawl…", new_url_list_crawl).menu("File"))
+    .menu_item(MenuItem::separator().menu("File"))
+    .menu_item(
+        MenuItem::new("Export Current View…", export_csv)
+            .menu("File")
+            .key_equivalent("mod+shift+e".parse::<Shortcut>().expect("valid shortcut")),
+    )
+    .menu_item(MenuItem::new("AI Connections…", toggle_desktop_mcp_panel).menu("Tools"))
+    .menu_item(MenuItem::new("Calm Toad Website", open_calmtoad_website).menu("Help"))
+    .menu_item(MenuItem::new("Calm Toad on GitHub", open_calmtoad_github).menu("Help"))
+    .menu_item(MenuItem::separator().menu("Help"))
+    .menu_item(MenuItem::new("Check for Updates…", check_for_updates_menu).menu("Help"))
     .on_close(app_close)
     .run();
     // `Tx::quit` closes without running `on_close`; this is the final ownership sweep.
@@ -22749,7 +22959,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_mcp_panel_renders_an_explicit_crawl_approval() {
+    fn desktop_mcp_panel_renders_running_crawl_controls() {
         let mut state = init();
         state.desktop_mcp.panel_open = true;
         state.desktop_mcp.crawl = Some(DesktopMcpCrawl {
@@ -22757,19 +22967,17 @@ mod tests {
             request_key: "test".into(),
             seed_url: "https://example.com/".into(),
             page_limit: 40,
-            state: CrawlState::PendingApproval,
+            state: CrawlState::Running,
             run_id: None,
             run_epoch: None,
             captured_pages: 0,
             stop_reason: None,
-            approval_expires: Instant::now() + Duration::from_secs(60),
         });
 
         let mut runtime = test_runtime(state);
         runtime.frame(0.016);
 
-        assert!(runtime.find("mcp-approve-crawl").is_some());
-        assert!(runtime.find("mcp-decline-crawl").is_some());
+        assert!(runtime.find("Stop").is_some());
         assert!(runtime.find("mcp-connect").is_some());
     }
 

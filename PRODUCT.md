@@ -4,9 +4,9 @@
 
 ## Platform
 
-native
+adaptive
 
-Desktop app for macOS, Windows, and Linux. The window follows the system light and dark theme.
+Native desktop interface for macOS, Windows, and Linux. The window follows the system light and dark theme.
 
 ## Users
 

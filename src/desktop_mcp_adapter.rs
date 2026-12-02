@@ -3,7 +3,7 @@
 //! This module is the process boundary only. It speaks JSON-RPC over newline-delimited stdio,
 //! advertises the eight desktop tools, validates arguments, and forwards typed
 //! [`IpcRequest`](crate::desktop_mcp::IpcRequest) values through a [`DesktopTransport`].
-//! Pairing, approval, crawling, evidence projection, export dialogs, and the local IPC listener
+//! Pairing, crawling, evidence projection, export dialogs, and the local IPC listener
 //! all belong to the desktop track. The transport implementation and the access token are
 //! supplied by that track; this module never reads credentials from disk or the environment.
 //!
@@ -617,7 +617,7 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
                 "name": MCP_SERVER_NAME,
                 "version": MCP_SERVER_VERSION,
             },
-            "instructions": "Calm Toad desktop crawl tools. The desktop app owns pairing, approval, crawling, evidence, and file export.",
+            "instructions": "Calm Toad desktop crawl tools. The desktop app owns pairing, crawl execution, evidence, and file export.",
         }))
     }
 
@@ -1761,7 +1761,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "start_crawl",
             "title": "Start crawl",
-            "description": "Start a crawl in the desktop app. The app asks for approval. Reusing request_key for the same crawl lets the desktop deduplicate retries.",
+            "description": "Start a crawl in the desktop app after the user has enabled the MCP connection. Reusing request_key for the same crawl lets the desktop deduplicate retries.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,

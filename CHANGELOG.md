@@ -3,6 +3,17 @@
 User-facing changes are recorded here as work ships. Versions without a release
 date are being prepared for release.
 
+## [Unreleased]
+
+### Added
+
+- **Set up AI connections from the app.** Choose OpenCode, Claude Code, Cursor, VS Code, or another local stdio client, copy a setup prompt for the assistant, or expand a manual configuration snippet.
+
+### Improved
+
+- **Remember AI access and start crawls directly.** Enabling AI access is a one-time opt-in saved between launches. Connected assistants can start crawls without a per-crawl prompt; use the main Stop button to stop one or Disconnect to disable AI access.
+- **Use familiar app menus.** File now groups new site crawls, URL-list crawls, and exports; Tools opens AI Connections; Help links to Calm Toad, GitHub, and updates.
+
 ## [0.17.0] - 2026-11-30
 
 ### Added

@@ -325,7 +325,7 @@ fn start_crawl_forwards_the_typed_request_and_preserves_the_idempotency_key() {
             request,
             DesktopPayload::CrawlRequest {
                 request_id: "crawl-1".to_string(),
-                status: status("crawl-1", CrawlState::PendingApproval),
+                status: status("crawl-1", CrawlState::Running),
             },
         )
     });
@@ -351,7 +351,7 @@ fn start_crawl_forwards_the_typed_request_and_preserves_the_idempotency_key() {
 
     let first = tool_data(&run.responses[1]);
     assert_eq!(first["request_id"], "crawl-1");
-    assert_eq!(first["status"]["state"], "pending_approval");
+    assert_eq!(first["status"]["state"], "running");
     assert_eq!(tool_data(&run.responses[2])["request_id"], "crawl-1");
     assert!(!run.stdout.contains("test-token"));
 }

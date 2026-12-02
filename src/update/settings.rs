@@ -1,5 +1,5 @@
-//! A tiny, versioned settings file: whether to check automatically, when we last did,
-//! and which version the user asked not to be reminded about.
+//! A tiny, versioned settings file for update preferences, the chosen browser, and the
+//! user's opt-in to the desktop MCP connection.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,9 @@ pub struct Settings {
     /// An explicitly chosen browser application/executable, remembered between launches.
     #[serde(default)]
     pub browser_path: Option<String>,
+    /// Whether the user opted in to starting Calm Toad's local MCP listener on launch.
+    #[serde(default)]
+    pub desktop_mcp_enabled: bool,
 }
 
 fn default_schema() -> u32 {
@@ -42,6 +45,7 @@ impl Default for Settings {
             last_checked: None,
             skipped_version: None,
             browser_path: None,
+            desktop_mcp_enabled: false,
         }
     }
 }
@@ -135,6 +139,7 @@ mod tests {
         settings.mark_checked();
         settings.skip("0.2.0").unwrap();
         settings.browser_path = Some("/Applications/Google Chrome.app".into());
+        settings.desktop_mcp_enabled = true;
         settings.save_to(dir.path()).unwrap();
 
         let loaded = Settings::load_from(dir.path());
@@ -144,6 +149,7 @@ mod tests {
             loaded.browser_path.as_deref(),
             Some("/Applications/Google Chrome.app")
         );
+        assert!(loaded.desktop_mcp_enabled);
         assert!(loaded.last_checked.is_some());
         assert!(!loaded.is_due());
     }

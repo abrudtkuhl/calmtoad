@@ -1,7 +1,7 @@
 //! Typed, versioned protocol shared by the desktop-owned MCP service and its stdio adapter.
 //!
 //! The adapter forwards one JSON request per line over the authenticated local connection. The
-//! app is authoritative for pairing, approval, crawling, evidence projection, and file export.
+//! app is authoritative for pairing, crawling, evidence projection, and file export.
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};

@@ -123,13 +123,16 @@ For automated installs, the downloads are also available through [GitHub Package
 
 ### Connect an AI assistant
 
-Calm Toad includes a local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for OpenCode. Open Calm Toad, choose **AI tools**, then **Connect**. In OpenCode, register the app:
+Calm Toad includes a local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server over stdio. Choose **Tools → AI Connections…** and enable AI access once. Select OpenCode, Claude Code, Cursor, VS Code, or another local stdio client, then copy the setup prompt into your assistant. It will add Calm Toad to that client and verify the connection. You can also open **Manual setup** to copy a config snippet.
+
+OpenCode and Claude Code can register Calm Toad from a terminal:
 
 ```sh
 opencode mcp add calmtoad --global -- "/Applications/Calm Toad.app/Contents/MacOS/calmtoad" --mcp-stdio
+claude mcp add --scope user --transport stdio calmtoad -- "/Applications/Calm Toad.app/Contents/MacOS/calmtoad" --mcp-stdio
 ```
 
-For Linux or Windows, use the path to the installed `calmtoad` executable instead. The integration can request a crawl, read its findings and page evidence, and export a report. **Every crawl waits for approval in Calm Toad first.** The local connection is authenticated and only accepts requests while the app is open. See [OpenCode MCP setup](https://opencode.ai/docs/mcp-servers/) for client details.
+For Linux or Windows, use the path to the installed `calmtoad` executable instead. While Calm Toad is open, a connected assistant can start crawls without a separate approval prompt. Crawls use Calm Toad's current depth and crawl options; stop one from the main **Stop** button. **Disconnect** turns off the local listener and stops an active AI crawl. Calm Toad only accepts authenticated local connections while the app is open. See the client setup docs for [OpenCode](https://opencode.ai/docs/mcp-servers/), [Claude Code](https://code.claude.com/docs/en/mcp), [Cursor](https://cursor.com/docs/mcp), and [VS Code](https://code.visualstudio.com/docs/agent-customization/mcp-servers).
 
 ### License and project name
 
