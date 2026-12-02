@@ -2580,34 +2580,33 @@ fn poll_desktop_mcp(state: &mut State, tx: &mut Tx) -> bool {
     if state.desktop_mcp.service.is_some() {
         tx.wake_after(Duration::from_millis(100));
     }
-    if let Some(crawl) = state.desktop_mcp.crawl.as_mut() {
-        if crawl.state == CrawlState::Running {
-            if crawl.run_epoch != Some(state.pages_epoch) {
-                crawl.state = CrawlState::Failed;
-                crawl.stop_reason =
-                    Some("This crawl's results were replaced by a newer run.".into());
-                changed = true;
-            } else {
-                crawl.captured_pages = state.pages.len();
-                if !state.phase.active() {
-                    crawl.state = match state.phase {
-                        RunPhase::Stopped => CrawlState::Stopped,
-                        RunPhase::Failed | RunPhase::Blocked => CrawlState::Failed,
-                        RunPhase::Ready
-                        | RunPhase::Preparing
-                        | RunPhase::Crawling
-                        | RunPhase::Stopping => CrawlState::Running,
-                        RunPhase::Completed | RunPhase::Limited => CrawlState::Completed,
-                    };
-                    if matches!(state.phase, RunPhase::Limited) {
-                        crawl.stop_reason = Some("The page limit was reached.".into());
-                    } else if let Some(outcome) = &state.run_outcome
-                        && crawl.state != CrawlState::Completed
-                    {
-                        crawl.stop_reason = Some(outcome.clone());
-                    }
-                    changed = true;
+    if let Some(crawl) = state.desktop_mcp.crawl.as_mut()
+        && crawl.state == CrawlState::Running
+    {
+        if crawl.run_epoch != Some(state.pages_epoch) {
+            crawl.state = CrawlState::Failed;
+            crawl.stop_reason = Some("This crawl's results were replaced by a newer run.".into());
+            changed = true;
+        } else {
+            crawl.captured_pages = state.pages.len();
+            if !state.phase.active() {
+                crawl.state = match state.phase {
+                    RunPhase::Stopped => CrawlState::Stopped,
+                    RunPhase::Failed | RunPhase::Blocked => CrawlState::Failed,
+                    RunPhase::Ready
+                    | RunPhase::Preparing
+                    | RunPhase::Crawling
+                    | RunPhase::Stopping => CrawlState::Running,
+                    RunPhase::Completed | RunPhase::Limited => CrawlState::Completed,
+                };
+                if matches!(state.phase, RunPhase::Limited) {
+                    crawl.stop_reason = Some("The page limit was reached.".into());
+                } else if let Some(outcome) = &state.run_outcome
+                    && crawl.state != CrawlState::Completed
+                {
+                    crawl.stop_reason = Some(outcome.clone());
                 }
+                changed = true;
             }
         }
     }
@@ -8023,10 +8022,9 @@ fn topbar(k: &Kit, state: &State, counts: &Counts, inset: f32) -> El {
 }
 
 fn desktop_mcp_executable() -> String {
-    let executable = std::env::current_exe()
+    std::env::current_exe()
         .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "PATH_TO_CALM_TOAD".into());
-    executable
+        .unwrap_or_else(|_| "PATH_TO_CALM_TOAD".into())
 }
 
 fn desktop_mcp_config(client: McpClient) -> String {
