@@ -5,6 +5,8 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-02
+
 ### Added
 
 - **Set up AI connections from the app.** Choose OpenCode, Claude Code, Cursor, VS Code, or another local stdio client, copy a setup prompt for the assistant, or expand a manual configuration snippet.
