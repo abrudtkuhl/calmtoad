@@ -8272,6 +8272,7 @@ fn desktop_mcp_panel(k: &Kit, state: &State) -> El {
                         .control_size(ControlSize::Small)
                         .on_press(stop_desktop_mcp_crawl)
                         .build(k)
+                        .key("mcp-stop")
                 })),
         );
     }
@@ -22960,6 +22961,7 @@ mod tests {
     fn desktop_mcp_panel_renders_running_crawl_controls() {
         let mut state = init();
         state.desktop_mcp.panel_open = true;
+        state.phase = RunPhase::Crawling;
         state.desktop_mcp.crawl = Some(DesktopMcpCrawl {
             request_id: "crawl-test".into(),
             request_key: "test".into(),
@@ -22967,7 +22969,7 @@ mod tests {
             page_limit: 40,
             state: CrawlState::Running,
             run_id: None,
-            run_epoch: None,
+            run_epoch: Some(state.pages_epoch),
             captured_pages: 0,
             stop_reason: None,
         });
@@ -22975,7 +22977,7 @@ mod tests {
         let mut runtime = test_runtime(state);
         runtime.frame(0.016);
 
-        assert!(runtime.find("Stop").is_some());
+        assert!(runtime.find("mcp-stop").is_some());
         assert!(runtime.find("mcp-connect").is_some());
     }
 
