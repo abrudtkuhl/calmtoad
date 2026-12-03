@@ -231,15 +231,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-26-intel
             asset: macos-aarch64
             download: Calm-Toad-Mac-Apple-Silicon.zip
+            rust_target: aarch64-apple-darwin
           - os: macos-26-intel
             asset: macos-x86_64
             download: Calm-Toad-Mac-Intel.zip
+            rust_target: x86_64-apple-darwin
           - os: windows-latest
             asset: windows-x86_64
             download: Calm-Toad-Windows.zip
+            rust_target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -253,7 +256,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
 
       - name: Build
-        run: cargo build --release --locked
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          rustup target add "$RUST_TARGET"
+          cargo build --release --locked --target "$RUST_TARGET"
 
       - name: Import the Developer ID certificate when one is configured
         if: runner.os == 'macOS'
@@ -293,6 +302,7 @@ jobs:
         env:
           VERSION: ${{ needs.create_tag.outputs.version }}
           DOWNLOAD: ${{ matrix.download }}
+          RUST_TARGET: ${{ matrix.rust_target }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
@@ -301,7 +311,7 @@ jobs:
           set -euo pipefail
           chmod +x scripts/package-macos.sh
           scripts/package-macos.sh \
-            --binary target/release/calmtoad \
+            --binary "target/$RUST_TARGET/release/calmtoad" \
             --version "$VERSION" \
             --name "${DOWNLOAD%.zip}" \
             --out dist
@@ -312,10 +322,11 @@ jobs:
         env:
           DOWNLOAD: ${{ matrix.download }}
           VERSION: ${{ needs.create_tag.outputs.version }}
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           $package = "dist/Calm Toad"
           New-Item -ItemType Directory -Force -Path $package | Out-Null
-          Copy-Item target/release/calmtoad.exe "$package/Calm Toad.exe"
+          Copy-Item "target/$env:RUST_TARGET/release/calmtoad.exe" "$package/Calm Toad.exe"
           Copy-Item README.md, LICENSE, THIRD-PARTY-NOTICES.md $package
           $axe = "$package/Third-Party/axe-core-4.14.1"
           New-Item -ItemType Directory -Force -Path $axe | Out-Null
