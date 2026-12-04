@@ -66,8 +66,12 @@ assume a workflow run succeeded because some platform jobs are green.
    installers, `install.sh`, `latest.json`, and `latest.json.minisig`. Verify the
    manifest signature with `assets/updater.pub`; the workflow also checks asset
    hashes before publication. Confirm the GitHub Packages publish step succeeded.
-   If the marketing site's changelog tracks app releases, verify and update its
-   separate source/deployment; the desktop release workflow does not sync it.
+9. Sync the marketing site as required release closeout. Run the website
+   repository's **Build marketing site** workflow on `main` (or wait for its
+   hourly sync). Verify the newest release-data entry and live
+   `https://calmtoad.com/changelog/` both show `vX.Y.Z`. The desktop release
+   workflow does not sync the site. If the website workflow fails or the
+   changelog is stale, fix or rerun it before reporting the release complete.
 
 ## Retry invariants
 

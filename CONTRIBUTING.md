@@ -224,9 +224,12 @@ minisign -Vm /tmp/calmtoad-release-check/latest.json \
   -x /tmp/calmtoad-release-check/latest.json.minisig -p assets/updater.pub
 ```
 
-The marketing site has a separate source and deploy; the desktop release workflow
-does not sync its changelog. If the site changelog should reflect this version,
-update and deploy it separately before describing the site as current.
+Marketing-site changelog sync is required release closeout. After the GitHub
+Release publishes, run the website repository's **Build marketing site** workflow
+on `main` (or wait for its hourly sync). Confirm its release data and the live
+`/changelog/` both show `vX.Y.Z` as the newest entry. If the workflow fails or the
+website is stale, fix or rerun it before reporting the release complete. The
+desktop release workflow does not sync the website.
 
 To pull the OCI package, install ORAS and run:
 
