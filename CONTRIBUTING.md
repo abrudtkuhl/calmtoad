@@ -131,22 +131,38 @@ Use `assets/` for screenshots intended to be committed. The generated `shots/` d
 
 ## Releases
 
+Agents handling this work can also load
+[`calmtoad-release`](.agents/skills/calmtoad-release/SKILL.md); this contributor
+guide and the checked-in GitHub Actions workflows remain the source of truth.
+
 1. Update the version in `Cargo.toml` and the matching `Cargo.lock` entry. Prepare
-   a matching `## [0.2.0]` section in `CHANGELOG.md` (an optional release date uses
-   `## [0.2.0] - YYYY-MM-DD`), moving the entries being shipped out of `Unreleased`.
+   a matching `## [X.Y.Z]` section in `CHANGELOG.md` (optionally dated
+   `## [X.Y.Z] - YYYY-MM-DD`), moving the entries being shipped out of `Unreleased`.
    Review the entries against the changes being shipped.
    Complete and commit these notes before creating a tag or dispatching a release.
 2. Validate the extractor and preview exactly the user-facing notes:
 
    ```sh
    python3 -m unittest discover -s scripts -p 'test_release_notes.py'
-   python3 scripts/release_notes.py 0.2.0
+   python3 scripts/release_notes.py X.Y.Z
    ```
 
    Use the actual Cargo version. The dependency-free extractor fails for missing,
    duplicate, or empty version sections; headings and comments alone are empty.
-3. Push the version and notes commit to `main`.
-4. In GitHub Actions, run **Release** from `main` and enter the Cargo version without a `v` prefix (for example, `0.2.0`).
+3. Push the version and notes commit to `main`. Confirm CI for that commit passes.
+   Calm Toad uses trunk-based releases; owner-authorized changes go directly to
+   `main`, while outside contributions use PRs.
+4. In GitHub Actions, run **Release** from `main` and enter the Cargo version without
+   a `v` prefix. With `gh`, the equivalent is:
+
+   ```sh
+   gh workflow run .github/workflows/release.yml --ref main \
+     --field version=X.Y.Z --repo abrudtkuhl/calmtoad
+   ```
+
+5. Watch the run through the **Publish release** job. A green platform build alone
+   does not mean the release is public; the final publish job verifies and publishes
+   the GitHub Release and GitHub Packages artifact.
 
 The workflow validates the requested version and changelog before creating a tag.
 It publishes the reviewed notes plus a compare link to the previous reachable
@@ -183,22 +199,59 @@ predates the updater signing tooling (or carries a different public key), a
 retry cannot repair it: delete and recreate that tag deliberately, or ship a new
 version. Do not retag a published release just to pick up newer release tooling.
 
-The workflow creates the matching `vX.Y.Z` tag, builds downloads for Linux x86_64, macOS Apple silicon, macOS Intel, and Windows x86_64, then publishes them to a GitHub Release and GitHub Packages. To pull the OCI package, install ORAS and run:
+The workflow creates the matching `vX.Y.Z` tag, builds downloads for Linux x86_64,
+macOS Apple silicon, macOS Intel, and Windows x86_64, then publishes them to a
+GitHub Release and GitHub Packages. The Apple silicon executable targets
+`aarch64-apple-darwin` and is cross-compiled on the `macos-26-intel` runner; the
+Intel executable targets `x86_64-apple-darwin`. The runner architecture does not
+change the architecture inside the Apple silicon package. Keep the target, binary
+path, package name, and updater manifest platform key aligned when changing this
+matrix.
+
+After a successful run, confirm the release is public, `releases/latest` resolves to
+`vX.Y.Z`, and the release contains both macOS DMGs and updater ZIPs, the Windows ZIP,
+Linux archive, `install.sh`, `latest.json`, and `latest.json.minisig`. The workflow
+verifies package checksums and the manifest before publication. You can independently
+check the latest pointer and signature with:
 
 ```sh
-oras pull ghcr.io/abrudtkuhl/calmtoad:v0.2.0
+gh api repos/abrudtkuhl/calmtoad/releases/latest --jq .tag_name
+mkdir -p /tmp/calmtoad-release-check
+gh release download vX.Y.Z --repo abrudtkuhl/calmtoad \
+  --pattern latest.json --pattern latest.json.minisig \
+  --dir /tmp/calmtoad-release-check
+minisign -Vm /tmp/calmtoad-release-check/latest.json \
+  -x /tmp/calmtoad-release-check/latest.json.minisig -p assets/updater.pub
+```
+
+The marketing site has a separate source and deploy; the desktop release workflow
+does not sync its changelog. If the site changelog should reflect this version,
+update and deploy it separately before describing the site as current.
+
+To pull the OCI package, install ORAS and run:
+
+```sh
+oras pull ghcr.io/abrudtkuhl/calmtoad:vX.Y.Z
 ```
 
 ### Downloads, packaging, and the one-line installer
 
-`scripts/package-macos.sh` builds the macOS downloads from `target/release/calmtoad`:
+`scripts/package-macos.sh` builds the macOS downloads from the selected target binary:
 the `.app` bundle, the `.zip` the in-app updater consumes, and a `.dmg` that opens
-with the app and an **Applications** drop link. Run it locally with any Mach-O binary:
+with the app and an **Applications** drop link. For example, build the Apple silicon
+target locally with a macOS toolchain, then package it:
 
 ```sh
-scripts/package-macos.sh --binary target/release/calmtoad \
-  --version 0.13.0 --name Calm-Toad-Mac-Apple-Silicon --out dist
+rustup target add aarch64-apple-darwin
+cargo build --release --locked --target aarch64-apple-darwin
+scripts/package-macos.sh \
+  --binary target/aarch64-apple-darwin/release/calmtoad \
+  --version X.Y.Z --name Calm-Toad-Mac-Apple-Silicon --out dist
 ```
+
+For an Intel Mac binary, use target `x86_64-apple-darwin` and the matching
+`target/x86_64-apple-darwin/release/calmtoad` path. Release packaging is performed
+on macOS because the script uses Apple signing and disk-image tools.
 
 `scripts/install.sh` is the user-facing installer
 (`curl -fsSL …/scripts/install.sh | sh`). It detects macOS/Linux and the processor,

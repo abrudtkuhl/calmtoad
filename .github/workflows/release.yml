@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version from Cargo.toml, without the v prefix (for example 0.2.0)
+        description: Version from Cargo.toml, without the v prefix
         required: true
         type: string
   workflow_call:
