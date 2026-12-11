@@ -34,7 +34,12 @@ chmod +x "$WORK/fake-idle/pgrep"
 PATH="$WORK/fake-idle:$PATH"
 export PATH
 
-minisign -G -W -p "$WORK/test.pub" -s "$WORK/test.key" >/dev/null 2>&1
+# minisign 2.0+ defaults to post-quantum SLH-DSA (.minisig2) unless -E is passed;
+# fall back to plain -G for minisign 0.x which only generates Ed25519 (.minisig).
+if ! minisign -G -E -W -p "$WORK/test.pub" -s "$WORK/test.key" >/dev/null 2>&1; then
+  rm -f "$WORK/test.pub" "$WORK/test.key"
+  minisign -G -W -p "$WORK/test.pub" -s "$WORK/test.key" >/dev/null 2>&1
+fi
 CALMTOAD_TEST_MODE=1
 export CALMTOAD_TEST_MODE CALMTOAD_PUBLIC_KEY
 CALMTOAD_PUBLIC_KEY="$(tail -n 1 "$WORK/test.pub")"
