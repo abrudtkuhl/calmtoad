@@ -5,6 +5,21 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-11
+
+### Added
+
+- **Detect JavaScript apps automatically.** When a fast HTML crawl hits a client-rendered app shell, Overview surfaces a notice with a one-click **Re-crawl in Browser** button.
+- **Copy tickets, AI fix prompts, and summaries.** Every finding in **Issues** adds **Copy ticket** and **Copy agent prompt** (or **Copy AI fix prompt** when connected) with the affected URLs and fix steps, and **Overview → Share** adds **Copy executive summary**.
+- **See progress when re-crawling in the same session.** Re-crawling the same host shows an in-memory **Since last crawl** summary of fixed, remaining, and new issues.
+- **Spot route-template issues in Issues.** When most affected URLs share a path prefix (such as `/blog/*`), **Issues** highlights the shared route template alongside site-wide template detection.
+
+### Improved
+
+- **A calmer, clearer Overview.** Header actions consolidate into **See all N issues** and **Share**, top priorities show two crisp lines with affected-page percentages, **All checks** starts collapsed, and page-limited scans lead with the checked-vs-total verdict and a one-click **Crawl remaining** button.
+- **Inline evidence in Issues.** Affected URLs in **Issues** display their offending value directly underneath each link (such as the actual title length, HTTP status, redirect target, or missing alt count).
+- **Less chrome, more room across window sizes.** Site mode folds page limit and HTML/Browser mode into **Options** and collapses the crawl bar into a compact summary strip after a crawl finishes, the **Internal** view bar uses a single compact menu, and Overview, Issues, and the details inspector adapt fluidly from narrow to wide windows.
+
 ## [0.18.0] - 2026-12-02
 
 ### Added
