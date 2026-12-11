@@ -8,8 +8,9 @@
 use super::*;
 use overview::{IssueTier, REVIEW_URL_CAP, ReviewKind};
 
-/// Width of the ranked list beside the detail pane.
-const ISSUES_LIST_WIDTH: f32 = 360.0;
+/// Fluid width bounds for the ranked list beside the detail pane.
+const ISSUES_LIST_MIN_WIDTH: f32 = 280.0;
+const ISSUES_LIST_MAX_WIDTH: f32 = 440.0;
 /// Affected URLs shown before "Show more"; each step adds the same amount.
 pub(super) const ISSUES_URL_STEP: usize = 25;
 
@@ -218,7 +219,9 @@ fn issues_list(k: &Kit, state: &State) -> El {
     }
     list = list.child(browse_by_check(k, state));
     col()
-        .w(ISSUES_LIST_WIDTH)
+        .w_frac(0.32)
+        .min_w(ISSUES_LIST_MIN_WIDTH)
+        .max_w(ISSUES_LIST_MAX_WIDTH)
         .h_full()
         .min_h(0.0)
         .scroll(ScrollSpec {
@@ -340,11 +343,13 @@ fn issue_detail(k: &Kit, state: &State) -> El {
     let mut detail = col()
         .w_full()
         .min_w(0.0)
-        .max_w(720.0)
+        .max_w(920.0)
         .gap(0.0)
-        .child(issue_heading(k, item));
+        .child(issue_heading(k, state, item));
     if item.site_wide() {
         detail = detail.child(site_wide_callout(k, item));
+    } else if let Some(cluster) = item.route_cluster() {
+        detail = detail.child(route_cluster_callout(k, &cluster));
     }
     detail = detail
         .child(detail_section(
@@ -371,8 +376,39 @@ fn issue_detail(k: &Kit, state: &State) -> El {
         .key(format!("issue-detail-{:?}", item.kind))
 }
 
-fn issue_heading(k: &Kit, item: &ReviewCandidate) -> El {
+fn issue_heading(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
     let signal = signal_color(k, item.signal);
+    let kind = item.kind;
+    let mcp_enabled = state.desktop_mcp.service.is_some();
+    let header_actions = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            Button::new("Copy ticket")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .help("Copy a Markdown ticket with affected URLs, observed values and acceptance criteria")
+                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                    copy_issue_ticket(state, kind, tx);
+                })
+                .build(k)
+                .key("issue-copy-ticket"),
+        )
+        .child(
+            Button::new(if mcp_enabled {
+                "Copy AI fix prompt"
+            } else {
+                "Copy agent prompt"
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .help("Copy a concise prompt with this issue's evidence for a coding assistant")
+            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                copy_issue_agent_prompt(state, kind, tx);
+            })
+            .build(k)
+            .key("issue-copy-agent-prompt"),
+        );
     col()
         .w_full()
         .min_w(0.0)
@@ -380,10 +416,18 @@ fn issue_heading(k: &Kit, item: &ReviewCandidate) -> El {
         .pb(14.0)
         .child(
             row()
+                .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(dot(signal))
-                .child(micro(k, item.tier().label())),
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .grow(1.0)
+                        .child(dot(signal))
+                        .child(micro(k, item.tier().label())),
+                )
+                .child(header_actions),
         )
         .child(
             text(item.title.clone())
@@ -416,6 +460,22 @@ fn site_wide_callout(k: &Kit, item: &ReviewCandidate) -> El {
         .wrap()
         .w_full()
         .key("issue-site-wide"),
+    )
+}
+
+fn route_cluster_callout(k: &Kit, cluster: &overview::RouteCluster) -> El {
+    detail_section(
+        k,
+        "Likely one route template",
+        text(format!(
+            "{} of {} affected pages are under {}, so this likely comes from one shared template or layout.",
+            cluster.count, cluster.total, cluster.prefix
+        ))
+        .font(k.ty.body)
+        .color(k.c.text_base)
+        .wrap()
+        .w_full()
+        .key("issue-route-cluster"),
     )
 }
 
@@ -528,28 +588,64 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
     for (index, url) in item.urls.iter().take(shown).enumerate() {
         let open_url = url.clone();
         let label = url.clone();
+        let evidence = inline_evidence(state, item.kind, url);
         // URLs are the site's own words: sans, never mono (the two-voice rule).
         let sans = k.ty.text_small;
-        section = section.child(
-            Button::new(url.clone())
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .label_with(move |_, ink| {
-                    text(label.clone())
-                        .font(sans)
-                        .color(ink)
-                        .truncate()
-                        .w_full()
-                        .min_w(0.0)
-                })
-                .help("Open this page in the table with its inspector")
-                .on_press(move |state: &mut State| {
-                    open_review_target(state, target, query, Some(&open_url))
-                })
-                .build(k)
-                .w_full()
-                .key(format!("issue-url-{index}")),
+        let muted = k.c.text_muted;
+        let mono = k.ty.mono;
+        let is_mono_evidence = matches!(
+            item.kind,
+            ReviewKind::HomepageError
+                | ReviewKind::ServerError
+                | ReviewKind::ClientError
+                | ReviewKind::FetchFailure
+                | ReviewKind::Redirect
+                | ReviewKind::Noindex
+                | ReviewKind::MissingAlt
+                | ReviewKind::Accessibility
+                | ReviewKind::Structured
         );
+        let url_button = Button::new(url.clone())
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label_with(move |_, ink| {
+                text(label.clone())
+                    .font(sans)
+                    .color(ink)
+                    .truncate()
+                    .w_full()
+                    .min_w(0.0)
+            })
+            .help("Open this page in the table with its inspector")
+            .on_press(move |state: &mut State| {
+                open_review_target(state, target, query, Some(&open_url))
+            })
+            .build(k)
+            .w_full()
+            .key(format!("issue-url-{index}"));
+        let mut entry = col()
+            .w_full()
+            .min_w(0.0)
+            .gap(1.0)
+            .pb(if evidence.is_some() { 6.0 } else { 0.0 })
+            .child(url_button);
+        if let Some(ev) = evidence {
+            entry = entry.child(
+                text(ev)
+                    .font(if is_mono_evidence {
+                        mono
+                    } else {
+                        k.ty.text_xsmall
+                    })
+                    .color(muted)
+                    .truncate()
+                    .w_full()
+                    .min_w(0.0)
+                    .pl(8.0)
+                    .key(format!("issue-url-evidence-{index}")),
+            );
+        }
+        section = section.child(entry);
     }
     let mut footer = row().w_full().gap(12.0).center_y().pt(6.0);
     let listed = item.urls.len();
@@ -596,4 +692,263 @@ fn affected_heading(item: &ReviewCandidate) -> String {
         ),
         overview::Unit::Occurrences => "Affected links".to_string(),
     }
+}
+
+fn truncate_inline(value: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in value.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Concise offending value for one affected URL so a person can read what is wrong without
+/// opening the raw table first.
+pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Option<String> {
+    let page = state.pages.iter().find(|page| page.url == url)?;
+    match kind {
+        ReviewKind::HomepageError | ReviewKind::ServerError | ReviewKind::ClientError => {
+            if page.status > 0 {
+                Some(format!("HTTP {}", page.status))
+            } else if !page.error.is_empty() {
+                Some(truncate_inline(&page.error, 80))
+            } else {
+                None
+            }
+        }
+        ReviewKind::FetchFailure => {
+            (!page.error.is_empty()).then(|| truncate_inline(&page.error, 80))
+        }
+        ReviewKind::Redirect => {
+            if !page.redirect_to.is_empty() {
+                Some(format!(
+                    "{} -> {}",
+                    page.status,
+                    truncate_inline(&page.redirect_to, 72)
+                ))
+            } else if page.status > 0 {
+                Some(format!("HTTP {}", page.status))
+            } else {
+                None
+            }
+        }
+        ReviewKind::Noindex => {
+            let reason = page
+                .indexability
+                .findings
+                .first()
+                .map(|f| f.text.as_str())
+                .unwrap_or("noindex directive");
+            Some(truncate_inline(reason, 80))
+        }
+        ReviewKind::CanonicalElsewhere | ReviewKind::CanonicalReview => {
+            if !page.canonical.is_empty() {
+                Some(format!(
+                    "canonical -> {}",
+                    truncate_inline(&page.canonical, 72)
+                ))
+            } else {
+                page.indexability
+                    .findings
+                    .first()
+                    .map(|f| truncate_inline(&f.text, 80))
+            }
+        }
+        ReviewKind::DuplicateTitle | ReviewKind::TitleTooLong | ReviewKind::TitleTooShort => {
+            (!page.title.is_empty()).then(|| {
+                format!(
+                    "\"{}\" ({} chars)",
+                    truncate_inline(&page.title, 64),
+                    page.title.chars().count()
+                )
+            })
+        }
+        ReviewKind::DuplicateMeta | ReviewKind::MetaTooLong | ReviewKind::MetaTooShort => {
+            (!page.meta_description.is_empty()).then(|| {
+                format!(
+                    "\"{}\" ({} chars)",
+                    truncate_inline(&page.meta_description, 72),
+                    page.meta_description.chars().count()
+                )
+            })
+        }
+        ReviewKind::MultipleH1 | ReviewKind::DuplicateH1 => {
+            (!page.h1s.is_empty()).then(|| format!("\"{}\"", truncate_inline(&page.h1(), 64)))
+        }
+        ReviewKind::MissingAlt => (page.images_missing_alt > 0).then(|| {
+            format!(
+                "{} of {} {} missing alt",
+                page.images_missing_alt,
+                page.images,
+                if page.images == 1 { "image" } else { "images" }
+            )
+        }),
+        ReviewKind::BrokenLinks => page.links.iter().find_map(|target| {
+            let dest = state.pages.iter().find(|p| &p.url == target)?;
+            (dest.status >= 400 || !dest.error.is_empty()).then(|| {
+                if dest.status >= 400 {
+                    format!(
+                        "broken link -> {} ({})",
+                        truncate_inline(target, 56),
+                        dest.status
+                    )
+                } else {
+                    format!(
+                        "broken link -> {} (fetch failed)",
+                        truncate_inline(target, 56)
+                    )
+                }
+            })
+        }),
+        ReviewKind::Accessibility => {
+            let violations = page.accessibility.violation_occurrences();
+            (violations > 0).then(|| {
+                format!(
+                    "{violations} {}",
+                    if violations == 1 {
+                        "violation"
+                    } else {
+                        "violations"
+                    }
+                )
+            })
+        }
+        ReviewKind::Structured => page
+            .structured
+            .has_confirmed_finding()
+            .then(|| "JSON-LD syntax or duplicate key".to_string()),
+        ReviewKind::MissingTitle
+        | ReviewKind::MissingMeta
+        | ReviewKind::MissingH1
+        | ReviewKind::SitemapFile
+        | ReviewKind::ContentSame
+        | ReviewKind::ContentSimilar
+        | ReviewKind::LinkFinding => None,
+    }
+}
+
+fn copy_issue_ticket(state: &mut State, kind: ReviewKind, tx: &mut Tx) {
+    let Some(item) = state
+        .overview_model
+        .review
+        .iter()
+        .find(|item| item.kind == kind)
+        .cloned()
+    else {
+        return;
+    };
+    tx.copy(format_issue_ticket(state, &item));
+    state.action_notice = Some("Copied ticket brief to clipboard".into());
+}
+
+fn copy_issue_agent_prompt(state: &mut State, kind: ReviewKind, tx: &mut Tx) {
+    let Some(item) = state
+        .overview_model
+        .review
+        .iter()
+        .find(|item| item.kind == kind)
+        .cloned()
+    else {
+        return;
+    };
+    tx.copy(format_agent_prompt(state, &item));
+    state.action_notice = Some("Copied coding-agent prompt to clipboard".into());
+}
+
+/// Format a crisp, ready-to-file Markdown ticket for one ranked issue.
+pub(super) fn format_issue_ticket(state: &State, item: &ReviewCandidate) -> String {
+    let host = state
+        .run
+        .as_ref()
+        .map(|run| run.host.as_str())
+        .unwrap_or("site");
+    let mut out = String::new();
+    out.push_str(&format!("## {}: {}\n\n", host, item.title));
+    out.push_str(&format!(
+        "**Priority:** {} · **Scope:** {}\n",
+        item.tier().label(),
+        item.count_text()
+    ));
+    if item.site_wide() {
+        out.push_str("**Pattern:** Site-wide (likely one shared template or layout)\n");
+    } else if let Some(cluster) = item.route_cluster() {
+        out.push_str(&format!(
+            "**Pattern:** {} of {} affected pages are under `{}` (likely one route template)\n",
+            cluster.count, cluster.total, cluster.prefix
+        ));
+    }
+    out.push_str(&format!("\n### Why it matters\n{}\n", item.why));
+    out.push_str("\n### How to fix\n");
+    for (index, step) in item.kind.fix().iter().enumerate() {
+        out.push_str(&format!("{}. {}\n", index + 1, step));
+    }
+    if !item.urls.is_empty() {
+        out.push_str("\n### Affected URLs\n");
+        let sample_cap = 20;
+        for url in item.urls.iter().take(sample_cap) {
+            if let Some(ev) = inline_evidence(state, item.kind, url) {
+                out.push_str(&format!("- `{url}` ({ev})\n"));
+            } else {
+                out.push_str(&format!("- `{url}`\n"));
+            }
+        }
+        if item.affected > sample_cap {
+            out.push_str(&format!("- ...and {} more\n", item.affected - sample_cap));
+        }
+    }
+    out.push_str(&format!(
+        "\n### Acceptance criteria\n- Re-crawl `{host}` in Calm Toad and confirm \"{}\" is resolved with 0 affected pages.\n",
+        item.title
+    ));
+    out
+}
+
+/// Format a concise, evidence-packed prompt for a coding assistant (OpenCode, Claude Code, Cursor).
+pub(super) fn format_agent_prompt(state: &State, item: &ReviewCandidate) -> String {
+    let host = state
+        .run
+        .as_ref()
+        .map(|run| run.host.as_str())
+        .unwrap_or("this site");
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Fix this technical SEO issue on {host}: {} ({}, {}).\n\n",
+        item.title,
+        item.tier().label(),
+        item.count_text()
+    ));
+    if item.site_wide() {
+        out.push_str("Scope note: This affects most crawled pages, so look for a shared layout or template first.\n\n");
+    } else if let Some(cluster) = item.route_cluster() {
+        out.push_str(&format!(
+            "Scope note: {} of {} affected pages are under {}, so look for the template or route handler for that section first.\n\n",
+            cluster.count, cluster.total, cluster.prefix
+        ));
+    }
+    out.push_str(&format!("Why it matters: {}\n", item.why));
+    if let Some(first_step) = item.kind.fix().first() {
+        out.push_str(&format!("Recommended fix: {first_step}\n"));
+    }
+    if !item.urls.is_empty() {
+        out.push_str("\nObserved URLs and values:\n");
+        let sample_cap = 15;
+        for url in item.urls.iter().take(sample_cap) {
+            if let Some(ev) = inline_evidence(state, item.kind, url) {
+                out.push_str(&format!("- {url} -> {ev}\n"));
+            } else {
+                out.push_str(&format!("- {url}\n"));
+            }
+        }
+        if item.affected > sample_cap {
+            out.push_str(&format!("(+{} more)\n", item.affected - sample_cap));
+        }
+    }
+    if state.desktop_mcp.service.is_some() {
+        out.push_str("\nCalm Toad MCP is connected if you want to inspect additional pages or re-crawl after making the change.\n");
+    }
+    out
 }

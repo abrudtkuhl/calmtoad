@@ -164,6 +164,9 @@ pub struct Page {
     pub structured: Arc<structured_data::PageReport>,
     /// Opt-in accessibility evidence for the selected Browser capture, shared across clones.
     pub accessibility: Arc<accessibility::Report>,
+    /// True when the HTML response looks like a client-rendered JS app shell (minimal text,
+    /// script tags, and an SPA mount root, module script, or JavaScript noscript notice).
+    pub js_app_shell: bool,
     /// The one evidence-backed indexability assessment every view reads.
     pub indexability: Assessment,
 }
@@ -2967,27 +2970,37 @@ fn crawl_engine(
                     ))
                 });
             let had_html = parsed.is_some();
-            let (title, meta_description, h1s, words, images, images_missing_alt, mut directives) =
-                match parsed {
-                    Some(parsed) => (
-                        parsed.title,
-                        parsed.meta,
-                        parsed.h1s,
-                        parsed.words,
-                        parsed.images,
-                        parsed.images_missing_alt,
-                        parsed.robots_directives,
-                    ),
-                    None => (
-                        String::new(),
-                        String::new(),
-                        Vec::new(),
-                        0,
-                        0,
-                        0,
-                        Vec::new(),
-                    ),
-                };
+            let (
+                title,
+                meta_description,
+                h1s,
+                words,
+                images,
+                images_missing_alt,
+                js_app_shell,
+                mut directives,
+            ) = match parsed {
+                Some(parsed) => (
+                    parsed.title,
+                    parsed.meta,
+                    parsed.h1s,
+                    parsed.words,
+                    parsed.images,
+                    parsed.images_missing_alt,
+                    parsed.js_app_shell,
+                    parsed.robots_directives,
+                ),
+                None => (
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                    0,
+                    0,
+                    0,
+                    false,
+                    Vec::new(),
+                ),
+            };
             if let Some(source) = source {
                 indexability::merge_directives(&mut directives, source.robots_directives);
             }
@@ -3093,6 +3106,7 @@ fn crawl_engine(
                 content,
                 structured,
                 accessibility,
+                js_app_shell,
                 indexability,
             };
             sitemap_report.observe_page(&page);
@@ -3473,6 +3487,7 @@ struct Parsed {
     canonicals: Vec<Option<String>>,
     images: usize,
     images_missing_alt: usize,
+    js_app_shell: bool,
     content: ContentEvidence,
     structured: Arc<structured_data::PageReport>,
 }
@@ -3667,6 +3682,10 @@ fn parse_html_staged(
     let mut images = 0_usize;
     let mut images_missing_alt = 0_usize;
     let mut words = 0_usize;
+    let mut has_script = false;
+    let mut has_module_script = false;
+    let mut has_spa_root = false;
+    let mut has_js_noscript = false;
     let mut structured_capture = structured.map(|inspection| {
         inspection.begin_with_reason(
             stage,
@@ -3755,10 +3774,42 @@ fn parse_html_staged(
                     }
                 }
                 "script" => {
+                    let script_type = element.attr("type").unwrap_or("").trim();
+                    let is_js_script = script_type.is_empty()
+                        || script_type.eq_ignore_ascii_case("text/javascript")
+                        || script_type.eq_ignore_ascii_case("application/javascript")
+                        || script_type.eq_ignore_ascii_case("module");
+                    if is_js_script {
+                        has_script = true;
+                        if script_type.eq_ignore_ascii_case("module") {
+                            has_module_script = true;
+                        }
+                    }
                     if let Some(capture) = structured_capture.as_mut()
                         && let Some(element) = ElementRef::wrap(node)
                     {
                         capture.observe_script(element);
+                    }
+                }
+                "div" | "main" | "section" => {
+                    if !has_spa_root
+                        && let Some(id) = element.attr("id")
+                        && matches!(
+                            id,
+                            "root" | "app" | "__next" | "__nuxt" | "svelte" | "___gatsby"
+                        )
+                    {
+                        has_spa_root = true;
+                    }
+                }
+                "noscript" => {
+                    if !has_js_noscript
+                        && let Some(element) = ElementRef::wrap(node)
+                        && text_of(element.text())
+                            .to_ascii_lowercase()
+                            .contains("javascript")
+                    {
+                        has_js_noscript = true;
                     }
                 }
                 _ => {}
@@ -3793,6 +3844,8 @@ fn parse_html_staged(
         || Arc::new(structured_data::PageReport::default()),
         structured_data::PageCapture::finish,
     );
+    let js_app_shell =
+        words < 30 && has_script && (has_spa_root || has_module_script || has_js_noscript);
     Parsed {
         title: title.unwrap_or_default(),
         meta,
@@ -3806,6 +3859,7 @@ fn parse_html_staged(
         canonicals,
         images,
         images_missing_alt,
+        js_app_shell,
         content,
         structured,
     }
@@ -4472,6 +4526,7 @@ pub fn sample_pages() -> Vec<Page> {
             EvidenceStage::Document,
         )),
         accessibility: Arc::new(accessibility::Report::not_requested()),
+        js_app_shell: false,
         indexability: Assessment::default(),
     };
     let ok_meta =
@@ -4627,6 +4682,7 @@ pub fn indexability_sample_pages() -> Vec<Page> {
             EvidenceStage::Document,
         )),
         accessibility: Arc::new(accessibility::Report::not_requested()),
+        js_app_shell: false,
         indexability: Assessment::default(),
     };
     let generic = |raw: &str| indexability::parse_meta_directive("robots", raw).unwrap();
@@ -6415,6 +6471,22 @@ mod tests {
         assert!(
             !requested.iter().any(|url| url.ends_with("/sitemap.xml")),
             "{requested:?}"
+        );
+    }
+
+    #[test]
+    fn html_parser_detects_client_rendered_js_app_shells() {
+        let spa = parse_html(
+            "<!doctype html><html><head><title>App</title><script type=\"module\" src=\"/assets/index.js\"></script></head><body><div id=\"root\"></div><noscript>Enable JavaScript to run this app.</noscript></body></html>",
+        );
+        assert!(spa.js_app_shell, "empty SPA root with script is detected");
+
+        let normal = parse_html(
+            "<!doctype html><html><head><title>Guide</title><script src=\"/analytics.js\"></script></head><body><main><h1>Calm Toad Guide</h1><p>This server rendered page already has plenty of real prose content so a normal marketing site or blog post with an analytics script is never misclassified as an empty client rendered single page application shell.</p></main></body></html>",
+        );
+        assert!(
+            !normal.js_app_shell,
+            "server-rendered HTML with real copy is not flagged"
         );
     }
 }

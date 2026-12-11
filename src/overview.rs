@@ -171,7 +171,7 @@ pub(super) enum Signal {
     Muted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ReviewKind {
     HomepageError,
     ServerError,
@@ -483,6 +483,14 @@ pub(super) enum ReviewTarget {
     LinkEvidenceIncomplete,
 }
 
+/// A dominant URL path prefix shared by most affected pages in a finding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RouteCluster {
+    pub prefix: String,
+    pub count: usize,
+    pub total: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ReviewCandidate {
     pub kind: ReviewKind,
@@ -517,6 +525,44 @@ impl ReviewCandidate {
             && self.affected >= TEMPLATE_MIN_PAGES
             && self.affected <= eligible
             && self.affected * 100 >= eligible * TEMPLATE_SHARE_PERCENT
+    }
+
+    /// When a per-page finding is not site-wide, detect whether at least 60% (and at least 3)
+    /// of its affected URLs share one top-level path prefix such as `/blog/*`.
+    pub(super) fn route_cluster(&self) -> Option<RouteCluster> {
+        if self.site_wide() || self.unit != Unit::Pages || self.urls.len() < 3 {
+            return None;
+        }
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for raw in &self.urls {
+            let Ok(parsed) = url::Url::parse(raw) else {
+                continue;
+            };
+            let Some(segment) = parsed
+                .path_segments()
+                .and_then(|mut segments| segments.next())
+                .filter(|seg| !seg.is_empty())
+            else {
+                continue;
+            };
+            *counts.entry(segment.to_string()).or_default() += 1;
+        }
+        let (segment, count) =
+            counts
+                .into_iter()
+                .max_by(|(a_seg, a_count), (b_seg, b_count)| {
+                    a_count.cmp(b_count).then_with(|| b_seg.cmp(a_seg))
+                })?;
+        let total = self.urls.len();
+        if count >= 3 && count * 100 >= total * 60 {
+            Some(RouteCluster {
+                prefix: format!("/{segment}/*"),
+                count,
+                total,
+            })
+        } else {
+            None
+        }
     }
 
     pub(super) fn count_text(&self) -> String {
@@ -2626,5 +2672,33 @@ mod tests {
                 .all(|row| row.signal == Signal::Muted),
             "clean checks carry a muted signal"
         );
+    }
+
+    #[test]
+    fn route_cluster_detects_shared_prefix_when_not_site_wide() {
+        let item = ReviewCandidate {
+            kind: ReviewKind::MissingTitle,
+            title: "4 pages have no title".into(),
+            why: "Search results show a title the crawler could not read.",
+            affected: 4,
+            eligible: Some(20),
+            unit: Unit::Pages,
+            sample: Some("https://example.com/blog/one".into()),
+            signal: Signal::Amber,
+            target: ReviewTarget::Titles,
+            query: Some("Missing"),
+            priority: 65,
+            urls: vec![
+                "https://example.com/blog/one".into(),
+                "https://example.com/blog/two".into(),
+                "https://example.com/blog/three".into(),
+                "https://example.com/pricing".into(),
+            ],
+        };
+        assert!(!item.site_wide());
+        let cluster = item.route_cluster().expect("3 of 4 URLs share /blog/*");
+        assert_eq!(cluster.prefix, "/blog/*");
+        assert_eq!(cluster.count, 3);
+        assert_eq!(cluster.total, 4);
     }
 }

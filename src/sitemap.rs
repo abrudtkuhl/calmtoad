@@ -2084,6 +2084,7 @@ mod tests {
             content: std::sync::Arc::new(crate::content::ContentEvidence::default()),
             structured: std::sync::Arc::new(crate::structured_data::PageReport::default()),
             accessibility: std::sync::Arc::new(crate::accessibility::Report::not_requested()),
+            js_app_shell: false,
             indexability: assessment,
         };
         report.observe_page(&page);
