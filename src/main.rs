@@ -54,6 +54,7 @@ use rune_kit::{
 };
 use scraper::Html;
 
+mod cloud;
 mod issues;
 mod overview;
 mod report;
@@ -1868,6 +1869,11 @@ struct State {
     extraction_preview_job: Option<ExtractionPreviewJob>,
     crawl_options_open: bool,
     inventory_scope_open: bool,
+    cloud_upload_open: bool,
+    cloud_endpoint: TextEdit,
+    cloud_upload_key: TextEdit,
+    cloud_upload_error: Option<String>,
+    cloud_upload_job: Option<cloud::CloudUploadJob>,
     /// The next run audits an explicit URL list instead of discovering links.
     list_mode: bool,
     /// The next run validates a redirect map instead of crawling or auditing a list.
@@ -2093,6 +2099,11 @@ fn init() -> State {
         extraction_preview_job: None,
         crawl_options_open: false,
         inventory_scope_open: false,
+        cloud_upload_open: false,
+        cloud_endpoint: TextEdit::new(""),
+        cloud_upload_key: TextEdit::new(""),
+        cloud_upload_error: None,
+        cloud_upload_job: None,
         list_mode: false,
         redirect_mode: false,
         redirect_input: TextEdit::new(""),
@@ -2472,6 +2483,7 @@ fn poll(state: &mut State, _t: f64, tx: &mut Tx) -> bool {
     let accessibility_view_changed =
         poll_accessibility_view(state) | poll_accessibility_export(state, tx);
     let mcp_changed = poll_desktop_mcp(state, tx);
+    let cloud_changed = cloud::poll_upload(state);
     if state.inventory_prepare.is_some() || state.content_prepare.is_some() {
         tx.wake_after(Duration::from_millis(1));
     }
@@ -2500,6 +2512,7 @@ fn poll(state: &mut State, _t: f64, tx: &mut Tx) -> bool {
         || structured_view_changed
         || accessibility_view_changed
         || mcp_changed
+        || cloud_changed
 }
 
 fn start_desktop_mcp(state: &mut State) {
@@ -7810,6 +7823,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         if state.inventory_scope_open {
             app = app.child(inventory_scope_bar(&k, state));
         }
+        if state.cloud_upload_open {
+            app = app.child(cloud::cloud_upload_bar(&k, state));
+        }
     } else {
         if check_table_tab(state.tab) {
             app = app.child(check_table_breadcrumb(&k, state));
@@ -11942,6 +11958,17 @@ fn overview_actions(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
                 .on_select(|state: &mut State| {
                     state.export_menu_open = false;
                     state.inventory_scope_open = true;
+                }),
+        )
+        .item(
+            rune_kit::MenuItem::new("Upload to Calm Toad Cloud…")
+                .description("Send a v2 snapshot to track fixes and verify rechecks")
+                .disabled(state.phase.active() || !has_pages)
+                .on_select(|state: &mut State| {
+                    state.export_menu_open = false;
+                    state.inventory_scope_open = false;
+                    state.cloud_upload_open = true;
+                    state.cloud_upload_error = None;
                 }),
         )
         .build(k, layer);
