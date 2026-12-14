@@ -513,6 +513,7 @@ static DETAILS_PANEL: Icon = Icon {
 
 enum CrawlEvent {
     Page(Box<Page>),
+    RobotsTxt(String),
     SitemapFile(SitemapFile),
     SitemapUrl(SitemapUrl),
     SitemapPartial(String),
@@ -1957,6 +1958,10 @@ struct State {
     /// Ephemeral in-memory summary of the previous completed crawl on the same host (never saved
     /// to disk), used to show a "Since last crawl" delta on re-crawl.
     previous_run_summary: Option<SessionCrawlSnapshot>,
+    /// Retained raw `robots.txt` for the active crawl's origin, used for AI-bot AEO checks.
+    robots_txt: Option<String>,
+    /// True when the active crawl job is resuming a page-capped run rather than starting fresh.
+    crawl_resuming: bool,
     sitemap: SitemapReport,
     sitemap_view: SitemapView,
     links_view: LinksView,
@@ -2180,6 +2185,8 @@ fn init() -> State {
         internal_menu_open: false,
         command_bar_expanded: true,
         previous_run_summary: None,
+        robots_txt: None,
+        crawl_resuming: false,
         sitemap: SitemapReport::default(),
         sitemap_view: SitemapView::Urls,
         links_view: LinksView::Pages,
@@ -3159,6 +3166,8 @@ fn mcp_finding_key(kind: overview::ReviewKind) -> &'static str {
         MetaTooLong => "meta_too_long",
         MetaTooShort => "meta_too_short",
         MissingAlt => "missing_alt",
+        MissingOpenGraph => "missing_open_graph",
+        AiSearchBotsBlocked => "ai_search_bots_blocked",
         Redirect => "redirect",
     }
 }
@@ -3169,10 +3178,10 @@ fn mcp_finding_category(kind: overview::ReviewKind) -> FindingCategory {
         HomepageError | ServerError | FetchFailure | ClientError | Redirect => {
             FindingCategory::Response
         }
-        Noindex => FindingCategory::Indexing,
+        Noindex | AiSearchBotsBlocked => FindingCategory::Indexing,
         CanonicalElsewhere | CanonicalReview => FindingCategory::Canonicals,
         MissingTitle | DuplicateTitle | TitleTooLong | TitleTooShort => FindingCategory::Titles,
-        MissingMeta | DuplicateMeta | MetaTooLong | MetaTooShort => {
+        MissingMeta | DuplicateMeta | MetaTooLong | MetaTooShort | MissingOpenGraph => {
             FindingCategory::MetaDescriptions
         }
         MissingH1 | MultipleH1 | DuplicateH1 => FindingCategory::H1,
@@ -3791,6 +3800,8 @@ fn start_extraction_preview(state: &mut State) {
                 structured_budget: None,
                 accessibility: false,
                 accessibility_budget: None,
+                resume_seen: Vec::new(),
+                resume_frontier: Vec::new(),
             },
             worker_cancel,
             |_| {},
@@ -4007,6 +4018,11 @@ fn poll_crawl(state: &mut State) -> bool {
                     state.phase = RunPhase::Crawling;
                 }
             }
+            Ok(CrawlEvent::RobotsTxt(raw)) => {
+                state.robots_txt = Some(raw);
+                state.counts_dirty = true;
+                changed = true;
+            }
             Ok(CrawlEvent::SitemapFile(file)) => {
                 state.sitemap.insert_file(file);
                 sitemap_changed = true;
@@ -4099,6 +4115,8 @@ fn poll_crawl(state: &mut State) -> bool {
     let did_finish = finished.is_some();
     match finished {
         Some((message, report, outcome)) => {
+            let was_resuming = state.crawl_resuming;
+            state.crawl_resuming = false;
             state.phase = match outcome {
                 CrawlOutcome::Completed => RunPhase::Completed,
                 CrawlOutcome::Stopped => RunPhase::Stopped,
@@ -4107,11 +4125,37 @@ fn poll_crawl(state: &mut State) -> bool {
                 CrawlOutcome::Blocked => RunPhase::Blocked,
             };
             state.crawl_elapsed = state.crawl_started.take().map(|started| started.elapsed());
-            state.run_outcome = Some(message.clone());
-            state.message = message;
+            let final_message = if was_resuming {
+                let host = state
+                    .run
+                    .as_ref()
+                    .map(|r| r.host.as_str())
+                    .unwrap_or("the site");
+                let total = state.pages.len();
+                let word = if total == 1 { "page" } else { "pages" };
+                match outcome {
+                    CrawlOutcome::Completed => format!("{total} {word} on {host}"),
+                    CrawlOutcome::Limited => format!(
+                        "{total} {word} on {host} · stopped at the {} page limit",
+                        state
+                            .run
+                            .as_ref()
+                            .map(|r| r.limits.max_pages)
+                            .unwrap_or(total)
+                    ),
+                    CrawlOutcome::Stopped => format!("{total} {word} on {host} · stopped"),
+                    _ => message,
+                }
+            } else {
+                message
+            };
+            state.run_outcome = Some(final_message.clone());
+            state.message = final_message;
             state.audit = Arc::new(Audit::from_pages(&state.pages));
             invalidate_inspector(state);
-            state.sitemap = *report;
+            if !was_resuming {
+                state.sitemap = *report;
+            }
             state.sitemap_discovering = false;
             state.counts_dirty = true;
             let _ = refresh_counts(state, true);
@@ -4556,6 +4600,8 @@ fn start_crawl(state: &mut State) {
     state.overview_all_checks_open = false;
     state.overview_optional_open = false;
     state.export_menu_open = false;
+    state.robots_txt = None;
+    state.crawl_resuming = false;
     state.sitemap = SitemapReport::default();
     state.list_coverage.clear();
     state.list_index.clear();
@@ -4601,6 +4647,8 @@ fn start_crawl(state: &mut State) {
         structured_budget: Some(state.structured_budget.clone()),
         accessibility: state.accessibility_checked,
         accessibility_budget: Some(state.accessibility_budget.clone()),
+        resume_seen: Vec::new(),
+        resume_frontier: Vec::new(),
     };
     state.job = Some(CrawlJob {
         rx,
@@ -4616,6 +4664,7 @@ fn start_crawl(state: &mut State) {
         let mut send_event = |event: crawl::CrawlEvent| {
             let event = match event {
                 crawl::CrawlEvent::Page(page) => CrawlEvent::Page(page),
+                crawl::CrawlEvent::RobotsTxt(raw) => CrawlEvent::RobotsTxt(raw),
                 crawl::CrawlEvent::SitemapFile(file) => CrawlEvent::SitemapFile(file),
                 crawl::CrawlEvent::SitemapUrl(url) => CrawlEvent::SitemapUrl(url),
                 crawl::CrawlEvent::SitemapPartial(reason) => CrawlEvent::SitemapPartial(reason),
@@ -7712,7 +7761,7 @@ fn tab_short(tab: Tab) -> &'static str {
     match tab {
         Tab::Overview => "Overview",
         Tab::Issues => "Issues",
-        Tab::Internal => "Internal",
+        Tab::Internal => "Pages",
         Tab::Titles => "Titles",
         Tab::Meta => "Meta",
         Tab::H1 => "H1",
@@ -7730,7 +7779,7 @@ fn tab_title(tab: Tab) -> &'static str {
     match tab {
         Tab::Overview => "Overview",
         Tab::Issues => "Issues",
-        Tab::Internal => "Internal URLs",
+        Tab::Internal => "Pages",
         Tab::Titles => "Page titles",
         Tab::Meta => "Meta descriptions",
         Tab::H1 => "H1",
@@ -11317,7 +11366,130 @@ fn crawl_remaining_pages(state: &mut State) {
     let next = next_page_limit(state);
     state.pages_limit.replace_text(next.to_string());
     state.field_errors.pages.clear();
-    start_crawl(state);
+    if !resume_crawl(state, next) {
+        start_crawl(state);
+    }
+}
+
+/// Continue a page-capped site crawl from its unvisited frontier (unreached sitemap URLs
+/// plus outgoing internal links from already-crawled pages) without re-fetching pages
+/// already in `state.pages`. Returns `false` if resuming is not applicable.
+fn resume_crawl(state: &mut State, next_limit: usize) -> bool {
+    if state.phase != RunPhase::Limited
+        || state.list_mode
+        || state.redirect_mode
+        || state.pages.is_empty()
+    {
+        return false;
+    }
+    let Some(run) = state.run.as_mut() else {
+        return false;
+    };
+    let remaining = next_limit.saturating_sub(state.pages.len());
+    if remaining == 0 {
+        return false;
+    }
+    let mut seen_set: HashSet<String> = state.pages.iter().map(|p| p.url.clone()).collect();
+    let resume_seen: Vec<String> = seen_set.iter().cloned().collect();
+    let mut resume_frontier: Vec<(String, u8)> = Vec::new();
+    // Prioritize unreached sitemap URLs first, then outgoing internal links from crawled pages.
+    for entry in &state.sitemap.urls {
+        if matches!(entry.state, UrlState::NotChecked | UrlState::Pending)
+            && seen_set.insert(entry.url.clone())
+        {
+            resume_frontier.push((entry.url.clone(), 1));
+        }
+    }
+    for page in &state.pages {
+        let next_depth = page.depth.saturating_add(1);
+        if next_depth > run.limits.max_depth {
+            continue;
+        }
+        for link in page.links.iter() {
+            if seen_set.insert(link.clone()) {
+                resume_frontier.push((link.clone(), next_depth));
+            }
+        }
+    }
+    if resume_frontier.is_empty() {
+        return false;
+    }
+
+    run.limits.max_pages = next_limit;
+    let seed = run.seed.clone();
+    let limits = Limits {
+        max_pages: remaining,
+        max_depth: run.limits.max_depth,
+    };
+    let options = crawl::CrawlOptions {
+        sitemaps: false,
+        rendering: run.rendering,
+        browser_path: state.browser.path.clone(),
+        check_links: run.check_links,
+        extraction_rules: run.extraction_rules.clone(),
+        structured_budget: Some(state.structured_budget.clone()),
+        accessibility: run.accessibility,
+        accessibility_budget: Some(state.accessibility_budget.clone()),
+        resume_seen,
+        resume_frontier,
+    };
+
+    state.crawl_resuming = true;
+    state.phase = RunPhase::Crawling;
+    state.crawl_started = Some(Instant::now());
+    state.crawl_elapsed = None;
+    state.run_outcome = None;
+    state.message = format!(
+        "Resuming from {} pages (up to {} total)…",
+        state.pages.len(),
+        next_limit
+    );
+    state.counts_dirty = true;
+    let _ = refresh_counts(state, true);
+
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let waker = state.waker.clone();
+    state.job = Some(CrawlJob {
+        rx,
+        cancel: cancel.clone(),
+        stopping: false,
+    });
+    std::thread::spawn(move || {
+        let event_tx = tx.clone();
+        let wake = waker.clone();
+        let mut send_event = |event: crawl::CrawlEvent| {
+            let event = match event {
+                crawl::CrawlEvent::Page(page) => CrawlEvent::Page(page),
+                crawl::CrawlEvent::RobotsTxt(raw) => CrawlEvent::RobotsTxt(raw),
+                crawl::CrawlEvent::SitemapFile(file) => CrawlEvent::SitemapFile(file),
+                crawl::CrawlEvent::SitemapUrl(url) => CrawlEvent::SitemapUrl(url),
+                crawl::CrawlEvent::SitemapPartial(reason) => CrawlEvent::SitemapPartial(reason),
+                crawl::CrawlEvent::SitemapDone => CrawlEvent::SitemapDone,
+                crawl::CrawlEvent::LinkCheckStarted(total) => CrawlEvent::LinkCheckStarted(total),
+                crawl::CrawlEvent::LinkCheck(key, result) => CrawlEvent::LinkCheck(key, result),
+                crawl::CrawlEvent::ListCheck(check) => CrawlEvent::ListCheck(check),
+            };
+            let _ = event_tx.send(event);
+            if let Some(wake) = &wake {
+                wake();
+            }
+        };
+        let outcome =
+            crawl::crawl_site_with(&seed, limits, options, cancel.clone(), &mut send_event);
+        if let Some(detail) = outcome.setup_failure {
+            let _ = tx.send(CrawlEvent::BrowserSetupFailed(detail));
+        }
+        let _ = tx.send(CrawlEvent::Done(
+            outcome.message,
+            Box::new(outcome.sitemap),
+            outcome.outcome,
+        ));
+        if let Some(wake) = &waker {
+            wake();
+        }
+    });
+    true
 }
 
 fn detected_js_app_shell(state: &State) -> Option<(usize, usize)> {
@@ -26303,6 +26475,9 @@ mod tests {
             content_type: "text/html".into(),
             title: "Rendered title".into(),
             meta_description: String::new(),
+            og_title: String::new(),
+            og_description: String::new(),
+            og_image: String::new(),
             h1s: vec!["Rendered heading".into()],
             noindex: assessment.has_noindex(),
             words: 2,
@@ -26442,6 +26617,9 @@ mod tests {
             content_type: "text/html".into(),
             title: "Unhydrated shell".into(),
             meta_description: String::new(),
+            og_title: String::new(),
+            og_description: String::new(),
+            og_image: String::new(),
             h1s: vec!["Shell heading".into()],
             noindex: assessment.has_noindex(),
             words: 2,
@@ -30853,5 +31031,51 @@ mod tests {
         click_key(&mut rt, "command-bar-expand");
         assert!(rt.state.command_bar_expanded);
         assert!(rt.find("command-bar-collapsed").is_none());
+    }
+
+    #[test]
+    fn issues_surfaces_open_graph_ai_bots_and_url_quick_actions() {
+        assert_eq!(tab_short(Tab::Internal), "Pages");
+
+        let mut state = init();
+        load_sample(&mut state);
+        if let Some(first) = state.pages.first_mut() {
+            first.og_image.clear();
+        }
+        state.robots_txt = Some("User-agent: OAI-SearchBot\nDisallow: /\n".into());
+        state.counts_dirty = true;
+        let _ = refresh_counts(&mut state, true);
+
+        let has_og = state
+            .overview_model
+            .review
+            .iter()
+            .any(|item| item.kind == overview::ReviewKind::MissingOpenGraph);
+        assert!(has_og, "missing Open Graph tag is surfaced as an issue");
+
+        let ai_issue = state
+            .overview_model
+            .review
+            .iter()
+            .find(|item| item.kind == overview::ReviewKind::AiSearchBotsBlocked)
+            .expect("blocked AI search bot is surfaced as an issue");
+        let ai_ev = issues::inline_evidence(
+            &state,
+            overview::ReviewKind::AiSearchBotsBlocked,
+            &ai_issue.urls[0],
+        )
+        .expect("blocked AI bots inline evidence");
+        assert!(ai_ev.contains("OAI-SearchBot"));
+
+        issues::open_issue(&mut state, Some(overview::ReviewKind::MissingOpenGraph));
+        let clipboard = rune::clipboard::memory();
+        let mut rt = test_runtime(state);
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.016);
+        assert!(rt.find("issue-url-copy-0").is_some());
+        assert!(rt.find("issue-url-open-0").is_some());
+        click_key(&mut rt, "issue-url-copy-0");
+        let copied = clipboard.text().expect("URL copied").to_string();
+        assert!(copied.starts_with("https://example.com/"));
     }
 }

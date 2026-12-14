@@ -531,6 +531,7 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
         overview::Unit::Pages => "Open in table",
         overview::Unit::Files => "Open sitemap files",
         overview::Unit::Occurrences => "Open link evidence",
+        overview::Unit::Bots => "Open pages",
     };
     let header = row()
         .w_full()
@@ -573,6 +574,9 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
                 overview::Unit::Occurrences => {
                     "Open link evidence to see each link occurrence and its destination."
                 }
+                overview::Unit::Bots => {
+                    "Review /robots.txt to see which AI search crawlers are disallowed."
+                }
             })
             .font(k.ty.text_small)
             .color(k.c.text_muted)
@@ -602,6 +606,8 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
                 | ReviewKind::Redirect
                 | ReviewKind::Noindex
                 | ReviewKind::MissingAlt
+                | ReviewKind::MissingOpenGraph
+                | ReviewKind::AiSearchBotsBlocked
                 | ReviewKind::Accessibility
                 | ReviewKind::Structured
         );
@@ -621,14 +627,47 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
                 open_review_target(state, target, query, Some(&open_url))
             })
             .build(k)
-            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
             .key(format!("issue-url-{index}"));
+        let copy_url = url.clone();
+        let browser_url = url.clone();
+        let can_open = browser_url.starts_with("http://") || browser_url.starts_with("https://");
+        let url_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .center_y()
+            .child(url_button)
+            .child(
+                Button::new("Copy")
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Copy this URL to the clipboard")
+                    .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                        tx.copy(copy_url.clone());
+                        state.action_notice = Some("URL copied to clipboard.".into());
+                    })
+                    .build(k)
+                    .key(format!("issue-url-copy-{index}")),
+            )
+            .children(can_open.then(|| {
+                Button::new("Open")
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Open this URL in your default browser")
+                    .on_press_tx(move |_state: &mut State, tx: &mut Tx| {
+                        let _ = tx.open_url(&browser_url);
+                    })
+                    .build(k)
+                    .key(format!("issue-url-open-{index}"))
+            }));
         let mut entry = col()
             .w_full()
             .min_w(0.0)
             .gap(1.0)
             .pb(if evidence.is_some() { 6.0 } else { 0.0 })
-            .child(url_button);
+            .child(url_row);
         if let Some(ev) = evidence {
             entry = entry.child(
                 text(ev)
@@ -691,6 +730,7 @@ fn affected_heading(item: &ReviewCandidate) -> String {
             if item.affected == 1 { "file" } else { "files" }
         ),
         overview::Unit::Occurrences => "Affected links".to_string(),
+        overview::Unit::Bots => "Affected robots.txt".to_string(),
     }
 }
 
@@ -709,6 +749,16 @@ fn truncate_inline(value: &str, max_chars: usize) -> String {
 /// Concise offending value for one affected URL so a person can read what is wrong without
 /// opening the raw table first.
 pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Option<String> {
+    if kind == ReviewKind::AiSearchBotsBlocked {
+        let robots_txt = state.robots_txt.as_deref()?;
+        let report = calmtoad::aeo::audit_robots_ai_bots(robots_txt, calmtoad::aeo::KEY_PATHS);
+        let blocked: Vec<&str> = report
+            .blocked_search_bots()
+            .into_iter()
+            .map(|r| r.agent.as_str())
+            .collect();
+        return (!blocked.is_empty()).then(|| format!("Blocked: {}", blocked.join(", ")));
+    }
     let page = state.pages.iter().find(|page| page.url == url)?;
     match kind {
         ReviewKind::HomepageError | ReviewKind::ServerError | ReviewKind::ClientError => {
@@ -787,6 +837,20 @@ pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Opt
                 if page.images == 1 { "image" } else { "images" }
             )
         }),
+        ReviewKind::MissingOpenGraph => {
+            let mut missing = Vec::new();
+            if page.og_title.is_empty() {
+                missing.push("og:title");
+            }
+            if page.og_description.is_empty() {
+                missing.push("og:description");
+            }
+            if page.og_image.is_empty() {
+                missing.push("og:image");
+            }
+            (!missing.is_empty()).then(|| format!("Missing {}", missing.join(", ")))
+        }
+        ReviewKind::AiSearchBotsBlocked => None,
         ReviewKind::BrokenLinks => page.links.iter().find_map(|target| {
             let dest = state.pages.iter().find(|p| &p.url == target)?;
             (dest.status >= 400 || !dest.error.is_empty()).then(|| {

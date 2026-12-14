@@ -130,6 +130,10 @@ pub struct Page {
     pub content_type: String,
     pub title: String,
     pub meta_description: String,
+    /// Open Graph social preview tags (`og:title`, `og:description`, `og:image`).
+    pub og_title: String,
+    pub og_description: String,
+    pub og_image: String,
     pub h1s: Vec<String>,
     /// Compatibility derivative of the assessment: an applicable generic or Googlebot rule.
     /// The authoritative object is [`Page::indexability`].
@@ -241,6 +245,10 @@ pub struct CrawlOptions {
     pub accessibility: bool,
     /// The run's accessibility evidence ledger. Kept separate from structured-data evidence.
     pub accessibility_budget: Option<Arc<accessibility::Budget>>,
+    /// Already-crawled URLs to skip when resuming a page-capped crawl.
+    pub resume_seen: Vec<String>,
+    /// Unvisited `(url, depth)` frontier to continue from when resuming a page-capped crawl.
+    pub resume_frontier: Vec<(String, u8)>,
 }
 
 /// Everything the window streams while a crawl runs.
@@ -248,6 +256,8 @@ pub struct CrawlOptions {
 pub enum CrawlEvent {
     /// Boxed because a fully assessed page is much larger than the sitemap variants.
     Page(Box<Page>),
+    /// Raw `robots.txt` text fetched for the seed origin, used for AI-bot access audits.
+    RobotsTxt(String),
     SitemapFile(sitemap::SitemapFile),
     SitemapUrl(sitemap::SitemapUrl),
     SitemapPartial(String),
@@ -277,6 +287,8 @@ pub struct CrawlResult {
     pub link_evidence_limited: bool,
     /// Final per-submitted-row coverage for a URL-list run. Empty for an ordinary crawl.
     pub list: Vec<ListCheck>,
+    /// Raw `robots.txt` text fetched for the seed origin, if present.
+    pub robots_txt: Option<String>,
 }
 
 /// How a crawl ended.
@@ -300,6 +312,8 @@ pub(crate) struct Robots {
     crawl_delay_ms: u64,
     /// `Sitemap:` declarations, which are independent of user-agent groups.
     sitemaps: Vec<String>,
+    /// Retained raw `robots.txt` text (bounded) for AEO bot-access auditing.
+    raw: String,
 }
 
 #[derive(Clone, Debug)]
@@ -413,6 +427,7 @@ impl Robots {
             rules,
             crawl_delay_ms,
             sitemaps,
+            raw: body.to_string(),
         }
     }
 
@@ -1292,6 +1307,7 @@ fn crawl_site_with_mode(
                                     list_unchecked(seeds, "Stopped before the browser started")
                                 })
                                 .unwrap_or_default(),
+                            robots_txt: None,
                         };
                     }
                     return CrawlResult {
@@ -1304,6 +1320,7 @@ fn crawl_site_with_mode(
                         list: list_seeds
                             .map(|seeds| list_unchecked(seeds, "Browser could not start"))
                             .unwrap_or_default(),
+                        robots_txt: None,
                     };
                 }
             }
@@ -2083,6 +2100,13 @@ fn crawl_engine(
         }
         robots
     };
+    let robots_txt = robots
+        .as_ref()
+        .filter(|r| !r.raw.is_empty())
+        .map(|r| r.raw.clone());
+    if let Some(raw) = &robots_txt {
+        on_event(CrawlEvent::RobotsTxt(raw.clone()));
+    }
 
     // Reserve a modest starting amount. The user can set a large page limit, so
     // allocating the full crawl budget before discovering any URLs is wasteful.
@@ -2178,9 +2202,35 @@ fn crawl_engine(
             list_hops.insert(seed.url.clone(), 0);
         }
     } else if !list_mode {
-        seen.insert(seed.clone());
-        initial_queue.push_back((seed, 0_u8));
-        committed = 1;
+        if !options.resume_frontier.is_empty() {
+            for url in &options.resume_seen {
+                seen.insert(url.clone());
+            }
+            for (url, depth) in &options.resume_frontier {
+                if *depth > limits.max_depth {
+                    continue;
+                }
+                if let Some(robots) = robots.as_ref()
+                    && let Ok(parsed) = Url::parse(url)
+                    && !robots.allows(&request_path(&parsed))
+                {
+                    continue;
+                }
+                if !seen.insert(url.clone()) {
+                    continue;
+                }
+                if committed >= limits.max_pages {
+                    over_cap = true;
+                    break;
+                }
+                initial_queue.push_back((url.clone(), *depth));
+                committed += 1;
+            }
+        } else {
+            seen.insert(seed.clone());
+            initial_queue.push_back((seed, 0_u8));
+            committed = 1;
+        }
     }
 
     let crawl_delay = if list_mode {
@@ -2973,6 +3023,9 @@ fn crawl_engine(
             let (
                 title,
                 meta_description,
+                og_title,
+                og_description,
+                og_image,
                 h1s,
                 words,
                 images,
@@ -2983,6 +3036,9 @@ fn crawl_engine(
                 Some(parsed) => (
                     parsed.title,
                     parsed.meta,
+                    parsed.og_title,
+                    parsed.og_description,
+                    parsed.og_image,
                     parsed.h1s,
                     parsed.words,
                     parsed.images,
@@ -2991,6 +3047,9 @@ fn crawl_engine(
                     parsed.robots_directives,
                 ),
                 None => (
+                    String::new(),
+                    String::new(),
+                    String::new(),
                     String::new(),
                     String::new(),
                     Vec::new(),
@@ -3086,6 +3145,9 @@ fn crawl_engine(
                 content_type,
                 title,
                 meta_description,
+                og_title,
+                og_description,
+                og_image,
                 h1s,
                 noindex: indexability.has_noindex(),
                 words,
@@ -3302,6 +3364,7 @@ fn crawl_engine(
         setup_failure: None,
         link_evidence_limited,
         list,
+        robots_txt,
     }
 }
 
@@ -3473,6 +3536,9 @@ struct Anchor {
 struct Parsed {
     title: String,
     meta: String,
+    og_title: String,
+    og_description: String,
+    og_image: String,
     h1s: Vec<String>,
     words: usize,
     /// Every anchor href in document order, independent of the evidence cap.
@@ -3672,6 +3738,9 @@ fn parse_html_staged(
     let mut title: Option<String> = None;
     let mut meta = String::new();
     let mut saw_description = false;
+    let mut og_title = String::new();
+    let mut og_description = String::new();
+    let mut og_image = String::new();
     let mut h1s = Vec::new();
     let mut links: Vec<LinkRef> = Vec::new();
     let mut anchors = Vec::new();
@@ -3708,9 +3777,20 @@ fn parse_html_staged(
                 }
                 "meta" => {
                     let name = element.attr("name").unwrap_or("");
+                    let property = element.attr("property").unwrap_or("");
+                    let og_key = if !property.is_empty() { property } else { name };
                     if !saw_description && name.eq_ignore_ascii_case("description") {
                         saw_description = true;
                         meta = element.attr("content").map(clean).unwrap_or_default();
+                    }
+                    if og_title.is_empty() && og_key.eq_ignore_ascii_case("og:title") {
+                        og_title = element.attr("content").map(clean).unwrap_or_default();
+                    } else if og_description.is_empty()
+                        && og_key.eq_ignore_ascii_case("og:description")
+                    {
+                        og_description = element.attr("content").map(clean).unwrap_or_default();
+                    } else if og_image.is_empty() && og_key.eq_ignore_ascii_case("og:image") {
+                        og_image = element.attr("content").map(clean).unwrap_or_default();
                     }
                     if let Some(directive) = element.attr("content").and_then(|content| {
                         indexability::parse_meta_directive_staged(name, content, stage)
@@ -3849,6 +3929,9 @@ fn parse_html_staged(
     Parsed {
         title: title.unwrap_or_default(),
         meta,
+        og_title,
+        og_description,
+        og_image,
         h1s,
         words,
         links,
@@ -4507,6 +4590,9 @@ pub fn sample_pages() -> Vec<Page> {
         content_type: "text/html; charset=utf-8".into(),
         title: String::new(),
         meta_description: String::new(),
+        og_title: "Example".into(),
+        og_description: "Example summary".into(),
+        og_image: "https://example.com/og.png".into(),
         h1s: Vec::new(),
         noindex: false,
         words: 0,
@@ -4663,6 +4749,9 @@ pub fn indexability_sample_pages() -> Vec<Page> {
         content_type: "text/html; charset=utf-8".into(),
         title: String::new(),
         meta_description: String::new(),
+        og_title: "Example".into(),
+        og_description: "Example summary".into(),
+        og_image: "https://example.com/og.png".into(),
         h1s: Vec::new(),
         noindex: false,
         words: 0,
@@ -6487,6 +6576,60 @@ mod tests {
         assert!(
             !normal.js_app_shell,
             "server-rendered HTML with real copy is not flagged"
+        );
+    }
+
+    #[test]
+    fn html_parser_extracts_open_graph_tags() {
+        let parsed = parse_html(
+            "<!doctype html><html><head><meta property=\"og:title\" content=\"Calm Toad\"><meta property=\"og:description\" content=\"Fast SEO spider\"><meta property=\"og:image\" content=\"https://calmtoad.com/og.png\"></head><body><p>Hello</p></body></html>",
+        );
+        assert_eq!(parsed.og_title, "Calm Toad");
+        assert_eq!(parsed.og_description, "Fast SEO spider");
+        assert_eq!(parsed.og_image, "https://calmtoad.com/og.png");
+    }
+
+    #[test]
+    fn resume_crawl_skips_seen_urls_and_fetches_frontier() {
+        let requested = Mutex::new(Vec::new());
+        let fetch = |url: &str| {
+            requested.lock().unwrap().push(url.to_string());
+            match url {
+                "https://example.com/robots.txt" => Fetched {
+                    status: 404,
+                    ..Fetched::default()
+                },
+                _ => html_fetch(200, "<title>Resumed page</title>"),
+            }
+        };
+        let result = crawl_with_options(
+            "https://example.com/",
+            Limits {
+                max_pages: 5,
+                max_depth: 2,
+            },
+            CrawlOptions {
+                resume_seen: vec!["https://example.com/".into()],
+                resume_frontier: vec![
+                    ("https://example.com/".into(), 0),
+                    ("https://example.com/about".into(), 1),
+                    ("https://example.com/pricing".into(), 1),
+                ],
+                ..CrawlOptions::default()
+            },
+            fetch,
+            |_| sitemap::FetchedBytes::default(),
+            None,
+            |_| {},
+        );
+        let urls: Vec<&str> = result.pages.iter().map(|p| p.url.as_str()).collect();
+        assert_eq!(urls.len(), 2);
+        assert!(urls.contains(&"https://example.com/about"));
+        assert!(urls.contains(&"https://example.com/pricing"));
+        let requested = requested.into_inner().unwrap();
+        assert!(
+            !requested.iter().any(|u| u == "https://example.com/"),
+            "already-seen homepage must not be re-fetched: {requested:?}"
         );
     }
 }

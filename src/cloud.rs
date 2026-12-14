@@ -690,6 +690,8 @@ fn review_kind_slug(kind: ReviewKind) -> &'static str {
         ReviewKind::ContentSame => "duplicate_content",
         ReviewKind::ContentSimilar => "similar_content",
         ReviewKind::MissingAlt => "missing_image_alt",
+        ReviewKind::MissingOpenGraph => "missing_open_graph",
+        ReviewKind::AiSearchBotsBlocked => "ai_search_bots_blocked",
     }
 }
 

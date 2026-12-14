@@ -141,6 +141,7 @@ pub(super) enum Unit {
     Pages,
     Files,
     Occurrences,
+    Bots,
 }
 
 impl Unit {
@@ -152,6 +153,8 @@ impl Unit {
             (Self::Files, false) => "files",
             (Self::Occurrences, true) => "occurrence",
             (Self::Occurrences, false) => "occurrences",
+            (Self::Bots, true) => "bot",
+            (Self::Bots, false) => "bots",
         }
     }
 }
@@ -180,6 +183,7 @@ pub(super) enum ReviewKind {
     SitemapFile,
     Noindex,
     Accessibility,
+    AiSearchBotsBlocked,
     CanonicalElsewhere,
     CanonicalReview,
     MissingTitle,
@@ -199,6 +203,7 @@ pub(super) enum ReviewKind {
     MetaTooLong,
     MetaTooShort,
     MissingAlt,
+    MissingOpenGraph,
     Redirect,
 }
 
@@ -216,6 +221,7 @@ impl ReviewKind {
             Self::SitemapFile => 85,
             Self::Noindex => 80,
             Self::Accessibility => 75,
+            Self::AiSearchBotsBlocked => 72,
             Self::CanonicalElsewhere => 70,
             Self::CanonicalReview => 68,
             Self::MissingTitle => 65,
@@ -235,6 +241,7 @@ impl ReviewKind {
             Self::MetaTooLong => 22,
             Self::MetaTooShort => 21,
             Self::MissingAlt => 20,
+            Self::MissingOpenGraph => 19,
             Self::Redirect => 18,
         }
     }
@@ -252,6 +259,7 @@ impl ReviewKind {
             | Self::Noindex
             | Self::Accessibility => Signal::Red,
             Self::SitemapFile
+            | Self::AiSearchBotsBlocked
             | Self::CanonicalElsewhere
             | Self::CanonicalReview
             | Self::MissingTitle
@@ -271,6 +279,7 @@ impl ReviewKind {
             | Self::MetaTooLong
             | Self::MetaTooShort
             | Self::MissingAlt
+            | Self::MissingOpenGraph
             | Self::Redirect => Signal::Amber,
         }
     }
@@ -428,6 +437,15 @@ impl ReviewKind {
                 "Add a short alt attribute describing each meaningful image.",
                 "Give purely decorative images an empty alt=\"\" so screen readers skip them.",
             ],
+            Self::MissingOpenGraph => &[
+                "Add <meta property=\"og:title\" content=\"...\">, <meta property=\"og:description\" content=\"...\">, and <meta property=\"og:image\" content=\"https://...\"> inside <head>.",
+                "Use an absolute HTTPS URL for og:image (1200×630 px renders cleanly across Slack, X, LinkedIn, and iMessage).",
+            ],
+            Self::AiSearchBotsBlocked => &[
+                "Open /robots.txt and review Disallow rules matching OAI-SearchBot, PerplexityBot, Claude-SearchBot, or User-agent: *.",
+                "Add explicit Allow: / rules for AI search bots if you want pages cited in live AI answers (you can still block training crawlers like GPTBot separately).",
+                "Re-crawl after updating robots.txt to confirm AI search bots can access key paths.",
+            ],
             Self::Redirect => &[
                 "Update internal links to point straight at the final URL.",
                 "Keep the redirect in place for visitors and links from other sites.",
@@ -445,6 +463,7 @@ impl ReviewKind {
                 | Self::FetchFailure
                 | Self::ClientError
                 | Self::SitemapFile
+                | Self::AiSearchBotsBlocked
                 | Self::ContentSame
                 | Self::ContentSimilar
                 | Self::LinkFinding
@@ -816,6 +835,7 @@ pub(super) fn build(
     let mut canonical_elsewhere = Tally::default();
     let mut canonical_review = Tally::default();
     let mut images = Tally::default();
+    let mut missing_og = Tally::default();
     let mut links = Tally::default();
     let mut auditable_count = 0_usize;
     let mut pages_with_images = 0_usize;
@@ -875,6 +895,12 @@ pub(super) fn build(
             if page.images_missing_alt > 0 {
                 images.add(page);
                 oc.images_missing_alt_total += page.images_missing_alt;
+            }
+            if page.og_title.is_empty()
+                || page.og_description.is_empty()
+                || page.og_image.is_empty()
+            {
+                missing_og.add(page);
             }
             if state.audit.has_broken_links(page) {
                 links.add(page);
@@ -1021,6 +1047,7 @@ pub(super) fn build(
         &canonical_elsewhere,
         &canonical_review,
         &images,
+        &missing_og,
         &links,
         content_partial,
         accessibility_enabled,
@@ -1045,6 +1072,7 @@ fn model_from(
     canonical_elsewhere: &Tally,
     canonical_review: &Tally,
     images: &Tally,
+    missing_og: &Tally,
     links: &Tally,
     content_partial: usize,
     accessibility_enabled: bool,
@@ -1412,6 +1440,42 @@ fn model_from(
         ReviewTarget::Meta,
         Some("Too short"),
     );
+    if let Some(robots_txt) = state.robots_txt.as_deref()
+        && !robots_txt.trim().is_empty()
+    {
+        let report = calmtoad::aeo::audit_robots_ai_bots(robots_txt, calmtoad::aeo::KEY_PATHS);
+        let blocked = report.blocked_search_bots();
+        let total_search = report
+            .results
+            .iter()
+            .filter(|r| r.category == calmtoad::aeo::BotCategory::Search)
+            .count();
+        if !blocked.is_empty() {
+            let robots_url = state
+                .run
+                .as_ref()
+                .and_then(|run| url::Url::parse(&run.seed).ok())
+                .map(|u| format!("{}/robots.txt", u.origin().ascii_serialization()))
+                .unwrap_or_else(|| "/robots.txt".to_string());
+            let mut item = candidate(
+                ReviewKind::AiSearchBotsBlocked,
+                format!(
+                    "robots.txt blocks {} AI search {}",
+                    blocked.len(),
+                    if blocked.len() == 1 { "bot" } else { "bots" }
+                ),
+                "Blocking AI search crawlers prevents engines like ChatGPT Search, Perplexity, and Claude Search from citing your pages.",
+                blocked.len(),
+                Some(total_search),
+                Unit::Bots,
+                Some(robots_url.clone()),
+                ReviewTarget::InternalFindings,
+                None,
+            );
+            item.urls = vec![robots_url];
+            review.push(item);
+        }
+    }
     push_field(
         &mut review,
         ReviewKind::MissingAlt,
@@ -1421,6 +1485,17 @@ fn model_from(
         images,
         oc.images_eligible,
         ReviewTarget::Images,
+        None,
+    );
+    push_field(
+        &mut review,
+        ReviewKind::MissingOpenGraph,
+        "page is missing Open Graph tags",
+        "pages are missing Open Graph tags",
+        "Social apps and messaging previews fall back to guessed text or blank thumbnails when og:title, og:description, or og:image are missing.",
+        missing_og,
+        auditable_eligible,
+        ReviewTarget::Meta,
         None,
     );
     push_field(
