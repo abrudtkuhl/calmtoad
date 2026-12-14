@@ -217,18 +217,24 @@ fn issues_list(k: &Kit, state: &State) -> El {
             list = list.child(issue_list_item(k, item, selected == Some(item.kind)));
         }
     }
-    list = list.child(browse_by_check(k, state));
     col()
         .w_frac(0.32)
         .min_w(ISSUES_LIST_MIN_WIDTH)
         .max_w(ISSUES_LIST_MAX_WIDTH)
         .h_full()
         .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(list)
-        .key("issues-list")
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list)
+                .key("issues-list"),
+        )
+        .child(browse_by_check(k, state))
 }
 
 /// Every per-check table, reachable even when it has no finding to link from.
@@ -237,7 +243,8 @@ fn browse_by_check(k: &Kit, state: &State) -> El {
         .w_full()
         .gap(6.0)
         .px(12.0)
-        .pt(18.0)
+        .py(10.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
         .child(micro(k, "Browse by check"))
         .child(check_table_links(k, state, "issues-table"))
         .key("issues-browse")
@@ -530,6 +537,7 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
     let open_label = match item.unit {
         overview::Unit::Pages => "Open in table",
         overview::Unit::Files => "Open sitemap files",
+        overview::Unit::Urls => "Open sitemap URLs",
         overview::Unit::Occurrences => "Open link evidence",
         overview::Unit::Bots => "Open pages",
     };
@@ -571,6 +579,9 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
                 overview::Unit::Files => {
                     "Open the sitemap files view to see each file and its error."
                 }
+                overview::Unit::Urls => {
+                    "Open the sitemap URLs view to inspect the listed URLs and their freshness."
+                }
                 overview::Unit::Occurrences => {
                     "Open link evidence to see each link occurrence and its destination."
                 }
@@ -608,6 +619,9 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
                 | ReviewKind::MissingAlt
                 | ReviewKind::MissingOpenGraph
                 | ReviewKind::AiSearchBotsBlocked
+                | ReviewKind::ThinRawHtmlForAi
+                | ReviewKind::SitemapLastmodHygiene
+                | ReviewKind::LlmsTxt
                 | ReviewKind::Accessibility
                 | ReviewKind::Structured
         );
@@ -729,6 +743,7 @@ fn affected_heading(item: &ReviewCandidate) -> String {
             "Affected {}",
             if item.affected == 1 { "file" } else { "files" }
         ),
+        overview::Unit::Urls => "Affected sitemaps".to_string(),
         overview::Unit::Occurrences => "Affected links".to_string(),
         overview::Unit::Bots => "Affected robots.txt".to_string(),
     }
@@ -758,6 +773,33 @@ pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Opt
             .map(|r| r.agent.as_str())
             .collect();
         return (!blocked.is_empty()).then(|| format!("Blocked: {}", blocked.join(", ")));
+    }
+    if kind == ReviewKind::SitemapLastmodHygiene {
+        let hygiene = calmtoad::aeo::audit_sitemap_lastmod(
+            state.sitemap.urls.iter().map(|u| u.lastmod.as_deref()),
+        );
+        return match hygiene {
+            calmtoad::aeo::LastmodHygiene::Healthy { .. } => None,
+            calmtoad::aeo::LastmodHygiene::MissingAll { total } => {
+                Some(format!("0 of {total} URLs have <lastmod>"))
+            }
+            calmtoad::aeo::LastmodHygiene::MostlyMissing {
+                with_lastmod,
+                total,
+            } => Some(format!("{with_lastmod} of {total} URLs have <lastmod>")),
+            calmtoad::aeo::LastmodHygiene::UniformDate { date, count, total } => {
+                Some(format!("{count} of {total} URLs stamped {date}"))
+            }
+        };
+    }
+    if kind == ReviewKind::LlmsTxt {
+        return match state.llms_txt.as_ref()? {
+            calmtoad::aeo::LlmsTxtStatus::Present { .. } => None,
+            calmtoad::aeo::LlmsTxtStatus::Missing => {
+                Some("Not found (404 or HTML fallback)".into())
+            }
+            calmtoad::aeo::LlmsTxtStatus::Error { status } => Some(format!("HTTP {status}")),
+        };
     }
     let page = state.pages.iter().find(|page| page.url == url)?;
     match kind {
@@ -850,7 +892,22 @@ pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Opt
             }
             (!missing.is_empty()).then(|| format!("Missing {}", missing.join(", ")))
         }
-        ReviewKind::AiSearchBotsBlocked => None,
+        ReviewKind::ThinRawHtmlForAi => Some(if page.js_app_shell {
+            format!(
+                "{} {} in HTML · JS app shell",
+                page.words,
+                if page.words == 1 { "word" } else { "words" }
+            )
+        } else {
+            format!(
+                "{} {} in HTML",
+                page.words,
+                if page.words == 1 { "word" } else { "words" }
+            )
+        }),
+        ReviewKind::AiSearchBotsBlocked
+        | ReviewKind::SitemapLastmodHygiene
+        | ReviewKind::LlmsTxt => None,
         ReviewKind::BrokenLinks => page.links.iter().find_map(|target| {
             let dest = state.pages.iter().find(|p| &p.url == target)?;
             (dest.status >= 400 || !dest.error.is_empty()).then(|| {

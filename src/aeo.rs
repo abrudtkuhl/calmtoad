@@ -324,6 +324,39 @@ where
     }
 }
 
+/// Availability of `/llms.txt` at the crawled origin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LlmsTxtStatus {
+    /// `/llms.txt` returned 200 with non-HTML text content.
+    Present { bytes: usize },
+    /// `/llms.txt` was not found (404/410) or returned an HTML fallback page.
+    Missing,
+    /// `/llms.txt` returned an error response (for example 5xx).
+    Error { status: u16 },
+}
+
+/// Classify a fetched `/llms.txt` response without mistaking an HTML SPA fallback for a real file.
+pub fn classify_llms_txt(status: u16, content_type: &str, body: &str) -> LlmsTxtStatus {
+    if status == 200 {
+        let trimmed = body.trim();
+        let is_html = content_type.to_ascii_lowercase().contains("html")
+            || trimmed.starts_with("<!")
+            || trimmed.starts_with("<html")
+            || trimmed.starts_with("<HTML");
+        if trimmed.is_empty() || is_html {
+            LlmsTxtStatus::Missing
+        } else {
+            LlmsTxtStatus::Present {
+                bytes: trimmed.len(),
+            }
+        }
+    } else if matches!(status, 404 | 410 | 301 | 302 | 307 | 308) {
+        LlmsTxtStatus::Missing
+    } else {
+        LlmsTxtStatus::Error { status }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,5 +451,33 @@ Allow: /
         assert!(!is_thin_raw_html_for_ai(200, "text/html", 250));
         assert!(!is_thin_raw_html_for_ai(404, "text/html", 5));
         assert!(!is_thin_raw_html_for_ai(200, "application/json", 5));
+    }
+
+    #[test]
+    fn llms_txt_classification_rejects_html_fallbacks_and_flags_errors() {
+        assert_eq!(
+            classify_llms_txt(200, "text/plain; charset=utf-8", "# Acme\n- /docs\n"),
+            LlmsTxtStatus::Present { bytes: 14 }
+        );
+        assert_eq!(
+            classify_llms_txt(
+                200,
+                "text/html; charset=utf-8",
+                "<!doctype html><html></html>"
+            ),
+            LlmsTxtStatus::Missing
+        );
+        assert_eq!(
+            classify_llms_txt(200, "text/plain", "   \n  "),
+            LlmsTxtStatus::Missing
+        );
+        assert_eq!(
+            classify_llms_txt(404, "text/plain", "not found"),
+            LlmsTxtStatus::Missing
+        );
+        assert_eq!(
+            classify_llms_txt(503, "text/plain", "unavailable"),
+            LlmsTxtStatus::Error { status: 503 }
+        );
     }
 }

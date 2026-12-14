@@ -514,6 +514,7 @@ static DETAILS_PANEL: Icon = Icon {
 enum CrawlEvent {
     Page(Box<Page>),
     RobotsTxt(String),
+    LlmsTxt(calmtoad::aeo::LlmsTxtStatus),
     SitemapFile(SitemapFile),
     SitemapUrl(SitemapUrl),
     SitemapPartial(String),
@@ -1960,6 +1961,7 @@ struct State {
     previous_run_summary: Option<SessionCrawlSnapshot>,
     /// Retained raw `robots.txt` for the active crawl's origin, used for AI-bot AEO checks.
     robots_txt: Option<String>,
+    llms_txt: Option<calmtoad::aeo::LlmsTxtStatus>,
     /// True when the active crawl job is resuming a page-capped run rather than starting fresh.
     crawl_resuming: bool,
     sitemap: SitemapReport,
@@ -2186,6 +2188,7 @@ fn init() -> State {
         command_bar_expanded: true,
         previous_run_summary: None,
         robots_txt: None,
+        llms_txt: None,
         crawl_resuming: false,
         sitemap: SitemapReport::default(),
         sitemap_view: SitemapView::Urls,
@@ -3168,6 +3171,9 @@ fn mcp_finding_key(kind: overview::ReviewKind) -> &'static str {
         MissingAlt => "missing_alt",
         MissingOpenGraph => "missing_open_graph",
         AiSearchBotsBlocked => "ai_search_bots_blocked",
+        ThinRawHtmlForAi => "thin_raw_html_for_ai",
+        SitemapLastmodHygiene => "sitemap_lastmod_hygiene",
+        LlmsTxt => "llms_txt",
         Redirect => "redirect",
     }
 }
@@ -3178,7 +3184,7 @@ fn mcp_finding_category(kind: overview::ReviewKind) -> FindingCategory {
         HomepageError | ServerError | FetchFailure | ClientError | Redirect => {
             FindingCategory::Response
         }
-        Noindex | AiSearchBotsBlocked => FindingCategory::Indexing,
+        Noindex | AiSearchBotsBlocked | LlmsTxt => FindingCategory::Indexing,
         CanonicalElsewhere | CanonicalReview => FindingCategory::Canonicals,
         MissingTitle | DuplicateTitle | TitleTooLong | TitleTooShort => FindingCategory::Titles,
         MissingMeta | DuplicateMeta | MetaTooLong | MetaTooShort | MissingOpenGraph => {
@@ -3187,10 +3193,10 @@ fn mcp_finding_category(kind: overview::ReviewKind) -> FindingCategory {
         MissingH1 | MultipleH1 | DuplicateH1 => FindingCategory::H1,
         MissingAlt => FindingCategory::Images,
         BrokenLinks | LinkFinding => FindingCategory::Links,
-        SitemapFile => FindingCategory::Sitemaps,
+        SitemapFile | SitemapLastmodHygiene => FindingCategory::Sitemaps,
         Accessibility => FindingCategory::Accessibility,
         Structured => FindingCategory::StructuredData,
-        ContentSame | ContentSimilar => FindingCategory::Content,
+        ContentSame | ContentSimilar | ThinRawHtmlForAi => FindingCategory::Content,
     }
 }
 
@@ -4023,6 +4029,11 @@ fn poll_crawl(state: &mut State) -> bool {
                 state.counts_dirty = true;
                 changed = true;
             }
+            Ok(CrawlEvent::LlmsTxt(status)) => {
+                state.llms_txt = Some(status);
+                state.counts_dirty = true;
+                changed = true;
+            }
             Ok(CrawlEvent::SitemapFile(file)) => {
                 state.sitemap.insert_file(file);
                 sitemap_changed = true;
@@ -4601,6 +4612,7 @@ fn start_crawl(state: &mut State) {
     state.overview_optional_open = false;
     state.export_menu_open = false;
     state.robots_txt = None;
+    state.llms_txt = None;
     state.crawl_resuming = false;
     state.sitemap = SitemapReport::default();
     state.list_coverage.clear();
@@ -4665,6 +4677,7 @@ fn start_crawl(state: &mut State) {
             let event = match event {
                 crawl::CrawlEvent::Page(page) => CrawlEvent::Page(page),
                 crawl::CrawlEvent::RobotsTxt(raw) => CrawlEvent::RobotsTxt(raw),
+                crawl::CrawlEvent::LlmsTxt(status) => CrawlEvent::LlmsTxt(status),
                 crawl::CrawlEvent::SitemapFile(file) => CrawlEvent::SitemapFile(file),
                 crawl::CrawlEvent::SitemapUrl(url) => CrawlEvent::SitemapUrl(url),
                 crawl::CrawlEvent::SitemapPartial(reason) => CrawlEvent::SitemapPartial(reason),
@@ -11462,6 +11475,7 @@ fn resume_crawl(state: &mut State, next_limit: usize) -> bool {
             let event = match event {
                 crawl::CrawlEvent::Page(page) => CrawlEvent::Page(page),
                 crawl::CrawlEvent::RobotsTxt(raw) => CrawlEvent::RobotsTxt(raw),
+                crawl::CrawlEvent::LlmsTxt(status) => CrawlEvent::LlmsTxt(status),
                 crawl::CrawlEvent::SitemapFile(file) => CrawlEvent::SitemapFile(file),
                 crawl::CrawlEvent::SitemapUrl(url) => CrawlEvent::SitemapUrl(url),
                 crawl::CrawlEvent::SitemapPartial(reason) => CrawlEvent::SitemapPartial(reason),
@@ -16044,6 +16058,9 @@ fn export_headers(tab: Tab) -> &'static [&'static str] {
             "WORDS",
             "REASONS",
             "EVIDENCE",
+            "OG TITLE",
+            "OG DESCRIPTION",
+            "OG IMAGE",
         ],
         Tab::Titles => &["ADDRESS", "TITLE", "LENGTH", "ISSUE"],
         Tab::Meta => &["ADDRESS", "META DESCRIPTION", "LENGTH", "ISSUE"],
@@ -16174,6 +16191,21 @@ fn export_row(tab: Tab, page: &Page, audit: &Audit) -> Vec<String> {
                 reasons
             });
             row.push(page.indexability.evidence_text());
+            row.push(if auditable(page) {
+                dash(&page.og_title)
+            } else {
+                "—".into()
+            });
+            row.push(if auditable(page) {
+                dash(&page.og_description)
+            } else {
+                "—".into()
+            });
+            row.push(if auditable(page) {
+                dash(&page.og_image)
+            } else {
+                "—".into()
+            });
         }
         Tab::Titles => {
             row.push(dash(&page.title));
@@ -20400,6 +20432,22 @@ fn page_fields(k: &Kit, state: &State, page: &Page) -> El {
     fields = fields
         .child(detail_field_copy(
             k,
+            "Open Graph title",
+            if known { &page.og_title } else { "" },
+        ))
+        .child(detail_field_copy(
+            k,
+            "Open Graph description",
+            if known { &page.og_description } else { "" },
+        ))
+        .child(detail_field_copy(
+            k,
+            "Open Graph image",
+            if known { &page.og_image } else { "" },
+        ));
+    fields = fields
+        .child(detail_field_copy(
+            k,
             "HTTP status",
             &if page.status == 0 {
                 "—".to_string()
@@ -22078,10 +22126,11 @@ fn overview_scene_sitemap(pages: &[Page], not_reached: usize) -> SitemapReport {
         urls: pages.len() + not_reached,
         ..SitemapFile::default()
     });
-    for page in pages {
+    for (i, page) in pages.iter().enumerate() {
         report.insert_url(SitemapUrl {
             url: page.url.clone(),
             sources: vec!["https://example.com/sitemap.xml".into()],
+            lastmod: Some(format!("2026-11-{:02}", (i % 28) + 1)),
             state: UrlState::Checked,
             status: page.status,
             content_type: page.content_type.clone(),
@@ -26134,6 +26183,9 @@ mod tests {
                 "WORDS",
                 "REASONS",
                 "EVIDENCE",
+                "OG TITLE",
+                "OG DESCRIPTION",
+                "OG IMAGE",
             ]
         );
         let wholesale = state
@@ -31077,5 +31129,59 @@ mod tests {
         click_key(&mut rt, "issue-url-copy-0");
         let copied = clipboard.text().expect("URL copied").to_string();
         assert!(copied.starts_with("https://example.com/"));
+    }
+
+    #[test]
+    fn aeo_issues_surface_thin_html_lastmod_hygiene_llms_txt_and_og_csv() {
+        let mut state = init();
+        load_sample(&mut state);
+        if let Some(first) = state.pages.first_mut() {
+            first.words = 12;
+            first.js_app_shell = true;
+            first.og_title = "Calm Toad Guide".into();
+            first.og_description = "Fast local SEO crawler".into();
+            first.og_image = "https://example.com/og.png".into();
+        }
+        state.llms_txt = Some(calmtoad::aeo::LlmsTxtStatus::Missing);
+        state.counts_dirty = true;
+        let _ = refresh_counts(&mut state, true);
+
+        let review = &state.overview_model.review;
+        let thin = review
+            .iter()
+            .find(|item| item.kind == overview::ReviewKind::ThinRawHtmlForAi)
+            .expect("thin raw HTML issue");
+        let thin_ev = issues::inline_evidence(
+            &state,
+            overview::ReviewKind::ThinRawHtmlForAi,
+            &thin.urls[0],
+        )
+        .expect("thin HTML evidence");
+        assert!(thin_ev.contains("words in HTML"));
+
+        let lastmod = review
+            .iter()
+            .find(|item| item.kind == overview::ReviewKind::SitemapLastmodHygiene)
+            .expect("sitemap lastmod hygiene issue");
+        let lastmod_ev = issues::inline_evidence(
+            &state,
+            overview::ReviewKind::SitemapLastmodHygiene,
+            &lastmod.urls[0],
+        )
+        .expect("lastmod evidence");
+        assert!(lastmod_ev.contains("<lastmod>"));
+
+        let llms = review
+            .iter()
+            .find(|item| item.kind == overview::ReviewKind::LlmsTxt)
+            .expect("missing llms.txt issue");
+        let llms_ev = issues::inline_evidence(&state, overview::ReviewKind::LlmsTxt, &llms.urls[0])
+            .expect("llms.txt evidence");
+        assert!(llms_ev.contains("Not found"));
+
+        let row = export_row(Tab::Internal, &state.pages[0], &state.audit);
+        assert_eq!(row[7], "Calm Toad Guide");
+        assert_eq!(row[8], "Fast local SEO crawler");
+        assert_eq!(row[9], "https://example.com/og.png");
     }
 }

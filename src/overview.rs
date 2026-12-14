@@ -140,6 +140,7 @@ impl OverviewGroup {
 pub(super) enum Unit {
     Pages,
     Files,
+    Urls,
     Occurrences,
     Bots,
 }
@@ -151,6 +152,8 @@ impl Unit {
             (Self::Pages, false) => "pages",
             (Self::Files, true) => "file",
             (Self::Files, false) => "files",
+            (Self::Urls, true) => "URL",
+            (Self::Urls, false) => "URLs",
             (Self::Occurrences, true) => "occurrence",
             (Self::Occurrences, false) => "occurrences",
             (Self::Bots, true) => "bot",
@@ -191,6 +194,7 @@ pub(super) enum ReviewKind {
     MissingMeta,
     DuplicateMeta,
     BrokenLinks,
+    ThinRawHtmlForAi,
     MissingH1,
     MultipleH1,
     DuplicateH1,
@@ -198,8 +202,10 @@ pub(super) enum ReviewKind {
     ContentSame,
     ContentSimilar,
     LinkFinding,
+    SitemapLastmodHygiene,
     TitleTooLong,
     TitleTooShort,
+    LlmsTxt,
     MetaTooLong,
     MetaTooShort,
     MissingAlt,
@@ -229,6 +235,7 @@ impl ReviewKind {
             Self::MissingMeta => 55,
             Self::DuplicateMeta => 50,
             Self::BrokenLinks => 45,
+            Self::ThinRawHtmlForAi => 43,
             Self::MissingH1 => 42,
             Self::MultipleH1 => 40,
             Self::DuplicateH1 => 38,
@@ -236,8 +243,10 @@ impl ReviewKind {
             Self::ContentSame => 33,
             Self::ContentSimilar => 32,
             Self::LinkFinding => 30,
+            Self::SitemapLastmodHygiene => 28,
             Self::TitleTooLong => 25,
             Self::TitleTooShort => 24,
+            Self::LlmsTxt => 23,
             Self::MetaTooLong => 22,
             Self::MetaTooShort => 21,
             Self::MissingAlt => 20,
@@ -267,6 +276,7 @@ impl ReviewKind {
             | Self::MissingMeta
             | Self::DuplicateMeta
             | Self::BrokenLinks
+            | Self::ThinRawHtmlForAi
             | Self::MissingH1
             | Self::MultipleH1
             | Self::DuplicateH1
@@ -274,8 +284,10 @@ impl ReviewKind {
             | Self::ContentSame
             | Self::ContentSimilar
             | Self::LinkFinding
+            | Self::SitemapLastmodHygiene
             | Self::TitleTooLong
             | Self::TitleTooShort
+            | Self::LlmsTxt
             | Self::MetaTooLong
             | Self::MetaTooShort
             | Self::MissingAlt
@@ -446,6 +458,18 @@ impl ReviewKind {
                 "Add explicit Allow: / rules for AI search bots if you want pages cited in live AI answers (you can still block training crawlers like GPTBot separately).",
                 "Re-crawl after updating robots.txt to confirm AI search bots can access key paths.",
             ],
+            Self::ThinRawHtmlForAi => &[
+                "Render primary page copy on the server (SSR or static generation) so the initial HTML contains full readable text.",
+                "Verify with Fast mode or curl that key headings and paragraphs appear without executing JavaScript.",
+            ],
+            Self::SitemapLastmodHygiene => &[
+                "Populate <lastmod> on each <url> entry with the page's real content modification date in ISO 8601 format (YYYY-MM-DD).",
+                "Avoid stamping every URL with the build or deploy timestamp — omit <lastmod> when a page's true modified date is unknown.",
+            ],
+            Self::LlmsTxt => &[
+                "Publish a concise Markdown file at /llms.txt linking to your key documentation, pricing, and product overview pages.",
+                "Serve /llms.txt with text/plain or text/markdown and HTTP 200 rather than an HTML SPA fallback page.",
+            ],
             Self::Redirect => &[
                 "Update internal links to point straight at the final URL.",
                 "Keep the redirect in place for visitors and links from other sites.",
@@ -464,6 +488,8 @@ impl ReviewKind {
                 | Self::ClientError
                 | Self::SitemapFile
                 | Self::AiSearchBotsBlocked
+                | Self::SitemapLastmodHygiene
+                | Self::LlmsTxt
                 | Self::ContentSame
                 | Self::ContentSimilar
                 | Self::LinkFinding
@@ -836,6 +862,7 @@ pub(super) fn build(
     let mut canonical_review = Tally::default();
     let mut images = Tally::default();
     let mut missing_og = Tally::default();
+    let mut thin_raw_html = Tally::default();
     let mut links = Tally::default();
     let mut auditable_count = 0_usize;
     let mut pages_with_images = 0_usize;
@@ -901,6 +928,9 @@ pub(super) fn build(
                 || page.og_image.is_empty()
             {
                 missing_og.add(page);
+            }
+            if calmtoad::aeo::is_thin_raw_html_for_ai(page.status, &page.content_type, page.words) {
+                thin_raw_html.add(page);
             }
             if state.audit.has_broken_links(page) {
                 links.add(page);
@@ -1048,6 +1078,7 @@ pub(super) fn build(
         &canonical_review,
         &images,
         &missing_og,
+        &thin_raw_html,
         &links,
         content_partial,
         accessibility_enabled,
@@ -1073,6 +1104,7 @@ fn model_from(
     canonical_review: &Tally,
     images: &Tally,
     missing_og: &Tally,
+    thin_raw_html: &Tally,
     links: &Tally,
     content_partial: usize,
     accessibility_enabled: bool,
@@ -1473,6 +1505,114 @@ fn model_from(
                 None,
             );
             item.urls = vec![robots_url];
+            review.push(item);
+        }
+    }
+    push_field(
+        &mut review,
+        ReviewKind::ThinRawHtmlForAi,
+        "page has thin HTML for AI crawlers",
+        "pages have thin HTML for AI crawlers",
+        "Non-JavaScript AI crawlers see fewer than 40 readable words in the HTML response, so they may skip or misread the page.",
+        thin_raw_html,
+        auditable_eligible,
+        ReviewTarget::InternalFindings,
+        None,
+    );
+    if !state.sitemap.urls.is_empty() {
+        let hygiene = calmtoad::aeo::audit_sitemap_lastmod(
+            state.sitemap.urls.iter().map(|u| u.lastmod.as_deref()),
+        );
+        let sitemap_urls: Vec<String> = state
+            .sitemap
+            .files
+            .iter()
+            .filter(|f| f.kind == calmtoad::sitemap::SitemapKind::Urlset)
+            .map(|f| f.url.clone())
+            .collect();
+        let fallback_url = sitemap_urls
+            .first()
+            .cloned()
+            .or_else(|| state.sitemap.files.first().map(|f| f.url.clone()));
+        let mut urls = if !sitemap_urls.is_empty() {
+            sitemap_urls
+        } else {
+            fallback_url.iter().cloned().collect()
+        };
+        if urls.is_empty() {
+            urls.push("/sitemap.xml".to_string());
+        }
+        let finding = match hygiene {
+            calmtoad::aeo::LastmodHygiene::Healthy { .. } => None,
+            calmtoad::aeo::LastmodHygiene::MissingAll { total } => Some((
+                "Sitemap entries are missing <lastmod> dates".to_string(),
+                "Search and AI crawlers use <lastmod> to prioritize re-crawling updated pages instead of guessing freshness.",
+                total,
+                total,
+            )),
+            calmtoad::aeo::LastmodHygiene::MostlyMissing {
+                with_lastmod,
+                total,
+            } => Some((
+                "Most sitemap entries are missing <lastmod> dates".to_string(),
+                "Fewer than half of sitemap URLs declare a <lastmod> date, weakening freshness signals for search and AI crawlers.",
+                total.saturating_sub(with_lastmod),
+                total,
+            )),
+            calmtoad::aeo::LastmodHygiene::UniformDate { date, count, total } => Some((
+                format!("Sitemap <lastmod> repeats {date} on most URLs"),
+                "Stamping almost every sitemap URL with the same build date looks like fake freshness and causes crawlers to ignore <lastmod>.",
+                count,
+                total,
+            )),
+        };
+        if let Some((title, reason, affected, total)) = finding {
+            let mut item = candidate(
+                ReviewKind::SitemapLastmodHygiene,
+                title,
+                reason,
+                affected,
+                Some(total),
+                Unit::Urls,
+                urls.first().cloned(),
+                ReviewTarget::SitemapUrlsAll,
+                None,
+            );
+            item.urls = urls;
+            review.push(item);
+        }
+    }
+    if let Some(llms_status) = state.llms_txt.as_ref() {
+        let llms_url = state
+            .run
+            .as_ref()
+            .and_then(|run| url::Url::parse(&run.seed).ok())
+            .map(|u| format!("{}/llms.txt", u.origin().ascii_serialization()))
+            .unwrap_or_else(|| "/llms.txt".to_string());
+        let finding = match llms_status {
+            calmtoad::aeo::LlmsTxtStatus::Present { .. } => None,
+            calmtoad::aeo::LlmsTxtStatus::Missing => Some((
+                "No /llms.txt file found".to_string(),
+                "Adding a plain-text /llms.txt index helps AI assistants and agents locate your most important docs and pages.",
+            )),
+            calmtoad::aeo::LlmsTxtStatus::Error { status } => Some((
+                format!("/llms.txt returned HTTP {status}"),
+                "AI tools probing /llms.txt receive an error response instead of a clean guide or 404.",
+            )),
+        };
+        if let Some((title, reason)) = finding {
+            let mut item = candidate(
+                ReviewKind::LlmsTxt,
+                title,
+                reason,
+                1,
+                None,
+                Unit::Files,
+                Some(llms_url.clone()),
+                ReviewTarget::InternalFindings,
+                None,
+            );
+            item.urls = vec![llms_url];
             review.push(item);
         }
     }

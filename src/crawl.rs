@@ -258,6 +258,8 @@ pub enum CrawlEvent {
     Page(Box<Page>),
     /// Raw `robots.txt` text fetched for the seed origin, used for AI-bot access audits.
     RobotsTxt(String),
+    /// `/llms.txt` availability check at the seed origin.
+    LlmsTxt(crate::aeo::LlmsTxtStatus),
     SitemapFile(sitemap::SitemapFile),
     SitemapUrl(sitemap::SitemapUrl),
     SitemapPartial(String),
@@ -289,6 +291,8 @@ pub struct CrawlResult {
     pub list: Vec<ListCheck>,
     /// Raw `robots.txt` text fetched for the seed origin, if present.
     pub robots_txt: Option<String>,
+    /// `/llms.txt` availability at the seed origin, if probed.
+    pub llms_txt: Option<crate::aeo::LlmsTxtStatus>,
 }
 
 /// How a crawl ended.
@@ -1308,6 +1312,7 @@ fn crawl_site_with_mode(
                                 })
                                 .unwrap_or_default(),
                             robots_txt: None,
+                            llms_txt: None,
                         };
                     }
                     return CrawlResult {
@@ -1321,6 +1326,7 @@ fn crawl_site_with_mode(
                             .map(|seeds| list_unchecked(seeds, "Browser could not start"))
                             .unwrap_or_default(),
                         robots_txt: None,
+                        llms_txt: None,
                     };
                 }
             }
@@ -1353,7 +1359,22 @@ fn crawl_site_with_mode(
             }
         }
     };
-    let result = crawl_engine(
+    let llms_txt = if list_seeds.is_none()
+        && options.resume_frontier.is_empty()
+        && !cancel.load(Ordering::Relaxed)
+        && let Ok(norm) = normalize_seed(seed)
+        && let Ok(parsed_seed) = Url::parse(&norm)
+    {
+        let origin = parsed_seed.origin().ascii_serialization();
+        let fetched = fetch(agent(), &format!("{origin}/llms.txt"));
+        let status =
+            crate::aeo::classify_llms_txt(fetched.status, &fetched.content_type, &fetched.body);
+        on_event(CrawlEvent::LlmsTxt(status.clone()));
+        Some(status)
+    } else {
+        None
+    };
+    let mut result = crawl_engine(
         seed,
         limits,
         |url| fetch(agent(), url),
@@ -1366,6 +1387,7 @@ fn crawl_site_with_mode(
         list_seeds,
         on_event,
     );
+    result.llms_txt = llms_txt;
     drop(browser);
     result
 }
@@ -3365,6 +3387,7 @@ fn crawl_engine(
         link_evidence_limited,
         list,
         robots_txt,
+        llms_txt: None,
     }
 }
 

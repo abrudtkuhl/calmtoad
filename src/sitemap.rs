@@ -174,6 +174,8 @@ pub struct SitemapUrl {
     pub url: String,
     /// Every sitemap file that listed this URL, in discovery order.
     pub sources: Vec<String>,
+    /// `<lastmod>` value from the sitemap entry, if present.
+    pub lastmod: Option<String>,
     pub state: UrlState,
     pub status: u16,
     pub issue: String,
@@ -233,6 +235,9 @@ impl SitemapReport {
                 if !existing.sources.iter().any(|seen| seen == &source) {
                     existing.sources.push(source);
                 }
+            }
+            if existing.lastmod.is_none() && entry.lastmod.is_some() {
+                existing.lastmod = entry.lastmod;
             }
             // Never replace checked evidence with a pending duplicate. A terminal state
             // from a later file is recorded only when nothing has been checked yet.
@@ -368,6 +373,8 @@ pub struct ParsedSitemap {
     pub kind: SitemapKind,
     /// `loc` text values, in document order. Validation happens during discovery.
     pub locs: Vec<String>,
+    /// Optional `<lastmod>` values aligned 1:1 with `locs`.
+    pub lastmods: Vec<Option<String>>,
     /// `url` or `sitemap` entries, including entries without a usable loc.
     pub entries: usize,
     /// A visible parse diagnostic. Some valid locations may still have been collected.
@@ -389,8 +396,12 @@ pub fn parse_document(bytes: &[u8], cancel: &AtomicBool) -> ParsedSitemap {
     let mut root: Option<SitemapKind> = None;
     let mut entry_depth: Option<usize> = None;
     let mut loc_depth: Option<usize> = None;
+    let mut lastmod_depth: Option<usize> = None;
+    let mut current_loc: Option<String> = None;
+    let mut current_lastmod: Option<String> = None;
     let mut text = String::new();
     let mut locs: Vec<String> = Vec::new();
+    let mut lastmods: Vec<Option<String>> = Vec::new();
     let mut entries: usize = 0;
     let mut error: Option<String> = None;
     let mut events: usize = 0;
@@ -457,12 +468,21 @@ pub fn parse_document(bytes: &[u8], cancel: &AtomicBool) -> ParsedSitemap {
                             break;
                         }
                         entry_depth = Some(depth);
+                        current_loc = None;
+                        current_lastmod = None;
                     }
                     Some(_)
                         if name == b"loc"
                             && entry_depth.is_some_and(|entry| depth == entry + 1) =>
                     {
                         loc_depth = Some(depth);
+                        text.clear();
+                    }
+                    Some(_)
+                        if name == b"lastmod"
+                            && entry_depth.is_some_and(|entry| depth == entry + 1) =>
+                    {
+                        lastmod_depth = Some(depth);
                         text.clear();
                     }
                     _ => {}
@@ -525,18 +545,34 @@ pub fn parse_document(bytes: &[u8], cancel: &AtomicBool) -> ParsedSitemap {
                 }
                 if loc_depth == Some(depth) {
                     let loc = text.trim().to_string();
-                    if !loc.is_empty() {
-                        locs.push(loc);
+                    if !loc.is_empty() && current_loc.is_none() {
+                        current_loc = Some(loc);
                     }
                     text.clear();
                     loc_depth = None;
                 }
+                if lastmod_depth == Some(depth) {
+                    let lm = text.trim().to_string();
+                    if !lm.is_empty() && current_lastmod.is_none() {
+                        current_lastmod = Some(lm);
+                    }
+                    text.clear();
+                    lastmod_depth = None;
+                }
                 if entry_depth == Some(depth) {
+                    if let Some(loc) = current_loc.take() {
+                        locs.push(loc);
+                        lastmods.push(current_lastmod.take());
+                    } else {
+                        current_lastmod = None;
+                    }
                     entry_depth = None;
                 }
             }
             Event::Text(value) => {
-                if loc_depth.is_some_and(|loc| depth == loc + 1) {
+                if loc_depth.is_some_and(|loc| depth == loc + 1)
+                    || lastmod_depth.is_some_and(|lm| depth == lm + 1)
+                {
                     match value.xml10_content() {
                         Ok(content) => text.push_str(&content),
                         Err(cause) => {
@@ -547,7 +583,9 @@ pub fn parse_document(bytes: &[u8], cancel: &AtomicBool) -> ParsedSitemap {
                 }
             }
             Event::CData(value) => {
-                if loc_depth.is_some_and(|loc| depth == loc + 1) {
+                if loc_depth.is_some_and(|loc| depth == loc + 1)
+                    || lastmod_depth.is_some_and(|lm| depth == lm + 1)
+                {
                     match value.xml10_content() {
                         Ok(content) => text.push_str(&content),
                         Err(cause) => {
@@ -558,7 +596,9 @@ pub fn parse_document(bytes: &[u8], cancel: &AtomicBool) -> ParsedSitemap {
                 }
             }
             Event::GeneralRef(reference) => {
-                if loc_depth.is_some_and(|loc| depth == loc + 1) {
+                if loc_depth.is_some_and(|loc| depth == loc + 1)
+                    || lastmod_depth.is_some_and(|lm| depth == lm + 1)
+                {
                     let raw = reference
                         .decode()
                         .map(|value| value.into_owned())
@@ -598,6 +638,7 @@ pub fn parse_document(bytes: &[u8], cancel: &AtomicBool) -> ParsedSitemap {
     ParsedSitemap {
         kind: root.unwrap_or(SitemapKind::Unknown),
         locs,
+        lastmods,
         entries,
         error,
     }
@@ -905,7 +946,14 @@ pub fn discover(
 
         match parsed.kind {
             SitemapKind::Urlset => {
-                for loc in parsed.locs.into_iter().take(locations_to_process) {
+                let lastmods = parsed.lastmods;
+                for (idx, loc) in parsed
+                    .locs
+                    .into_iter()
+                    .take(locations_to_process)
+                    .enumerate()
+                {
+                    let lastmod = lastmods.get(idx).cloned().flatten();
                     match Url::parse(loc.trim()) {
                         Ok(url) if matches!(url.scheme(), "http" | "https") => {
                             file.urls += 1;
@@ -924,6 +972,7 @@ pub fn discover(
                             sink.url(SitemapUrl {
                                 url: key,
                                 sources: vec![document_url.clone()],
+                                lastmod,
                                 state,
                                 issue,
                                 ..SitemapUrl::default()
@@ -932,6 +981,7 @@ pub fn discover(
                         _ => sink.url(SitemapUrl {
                             url: loc.trim().to_string(),
                             sources: vec![document_url.clone()],
+                            lastmod,
                             state: UrlState::Skipped,
                             issue: "Invalid URL".to_string(),
                             ..SitemapUrl::default()
@@ -1438,6 +1488,34 @@ mod tests {
             ]
         );
         assert!(parsed.error.is_none());
+    }
+
+    #[test]
+    fn parses_lastmod_aligned_with_locs_and_ignores_missing_values() {
+        let xml = format!(
+            "{URLSET_HEAD}
+  <url><loc>https://example.com/a</loc><lastmod>2026-12-01</lastmod></url>
+  <url><loc>https://example.com/b</loc></url>
+  <url><lastmod>2026-12-05T10:00:00Z</lastmod><loc>https://example.com/c</loc></url>
+</urlset>"
+        );
+        let parsed = parse_document(xml.as_bytes(), &AtomicBool::new(false));
+        assert_eq!(
+            parsed.locs,
+            vec![
+                "https://example.com/a".to_string(),
+                "https://example.com/b".to_string(),
+                "https://example.com/c".to_string(),
+            ]
+        );
+        assert_eq!(
+            parsed.lastmods,
+            vec![
+                Some("2026-12-01".to_string()),
+                None,
+                Some("2026-12-05T10:00:00Z".to_string()),
+            ]
+        );
     }
 
     #[test]

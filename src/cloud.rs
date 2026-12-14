@@ -692,6 +692,9 @@ fn review_kind_slug(kind: ReviewKind) -> &'static str {
         ReviewKind::MissingAlt => "missing_image_alt",
         ReviewKind::MissingOpenGraph => "missing_open_graph",
         ReviewKind::AiSearchBotsBlocked => "ai_search_bots_blocked",
+        ReviewKind::ThinRawHtmlForAi => "thin_raw_html_for_ai",
+        ReviewKind::SitemapLastmodHygiene => "sitemap_lastmod_hygiene",
+        ReviewKind::LlmsTxt => "llms_txt",
     }
 }
 
