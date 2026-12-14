@@ -1874,6 +1874,7 @@ struct State {
     cloud_upload_key: TextEdit,
     cloud_upload_error: Option<String>,
     cloud_upload_job: Option<cloud::CloudUploadJob>,
+    cloud_recheck_job: Option<cloud::CloudRecheckJob>,
     /// The next run audits an explicit URL list instead of discovering links.
     list_mode: bool,
     /// The next run validates a redirect map instead of crawling or auditing a list.
@@ -2104,6 +2105,7 @@ fn init() -> State {
         cloud_upload_key: TextEdit::new(""),
         cloud_upload_error: None,
         cloud_upload_job: None,
+        cloud_recheck_job: None,
         list_mode: false,
         redirect_mode: false,
         redirect_input: TextEdit::new(""),
@@ -2271,7 +2273,7 @@ fn init() -> State {
 
 fn setup(state: &mut State, waker: Waker) {
     state.waker = Some(waker);
-    update::install::cleanup_stale();
+    std::thread::spawn(update::install::cleanup_stale);
     if state.settings.desktop_mcp_enabled {
         start_desktop_mcp(state);
     }
@@ -2460,9 +2462,9 @@ fn accessibility_rules_active(state: &State) -> bool {
 fn poll(state: &mut State, _t: f64, tx: &mut Tx) -> bool {
     if !state.update_confirmed {
         // The window has laid out a frame. Now the new copy is known to start, so the
-        // previous version can be removed.
+        // previous version can be removed without blocking the UI thread.
         state.update_confirmed = true;
-        update::install::confirm_pending();
+        std::thread::spawn(update::install::confirm_pending);
     }
     let browser_changed = poll_browser(state);
     let update_changed = poll_updates(state, tx);
@@ -4142,7 +4144,9 @@ fn poll_crawl(state: &mut State) -> bool {
     if did_finish {
         state.crawl_more = false;
     }
-    changed || sitemap_changed || did_finish || counts_changed || state.counts_deferred
+    // `counts_deferred` schedules a timed wake via `deferred_counts_wait`; returning
+    // `true` here with no new events would force a full view commit on every scroll frame.
+    changed || sitemap_changed || did_finish || counts_changed
 }
 
 fn start_check(state: &mut State, manual: bool) {
@@ -11964,12 +11968,7 @@ fn overview_actions(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
             rune_kit::MenuItem::new("Upload to Calm Toad Cloud…")
                 .description("Send a v2 snapshot to track fixes and verify rechecks")
                 .disabled(state.phase.active() || !has_pages)
-                .on_select(|state: &mut State| {
-                    state.export_menu_open = false;
-                    state.inventory_scope_open = false;
-                    state.cloud_upload_open = true;
-                    state.cloud_upload_error = None;
-                }),
+                .on_select(cloud::open_cloud_bar),
         )
         .build(k, layer);
     let issue_count = state.overview_model.review.len();
@@ -23263,6 +23262,7 @@ fn main() {
     if let Some(code) = update::install::apply_from_env() {
         std::process::exit(code);
     }
+    #[cfg(not(target_os = "macos"))]
     if let Err(error) = rune::set_app_icon(include_bytes!("../assets/toad-app-icon.png").to_vec()) {
         eprintln!("Could not set Calm Toad app icon: {error}");
     }
@@ -23403,6 +23403,14 @@ fn main() {
     .menu_item(MenuItem::new("Calm Toad on GitHub", open_calmtoad_github).menu("Help"))
     .menu_item(MenuItem::separator().menu("Help"))
     .menu_item(MenuItem::new("Check for Updates…", check_for_updates_menu).menu("Help"))
+    .on_ready(|_| {
+        #[cfg(target_os = "macos")]
+        if let Err(error) =
+            rune::set_app_icon(include_bytes!("../assets/toad-app-icon.png").to_vec())
+        {
+            eprintln!("Could not set Calm Toad app icon: {error}");
+        }
+    })
     .on_close(app_close)
     .run();
     // `Tx::quit` closes without running `on_close`; this is the final ownership sweep.
@@ -27317,6 +27325,11 @@ mod tests {
         );
         let wait = deferred_counts_wait(&state).expect("a deferred wake time");
         assert!(wait <= Duration::from_millis(100));
+        assert!(
+            !poll_crawl(&mut state),
+            "an idle poll during the throttle window must not commit the view"
+        );
+        assert!(state.counts_deferred);
 
         std::thread::sleep(Duration::from_millis(105));
         let changed = poll_crawl(&mut state);

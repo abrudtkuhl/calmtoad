@@ -4,6 +4,8 @@
 //! project-scoped `Bearer` upload key). Sensitive query parameters and credentials are stripped
 //! before serialization so uploads never leak secrets.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -11,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::*;
+use calmtoad::aeo;
 use overview::{IssueTier, ReviewCandidate, ReviewKind};
 
 const SCHEMA_VERSION: u16 = 2;
@@ -86,8 +89,24 @@ pub(super) struct UploadReceipt {
     pub duplicate: bool,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct RecheckListResponse {
+    pub count: usize,
+    pub urls: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct SavedCloudConnection {
+    pub endpoint: String,
+    pub upload_key: String,
+}
+
 pub(super) struct CloudUploadJob {
     pub rx: mpsc::Receiver<Result<UploadReceipt, String>>,
+}
+
+pub(super) struct CloudRecheckJob {
+    pub rx: mpsc::Receiver<Result<RecheckListResponse, String>>,
 }
 
 /// Build a Cloud v2 snapshot from the current retained crawl state.
@@ -190,6 +209,53 @@ pub(super) fn build_snapshot(state: &State) -> Result<CloudSnapshot, String> {
         });
     }
 
+    // Emit AEO raw-HTML visibility check for HTML-mode crawls so Cloud can track JS-shell pages.
+    if matches!(run.rendering, RenderMode::Html) {
+        let thin_urls: Vec<String> = state
+            .pages
+            .iter()
+            .filter(|page| {
+                page.error.is_empty()
+                    && aeo::is_thin_raw_html_for_ai(page.status, &page.content_type, page.words)
+            })
+            .filter_map(|page| sanitize_url(&page.url))
+            .take(MAX_URLS_PER_LIST)
+            .collect();
+        if !thin_urls.is_empty() {
+            let kind = "ai_thin_raw_html";
+            if seen_kinds.insert(kind) {
+                checks.push(CloudCheckCoverage {
+                    kind: kind.to_string(),
+                    check_version: CHECK_VERSION.to_string(),
+                    complete,
+                    checked_urls: checked_urls.clone(),
+                    unreachable_urls: unreachable_urls.clone(),
+                });
+            }
+            findings.push(CloudFinding {
+                key: kind.to_string(),
+                kind: kind.to_string(),
+                title: format!(
+                    "{} {} almost no readable text in raw HTML",
+                    thin_urls.len(),
+                    if thin_urls.len() == 1 {
+                        "page has"
+                    } else {
+                        "pages have"
+                    }
+                ),
+                description: "Most AI search crawlers do not execute JavaScript. Pages with fewer than 40 words in raw HTML appear empty to AI answer engines; render key marketing, pricing, and docs pages server-side.".to_string(),
+                severity: "high".to_string(),
+                affected_urls: thin_urls,
+                evidence: json!({
+                    "threshold_words": 40,
+                    "capture_mode": "html"
+                }),
+                check_version: CHECK_VERSION.to_string(),
+            });
+        }
+    }
+
     let settings = json!({
         "mode": match run.rendering {
             RenderMode::Html => "html",
@@ -279,6 +345,103 @@ pub(super) fn upload_snapshot(
     }
 }
 
+pub(super) fn recheck_endpoint_from_runs(runs_endpoint: &str) -> Result<String, String> {
+    let trimmed = runs_endpoint.trim().trim_end_matches('/');
+    if let Some(prefix) = trimmed.strip_suffix("/runs") {
+        return Ok(format!("{prefix}/recheck-list"));
+    }
+    Err("Cloud URL should end with /api/v1/projects/{id}/runs.".to_string())
+}
+
+pub(super) fn pull_recheck_list(
+    runs_endpoint: &str,
+    token: &str,
+) -> Result<RecheckListResponse, String> {
+    let url = recheck_endpoint_from_runs(runs_endpoint)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("Enter your project upload key (ctu_...).".to_string());
+    }
+    let agent = ureq::AgentBuilder::new().timeout(UPLOAD_TIMEOUT).build();
+    match agent
+        .get(&url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+    {
+        Ok(resp) => {
+            let text = resp
+                .into_string()
+                .map_err(|err| format!("Could not read Cloud response: {err}"))?;
+            serde_json::from_str(&text)
+                .map_err(|err| format!("Cloud returned an unexpected recheck list: {err}"))
+        }
+        Err(ureq::Error::Status(401, _)) => {
+            Err("Upload key was rejected (401). Check your key in Cloud Settings.".to_string())
+        }
+        Err(ureq::Error::Status(code, _)) => {
+            Err(format!("Could not fetch recheck list (HTTP {code})."))
+        }
+        Err(ureq::Error::Transport(err)) => Err(format!("Could not reach Cloud: {err}")),
+    }
+}
+
+fn config_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("calmtoad").join("cloud.json"))
+}
+
+pub(super) fn load_saved_connection(host: &str) -> Option<SavedCloudConnection> {
+    let path = config_path()?;
+    let bytes = std::fs::read(path).ok()?;
+    let map: BTreeMap<String, SavedCloudConnection> = serde_json::from_slice(&bytes).ok()?;
+    map.get(&host.to_ascii_lowercase()).cloned()
+}
+
+pub(super) fn save_connection(host: &str, endpoint: &str, upload_key: &str) {
+    let Some(path) = config_path() else {
+        return;
+    };
+    let mut map: BTreeMap<String, SavedCloudConnection> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    map.insert(
+        host.to_ascii_lowercase(),
+        SavedCloudConnection {
+            endpoint: endpoint.trim().to_string(),
+            upload_key: upload_key.trim().to_string(),
+        },
+    );
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_vec_pretty(&map)
+        && std::fs::write(&path, json).is_ok()
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+pub(super) fn open_cloud_bar(state: &mut State) {
+    state.export_menu_open = false;
+    state.inventory_scope_open = false;
+    state.cloud_upload_open = true;
+    state.cloud_upload_error = None;
+    if state.cloud_endpoint.text.trim().is_empty()
+        && let Some(host) = state.run.as_ref().map(|r| r.host.as_str())
+        && let Some(saved) = load_saved_connection(host)
+    {
+        state.cloud_endpoint = TextEdit::new(&saved.endpoint);
+        state.cloud_upload_key = TextEdit::new(&saved.upload_key);
+    }
+}
+
 pub(super) fn start_upload(state: &mut State) {
     if state.cloud_upload_job.is_some() {
         return;
@@ -297,6 +460,9 @@ pub(super) fn start_upload(state: &mut State) {
             Some("Enter both the Cloud upload URL and upload key.".to_string());
         return;
     }
+    if let Some(host) = state.run.as_ref().map(|r| r.host.as_str()) {
+        save_connection(host, &endpoint, &token);
+    }
     state.cloud_upload_error = None;
     let (tx, rx) = mpsc::channel();
     let waker = state.waker.clone();
@@ -310,39 +476,99 @@ pub(super) fn start_upload(state: &mut State) {
     });
 }
 
+pub(super) fn start_pull_recheck(state: &mut State) {
+    if state.cloud_recheck_job.is_some() {
+        return;
+    }
+    let endpoint = state.cloud_endpoint.text.trim().to_string();
+    let token = state.cloud_upload_key.text.trim().to_string();
+    if endpoint.is_empty() || token.is_empty() {
+        state.cloud_upload_error =
+            Some("Enter both the Cloud upload URL and upload key.".to_string());
+        return;
+    }
+    if let Some(host) = state.run.as_ref().map(|r| r.host.as_str()) {
+        save_connection(host, &endpoint, &token);
+    }
+    state.cloud_upload_error = None;
+    let (tx, rx) = mpsc::channel();
+    let waker = state.waker.clone();
+    state.cloud_recheck_job = Some(CloudRecheckJob { rx });
+    std::thread::spawn(move || {
+        let result = pull_recheck_list(&endpoint, &token);
+        let _ = tx.send(result);
+        if let Some(wake) = &waker {
+            wake();
+        }
+    });
+}
+
 pub(super) fn poll_upload(state: &mut State) -> bool {
-    let Some(job) = state.cloud_upload_job.take() else {
-        return false;
-    };
-    match job.rx.try_recv() {
-        Ok(Ok(receipt)) => {
-            state.cloud_upload_open = false;
-            state.cloud_upload_error = None;
-            state.action_notice = Some(if receipt.duplicate {
-                format!("Already uploaded ({}) to Calm Toad Cloud", receipt.crawl_id)
-            } else {
-                format!("Uploaded {} to Calm Toad Cloud", receipt.crawl_id)
-            });
-            true
-        }
-        Ok(Err(err)) => {
-            state.cloud_upload_error = Some(err);
-            true
-        }
-        Err(mpsc::TryRecvError::Empty) => {
-            state.cloud_upload_job = Some(job);
-            false
-        }
-        Err(mpsc::TryRecvError::Disconnected) => {
-            state.cloud_upload_error =
-                Some("Cloud upload worker stopped unexpectedly.".to_string());
-            true
+    let mut changed = false;
+    if let Some(job) = state.cloud_upload_job.take() {
+        match job.rx.try_recv() {
+            Ok(Ok(receipt)) => {
+                state.cloud_upload_open = false;
+                state.cloud_upload_error = None;
+                state.action_notice = Some(if receipt.duplicate {
+                    format!("Already uploaded ({}) to Calm Toad Cloud", receipt.crawl_id)
+                } else {
+                    format!("Uploaded {} to Calm Toad Cloud", receipt.crawl_id)
+                });
+                changed = true;
+            }
+            Ok(Err(err)) => {
+                state.cloud_upload_error = Some(err);
+                changed = true;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                state.cloud_upload_job = Some(job);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                state.cloud_upload_error =
+                    Some("Cloud upload worker stopped unexpectedly.".to_string());
+                changed = true;
+            }
         }
     }
+    if let Some(job) = state.cloud_recheck_job.take() {
+        match job.rx.try_recv() {
+            Ok(Ok(list)) => {
+                state.cloud_upload_error = None;
+                if list.urls.is_empty() {
+                    state.action_notice =
+                        Some("No URLs marked ready to recheck in Calm Toad Cloud".to_string());
+                } else {
+                    let count = list.count;
+                    state.list_mode = true;
+                    state.redirect_mode = false;
+                    state.list_input = TextEdit::new(list.urls.join("\n"));
+                    state.cloud_upload_open = false;
+                    state.action_notice = Some(format!(
+                        "Loaded {count} recheck URLs from Calm Toad Cloud into URL list mode"
+                    ));
+                }
+                changed = true;
+            }
+            Ok(Err(err)) => {
+                state.cloud_upload_error = Some(err);
+                changed = true;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                state.cloud_recheck_job = Some(job);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                state.cloud_upload_error =
+                    Some("Cloud recheck worker stopped unexpectedly.".to_string());
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 pub(super) fn cloud_upload_bar(k: &Kit, state: &State) -> El {
-    let busy = state.cloud_upload_job.is_some();
+    let busy = state.cloud_upload_job.is_some() || state.cloud_recheck_job.is_some();
     let mut bar = col().w_full().px(GUTTER).pb(8.0).gap(6.0);
     bar = bar.child(
         row()
@@ -360,7 +586,7 @@ pub(super) fn cloud_upload_bar(k: &Kit, state: &State) -> El {
                     .on_edit(|state: &mut State| &mut state.cloud_endpoint)
                     .build(k)
                     .grow(1.0)
-                    .min_w(180.0)
+                    .min_w(160.0)
                     .key("cloud-upload-endpoint"),
             )
             .child(
@@ -372,17 +598,35 @@ pub(super) fn cloud_upload_bar(k: &Kit, state: &State) -> El {
                     .label("Upload key")
                     .on_edit(|state: &mut State| &mut state.cloud_upload_key)
                     .build(k)
-                    .w(180.0)
+                    .w(160.0)
                     .key("cloud-upload-key"),
             )
             .child(
-                Button::new(if busy { "Uploading…" } else { "Upload" })
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .disabled(busy || state.phase.active() || state.run.is_none())
-                    .on_press(start_upload)
-                    .build(k)
-                    .key("cloud-upload-submit"),
+                Button::new(if state.cloud_upload_job.is_some() {
+                    "Uploading…"
+                } else {
+                    "Upload"
+                })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(busy || state.phase.active() || state.run.is_none())
+                .on_press(start_upload)
+                .build(k)
+                .key("cloud-upload-submit"),
+            )
+            .child(
+                Button::new(if state.cloud_recheck_job.is_some() {
+                    "Pulling…"
+                } else {
+                    "Pull recheck URLs"
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(busy || state.phase.active())
+                .help("Load URLs marked Ready to recheck from Cloud into URL-list mode")
+                .on_press(start_pull_recheck)
+                .build(k)
+                .key("cloud-pull-recheck"),
             )
             .child(
                 Button::new("Cancel")
@@ -552,9 +796,22 @@ mod tests {
 
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut req_bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_bytes.extend_from_slice(&chunk[..n]);
+                if req_bytes.windows(18).any(|w| w == b"\"schema_version\":2") {
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&req_bytes).to_string();
             assert!(req.starts_with("POST /api/v1/projects/p1/runs HTTP/1.1"));
             assert!(req.contains("Authorization: Bearer ctu_test_key"));
             assert!(req.contains("\"schema_version\":2"));
@@ -592,6 +849,38 @@ mod tests {
         assert_eq!(receipt.id, "run-1");
         assert_eq!(receipt.crawl_id, "crawl-test");
         assert!(!receipt.duplicate);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pull_recheck_list_derives_endpoint_and_reads_urls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req.starts_with("GET /api/v1/projects/p1/recheck-list HTTP/1.1"));
+            assert!(req.contains("Authorization: Bearer ctu_test_key"));
+
+            let body = r#"{"count":2,"urls":["https://example.test/a","https://example.test/b"]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let runs_url = format!("http://{addr}/api/v1/projects/p1/runs");
+        let list = pull_recheck_list(&runs_url, "ctu_test_key").unwrap();
+        assert_eq!(list.count, 2);
+        assert_eq!(
+            list.urls,
+            vec!["https://example.test/a", "https://example.test/b"]
+        );
         server.join().unwrap();
     }
 }

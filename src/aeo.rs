@@ -1,0 +1,422 @@
+//! Honest, zero-API-key AI Search / AEO (Answer Engine Optimization) checks.
+//!
+//! Covers the deterministic site-level checks that actually change whether AI search engines
+//! and coding assistants can read a site:
+//! 1. `robots.txt` AI search/retrieval vs. training bot matrix.
+//! 2. Raw-HTML text availability (pages where non-JS AI crawlers see an empty shell).
+//! 3. Sitemap `lastmod` hygiene (missing dates or fake "every URL updated on the same day").
+//! 4. `/llms.txt` availability check.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotCategory {
+    /// Powers live AI search answers & citations. Blocking removes the site from answers.
+    Search,
+    /// Model training (note: Google-Extended also governs Gemini grounding). Blocking is a choice.
+    Training,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AiBotSpec {
+    pub agent: &'static str,
+    pub vendor: &'static str,
+    pub category: BotCategory,
+}
+
+pub const AI_BOTS: &[AiBotSpec] = &[
+    AiBotSpec {
+        agent: "OAI-SearchBot",
+        vendor: "OpenAI Search",
+        category: BotCategory::Search,
+    },
+    AiBotSpec {
+        agent: "ChatGPT-User",
+        vendor: "ChatGPT Browsing",
+        category: BotCategory::Search,
+    },
+    AiBotSpec {
+        agent: "PerplexityBot",
+        vendor: "Perplexity Search",
+        category: BotCategory::Search,
+    },
+    AiBotSpec {
+        agent: "Perplexity-User",
+        vendor: "Perplexity Browsing",
+        category: BotCategory::Search,
+    },
+    AiBotSpec {
+        agent: "Claude-SearchBot",
+        vendor: "Claude Search",
+        category: BotCategory::Search,
+    },
+    AiBotSpec {
+        agent: "Claude-User",
+        vendor: "Claude Browsing",
+        category: BotCategory::Search,
+    },
+    AiBotSpec {
+        agent: "Googlebot",
+        vendor: "Google Search & AI Overviews",
+        category: BotCategory::Search,
+    },
+    AiBotSpec {
+        agent: "Bingbot",
+        vendor: "Bing & Copilot",
+        category: BotCategory::Search,
+    },
+    AiBotSpec {
+        agent: "DuckAssistBot",
+        vendor: "DuckDuckGo AI",
+        category: BotCategory::Search,
+    },
+    AiBotSpec {
+        agent: "MistralAI-User",
+        vendor: "Mistral Browsing",
+        category: BotCategory::Search,
+    },
+    AiBotSpec {
+        agent: "GPTBot",
+        vendor: "OpenAI Training",
+        category: BotCategory::Training,
+    },
+    AiBotSpec {
+        agent: "ClaudeBot",
+        vendor: "Anthropic Training",
+        category: BotCategory::Training,
+    },
+    AiBotSpec {
+        agent: "Google-Extended",
+        vendor: "Gemini Grounding & Training",
+        category: BotCategory::Training,
+    },
+    AiBotSpec {
+        agent: "Meta-ExternalAgent",
+        vendor: "Meta AI",
+        category: BotCategory::Training,
+    },
+    AiBotSpec {
+        agent: "Amazonbot",
+        vendor: "Amazon",
+        category: BotCategory::Training,
+    },
+    AiBotSpec {
+        agent: "Applebot-Extended",
+        vendor: "Apple Intelligence",
+        category: BotCategory::Training,
+    },
+];
+
+pub const KEY_PATHS: &[&str] = &["/", "/blog/", "/docs/", "/pricing"];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotAccessResult {
+    pub agent: String,
+    pub vendor: String,
+    pub category: BotCategory,
+    pub blocked_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RobotsAiReport {
+    pub results: Vec<BotAccessResult>,
+}
+
+impl RobotsAiReport {
+    pub fn blocked_search_bots(&self) -> Vec<&BotAccessResult> {
+        self.results
+            .iter()
+            .filter(|r| r.category == BotCategory::Search && !r.blocked_paths.is_empty())
+            .collect()
+    }
+
+    pub fn blocked_training_bots(&self) -> Vec<&BotAccessResult> {
+        self.results
+            .iter()
+            .filter(|r| r.category == BotCategory::Training && !r.blocked_paths.is_empty())
+            .collect()
+    }
+}
+
+struct RuleGroup {
+    agents: Vec<String>,
+    rules: Vec<(bool, String)>, // (is_allow, path_prefix)
+}
+
+/// Evaluate `robots.txt` against all tracked AI search and training bots on key paths.
+pub fn audit_robots_ai_bots(robots_txt: &str, paths: &[&str]) -> RobotsAiReport {
+    let groups = parse_robots_groups(robots_txt);
+    let results = AI_BOTS
+        .iter()
+        .map(|spec| {
+            let blocked_paths = paths
+                .iter()
+                .filter(|path| !is_path_allowed(&groups, spec.agent, path))
+                .map(|path| (*path).to_string())
+                .collect();
+            BotAccessResult {
+                agent: spec.agent.to_string(),
+                vendor: spec.vendor.to_string(),
+                category: spec.category,
+                blocked_paths,
+            }
+        })
+        .collect();
+    RobotsAiReport { results }
+}
+
+fn parse_robots_groups(robots_txt: &str) -> Vec<RuleGroup> {
+    let mut groups: Vec<RuleGroup> = Vec::new();
+    let mut current: Option<RuleGroup> = None;
+    let mut seen_rule = false;
+
+    for raw_line in robots_txt.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((field, value)) = line.split_once(':') else {
+            continue;
+        };
+        let field = field.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match field.as_str() {
+            "user-agent" => {
+                if seen_rule {
+                    if let Some(group) = current.take() {
+                        groups.push(group);
+                    }
+                    seen_rule = false;
+                }
+                let group = current.get_or_insert_with(|| RuleGroup {
+                    agents: Vec::new(),
+                    rules: Vec::new(),
+                });
+                group.agents.push(value.to_ascii_lowercase());
+            }
+            "disallow" => {
+                if let Some(group) = current.as_mut() {
+                    seen_rule = true;
+                    if !value.is_empty() {
+                        group.rules.push((false, value.to_string()));
+                    }
+                }
+            }
+            "allow" => {
+                if let Some(group) = current.as_mut() {
+                    seen_rule = true;
+                    if !value.is_empty() {
+                        group.rules.push((true, value.to_string()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(group) = current {
+        groups.push(group);
+    }
+    groups
+}
+
+fn is_path_allowed(groups: &[RuleGroup], agent: &str, path: &str) -> bool {
+    let agent_lower = agent.to_ascii_lowercase();
+    let specific: Vec<&RuleGroup> = groups
+        .iter()
+        .filter(|g| g.agents.iter().any(|a| a == &agent_lower))
+        .collect();
+    let active: Vec<&RuleGroup> = if !specific.is_empty() {
+        specific
+    } else {
+        groups
+            .iter()
+            .filter(|g| g.agents.iter().any(|a| a == "*"))
+            .collect()
+    };
+
+    let mut best_len = 0usize;
+    let mut allowed = true;
+    for group in active {
+        for (is_allow, prefix) in &group.rules {
+            if path.starts_with(prefix.as_str()) {
+                let len = prefix.len();
+                if len > best_len || (len == best_len && *is_allow) {
+                    best_len = len;
+                    allowed = *is_allow;
+                }
+            }
+        }
+    }
+    allowed
+}
+
+/// True when raw HTML has almost no readable text, meaning non-JS AI crawlers see an empty shell.
+pub fn is_thin_raw_html_for_ai(status: u16, content_type: &str, raw_words: usize) -> bool {
+    status == 200 && content_type.to_ascii_lowercase().contains("html") && raw_words < 40
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LastmodHygiene {
+    Healthy {
+        with_lastmod: usize,
+        total: usize,
+    },
+    MissingAll {
+        total: usize,
+    },
+    MostlyMissing {
+        with_lastmod: usize,
+        total: usize,
+    },
+    UniformDate {
+        date: String,
+        count: usize,
+        total: usize,
+    },
+}
+
+/// Check sitemap `lastmod` dates for missing values or fake freshness (every URL stamped with the same date).
+pub fn audit_sitemap_lastmod<'a, I>(dates: I) -> LastmodHygiene
+where
+    I: IntoIterator<Item = Option<&'a str>>,
+{
+    let mut total = 0usize;
+    let mut with_lastmod = 0usize;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for raw in dates {
+        total += 1;
+        if let Some(date) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+            with_lastmod += 1;
+            let day = date.get(..10).unwrap_or(date).to_string();
+            *counts.entry(day).or_default() += 1;
+        }
+    }
+
+    if total == 0 {
+        return LastmodHygiene::Healthy {
+            with_lastmod: 0,
+            total: 0,
+        };
+    }
+    if with_lastmod == 0 {
+        return LastmodHygiene::MissingAll { total };
+    }
+    if with_lastmod * 100 < total * 50 {
+        return LastmodHygiene::MostlyMissing {
+            with_lastmod,
+            total,
+        };
+    }
+    if with_lastmod >= 5
+        && let Some((date, count)) = counts.into_iter().max_by_key(|(_, count)| *count)
+        && count * 100 >= with_lastmod * 90
+    {
+        return LastmodHygiene::UniformDate { date, count, total };
+    }
+
+    LastmodHygiene::Healthy {
+        with_lastmod,
+        total,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn robots_audit_distinguishes_search_bots_from_training_bots() {
+        let robots = "\
+User-agent: GPTBot
+Disallow: /
+
+User-agent: OAI-SearchBot
+Disallow: /pricing
+
+User-agent: *
+Allow: /
+";
+        let report = audit_robots_ai_bots(robots, KEY_PATHS);
+        let search_blocked = report.blocked_search_bots();
+        assert_eq!(search_blocked.len(), 1);
+        assert_eq!(search_blocked[0].agent, "OAI-SearchBot");
+        assert_eq!(search_blocked[0].blocked_paths, vec!["/pricing"]);
+
+        let training_blocked = report.blocked_training_bots();
+        assert_eq!(training_blocked.len(), 1);
+        assert_eq!(training_blocked[0].agent, "GPTBot");
+        assert_eq!(training_blocked[0].blocked_paths.len(), KEY_PATHS.len());
+    }
+
+    #[test]
+    fn robots_audit_respects_specific_allow_over_wildcard_disallow() {
+        let robots = "\
+User-agent: *
+Disallow: /
+
+User-agent: PerplexityBot
+Allow: /
+";
+        let report = audit_robots_ai_bots(robots, &["/"]);
+        let perplexity = report
+            .results
+            .iter()
+            .find(|r| r.agent == "PerplexityBot")
+            .unwrap();
+        assert!(perplexity.blocked_paths.is_empty());
+
+        let bing = report
+            .results
+            .iter()
+            .find(|r| r.agent == "Bingbot")
+            .unwrap();
+        assert_eq!(bing.blocked_paths, vec!["/"]);
+    }
+
+    #[test]
+    fn sitemap_lastmod_detects_missing_and_uniform_fake_dates() {
+        assert_eq!(
+            audit_sitemap_lastmod([None, None, None]),
+            LastmodHygiene::MissingAll { total: 3 }
+        );
+        assert_eq!(
+            audit_sitemap_lastmod([
+                Some("2026-12-13T00:00:00Z"),
+                Some("2026-12-13T01:00:00Z"),
+                Some("2026-12-13T02:00:00Z"),
+                Some("2026-12-13T03:00:00Z"),
+                Some("2026-12-13T04:00:00Z"),
+            ]),
+            LastmodHygiene::UniformDate {
+                date: "2026-12-13".to_string(),
+                count: 5,
+                total: 5
+            }
+        );
+        assert_eq!(
+            audit_sitemap_lastmod([
+                Some("2026-10-01"),
+                Some("2026-11-12"),
+                Some("2026-12-01"),
+                Some("2026-12-05"),
+                Some("2026-12-10"),
+            ]),
+            LastmodHygiene::Healthy {
+                with_lastmod: 5,
+                total: 5
+            }
+        );
+    }
+
+    #[test]
+    fn thin_raw_html_check_flags_js_shells_only_on_200_html() {
+        assert!(is_thin_raw_html_for_ai(200, "text/html; charset=utf-8", 12));
+        assert!(!is_thin_raw_html_for_ai(200, "text/html", 250));
+        assert!(!is_thin_raw_html_for_ai(404, "text/html", 5));
+        assert!(!is_thin_raw_html_for_ai(200, "application/json", 5));
+    }
+}

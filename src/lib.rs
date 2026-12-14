@@ -2,6 +2,7 @@
 //! window uses.
 
 pub mod accessibility;
+pub mod aeo;
 pub mod content;
 pub mod crawl;
 pub mod desktop_mcp;
