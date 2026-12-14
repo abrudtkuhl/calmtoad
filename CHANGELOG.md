@@ -5,6 +5,20 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-14
+
+### Added
+
+- **Audit sitemap `<lastmod>` hygiene in Issues.** Parses `<lastmod>` dates from XML sitemaps and flags sitemaps that omit `<lastmod>` on most or all URLs or stamp almost every URL with the same build date.
+- **Flag thin raw HTML for AI crawlers.** Reports 200 HTML pages with fewer than 40 readable words (including client-rendered JS app shells) so non-JavaScript AI search crawlers do not see empty pages.
+- **Detect `/llms.txt` availability.** Probes `{origin}/llms.txt` once at crawl start (rejecting HTML SPA fallback pages) and reports missing or erroring `/llms.txt` responses in **Issues**.
+
+### Improved
+
+- **Inspect and export Open Graph tags.** The **Pages** inspector drawer now shows `Open Graph title`, `Open Graph description`, and `Open Graph image`, and the **Pages** CSV export includes `OG TITLE`, `OG DESCRIPTION`, and `OG IMAGE` columns.
+- **Always-visible Browse by check footer.** Pinned **Browse by check** at the bottom of the **Issues** sidebar so per-check tables stay one click away regardless of issue count.
+- **More reliable macOS CI.** Switched macOS CI jobs from `macos-latest` to `macos-26-intel` to avoid GitHub arm64 runner queue timeouts.
+
 ## [0.21.0] - 2026-12-14
 
 ### Added
