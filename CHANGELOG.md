@@ -5,6 +5,19 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-13
+
+### Added
+
+- **Upload crawl snapshots to Calm Toad Cloud.** Send v2 crawl snapshots directly from the desktop app to Calm Toad Cloud, with per-host connection settings remembered between runs.
+- **Pull recheck lists from Calm Toad Cloud.** Fetch targeted URL recheck lists from Calm Toad Cloud to verify fixes on affected pages.
+- **Check AI search readiness (AEO).** Evaluate `robots.txt` rules for AI search and training bots alongside sitemap `lastmod` hygiene.
+
+### Improved
+
+- **Faster startup and smoother scrolling.** Deferred macOS app icon decoding to `on_ready`, moved updater disk cleanup off the UI thread, and stopped idle scroll frames from triggering redundant view commits during active crawls.
+- **Updated app screenshots.** Refreshed the README screenshots to reflect the streamlined Overview and inline Issues evidence.
+
 ## [0.19.0] - 2026-12-11
 
 ### Added
