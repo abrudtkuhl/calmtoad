@@ -5,6 +5,19 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-14
+
+### Added
+
+- **Surface AI search bot blocks in Issues.** Calm Toad retains the site's `robots.txt` during a crawl and flags when AI search crawlers (such as `OAI-SearchBot`, `PerplexityBot`, or `Claude-SearchBot`) are blocked, listing the exact affected bots and fix steps.
+- **Audit Open Graph social preview tags.** Extracts `og:title`, `og:description`, and `og:image` from HTML pages and reports pages missing social preview tags with the exact missing fields shown inline.
+- **Copy or open affected URLs directly from Issues.** Each affected page row in **Issues** now offers one-click **Copy** and **Open** buttons alongside click-to-inspect.
+
+### Improved
+
+- **Resume page-capped crawls without re-fetching.** Clicking **Crawl remaining** on a page-limited crawl continues from unreached sitemap URLs and unvisited internal links instead of restarting from page 1.
+- **Clearer navigation.** Renamed the **Internal** tab to **Pages**.
+
 ## [0.20.0] - 2026-12-13
 
 ### Added
