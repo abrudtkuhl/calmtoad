@@ -87,7 +87,10 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends minisign zip unzip
           else
-            brew install minisign
+            curl -fsSL https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-macos.zip -o "$RUNNER_TEMP/minisign.zip"
+            unzip -o "$RUNNER_TEMP/minisign.zip" minisign -d "$RUNNER_TEMP/bin"
+            chmod +x "$RUNNER_TEMP/bin/minisign"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           fi
 
       - name: Test the one-line installer
