@@ -5,6 +5,18 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-15
+
+### Added
+
+- **Flag relative or invalid `og:image` URLs.** Checks that declared `og:image` values are absolute `http://` or `https://` URLs with a host and reports broken relative paths in **Issues** with inline evidence.
+- **Extract and validate `hreflang` alternates.** Parses `<link rel="alternate" hreflang="...">` declarations, shows declared codes in the **Pages** inspector, and flags malformed language codes or missing `href` targets in **Issues**.
+- **Export issues and pages as JSON.** Added **Issues & pages (JSON)…** to the **Share** menu for scripts and AI agents consuming structured crawl results.
+
+### Improved
+
+- **AI crawler file status in Overview.** Added an **AI crawler files** row in **Overview → All checks** confirming `robots.txt` AI search bot access and `/llms.txt` availability (including file size when present).
+
 ## [0.23.0] - 2026-12-14
 
 ### Added
