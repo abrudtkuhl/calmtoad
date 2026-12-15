@@ -3173,6 +3173,10 @@ fn mcp_finding_key(kind: overview::ReviewKind) -> &'static str {
         InvalidOpenGraphImage => "invalid_open_graph_image",
         MissingHtmlLang => "missing_html_lang",
         InvalidHreflang => "invalid_hreflang",
+        MixedContent => "mixed_content",
+        MissingViewport => "missing_viewport",
+        OrphanPage => "orphan_page",
+        DeepPage => "deep_page",
         AiSearchBotsBlocked => "ai_search_bots_blocked",
         ThinRawHtmlForAi => "thin_raw_html_for_ai",
         SitemapLastmodHygiene => "sitemap_lastmod_hygiene",
@@ -3184,10 +3188,12 @@ fn mcp_finding_key(kind: overview::ReviewKind) -> &'static str {
 fn mcp_finding_category(kind: overview::ReviewKind) -> FindingCategory {
     use overview::ReviewKind::*;
     match kind {
-        HomepageError | ServerError | FetchFailure | ClientError | Redirect => {
+        HomepageError | ServerError | FetchFailure | ClientError | Redirect | MixedContent => {
             FindingCategory::Response
         }
-        Noindex | AiSearchBotsBlocked | LlmsTxt | InvalidHreflang => FindingCategory::Indexing,
+        Noindex | AiSearchBotsBlocked | LlmsTxt | InvalidHreflang | MissingViewport => {
+            FindingCategory::Indexing
+        }
         CanonicalElsewhere | CanonicalReview => FindingCategory::Canonicals,
         MissingTitle | DuplicateTitle | TitleTooLong | TitleTooShort => FindingCategory::Titles,
         MissingMeta
@@ -3198,7 +3204,7 @@ fn mcp_finding_category(kind: overview::ReviewKind) -> FindingCategory {
         | InvalidOpenGraphImage => FindingCategory::MetaDescriptions,
         MissingH1 | MultipleH1 | DuplicateH1 => FindingCategory::H1,
         MissingAlt => FindingCategory::Images,
-        BrokenLinks | LinkFinding => FindingCategory::Links,
+        BrokenLinks | LinkFinding | OrphanPage | DeepPage => FindingCategory::Links,
         SitemapFile | SitemapLastmodHygiene => FindingCategory::Sitemaps,
         Accessibility | MissingHtmlLang => FindingCategory::Accessibility,
         Structured => FindingCategory::StructuredData,
@@ -12365,6 +12371,10 @@ fn open_review_target(
         ReviewTarget::LinkEvidenceIncomplete => {
             state.links_view = LinksView::Evidence;
             open_overview_target(state, Tab::Links, CheckFilter::Incomplete);
+        }
+        ReviewTarget::Issue(kind) => {
+            issues::open_issue(state, Some(kind));
+            return;
         }
     }
     if let Some(query) = query {
@@ -22256,6 +22266,8 @@ fn overview_scene_page(n: usize, host: &str) -> Page {
     page.h1s = vec![format!("Page {n}: what this crawl found")];
     page.canonical = url;
     page.html_lang = "en".into();
+    page.has_viewport = true;
+    page.mixed_content = 0;
     page.words = 120;
     page.depth = (n % 3) as u8;
     page.images = 1;
@@ -26687,6 +26699,8 @@ mod tests {
             og_image: String::new(),
             html_lang: String::new(),
             hreflangs: Vec::new(),
+            has_viewport: true,
+            mixed_content: 0,
             h1s: vec!["Rendered heading".into()],
             noindex: assessment.has_noindex(),
             words: 2,
@@ -26831,6 +26845,8 @@ mod tests {
             og_image: String::new(),
             html_lang: String::new(),
             hreflangs: Vec::new(),
+            has_viewport: true,
+            mixed_content: 0,
             h1s: vec!["Shell heading".into()],
             noindex: assessment.has_noindex(),
             words: 2,
@@ -31394,6 +31410,43 @@ mod tests {
         assert_eq!(
             exported["pages"].as_array().unwrap().len(),
             state.pages.len()
+        );
+
+        // Mixed content, missing viewport, deep pages, and clickable AI crawler files row.
+        state.pages[0].has_viewport = false;
+        state.pages[0].mixed_content = 2;
+        state.pages[0].depth = 4;
+        state.robots_txt = Some("User-agent: OAI-SearchBot\nDisallow: /\n".into());
+        state.counts_dirty = true;
+        let _ = refresh_counts(&mut state, true);
+
+        let review = &state.overview_model.review;
+        assert!(
+            review
+                .iter()
+                .any(|i| i.kind == overview::ReviewKind::MixedContent)
+        );
+        assert!(
+            review
+                .iter()
+                .any(|i| i.kind == overview::ReviewKind::MissingViewport)
+        );
+        assert!(
+            review
+                .iter()
+                .any(|i| i.kind == overview::ReviewKind::DeepPage)
+        );
+        let aeo_row = state
+            .overview_model
+            .optional
+            .iter()
+            .find(|r| r.key == "overview-aeo-files")
+            .expect("AI crawler files row");
+        assert_eq!(
+            aeo_row.target,
+            Some(overview::ReviewTarget::Issue(
+                overview::ReviewKind::AiSearchBotsBlocked
+            ))
         );
     }
 }

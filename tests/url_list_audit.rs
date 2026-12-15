@@ -149,6 +149,11 @@ fn serve(
     routes: &HashMap<&'static str, Route>,
     hits: &Mutex<HashMap<String, usize>>,
 ) {
+    // On macOS/BSD, accepted sockets inherit O_NONBLOCK from a non-blocking listener;
+    // switch back to blocking with a bounded timeout so read() never returns WouldBlock
+    // and silently treats `/robots.txt` as `/` (404).
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let mut buffer = [0_u8; 8 * 1024];
     let read = stream.read(&mut buffer).unwrap_or(0);
     let request = String::from_utf8_lossy(&buffer[..read]);

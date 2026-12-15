@@ -228,6 +228,10 @@ impl SitemapReport {
     }
 
     /// Record a listed URL. Returns true when this is the first membership.
+    pub fn contains_url(&self, url: &str) -> bool {
+        self.url_index.contains_key(url)
+    }
+
     pub fn insert_url(&mut self, entry: SitemapUrl) -> bool {
         if let Some(&index) = self.url_index.get(&entry.url) {
             let existing = &mut self.urls[index];
@@ -2150,6 +2154,8 @@ mod tests {
             og_image: String::new(),
             html_lang: String::new(),
             hreflangs: Vec::new(),
+            has_viewport: true,
+            mixed_content: 0,
             h1s: Vec::new(),
             noindex: assessment.has_noindex(),
             words: 0,

@@ -621,6 +621,10 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
                 | ReviewKind::InvalidOpenGraphImage
                 | ReviewKind::MissingHtmlLang
                 | ReviewKind::InvalidHreflang
+                | ReviewKind::MixedContent
+                | ReviewKind::MissingViewport
+                | ReviewKind::OrphanPage
+                | ReviewKind::DeepPage
                 | ReviewKind::AiSearchBotsBlocked
                 | ReviewKind::ThinRawHtmlForAi
                 | ReviewKind::SitemapLastmodHygiene
@@ -913,6 +917,22 @@ pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Opt
                 None
             }
         }),
+        ReviewKind::MixedContent => (page.mixed_content > 0).then(|| {
+            format!(
+                "{} insecure http:// {}",
+                page.mixed_content,
+                if page.mixed_content == 1 {
+                    "asset"
+                } else {
+                    "assets"
+                }
+            )
+        }),
+        ReviewKind::MissingViewport => {
+            (!page.has_viewport).then(|| "Missing <meta name=\"viewport\">".into())
+        }
+        ReviewKind::OrphanPage => Some("In sitemap · 0 internal inbound links".into()),
+        ReviewKind::DeepPage => Some(format!("{} clicks from start URL", page.depth)),
         ReviewKind::MissingHtmlLang => page
             .html_lang
             .is_empty()

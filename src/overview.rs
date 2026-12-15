@@ -193,6 +193,7 @@ pub(super) enum ReviewKind {
     DuplicateTitle,
     MissingMeta,
     DuplicateMeta,
+    MixedContent,
     BrokenLinks,
     ThinRawHtmlForAi,
     MissingH1,
@@ -201,8 +202,10 @@ pub(super) enum ReviewKind {
     Structured,
     ContentSame,
     ContentSimilar,
+    OrphanPage,
     LinkFinding,
     SitemapLastmodHygiene,
+    MissingViewport,
     InvalidHreflang,
     TitleTooLong,
     TitleTooShort,
@@ -214,6 +217,7 @@ pub(super) enum ReviewKind {
     InvalidOpenGraphImage,
     MissingHtmlLang,
     Redirect,
+    DeepPage,
 }
 
 impl ReviewKind {
@@ -237,6 +241,7 @@ impl ReviewKind {
             Self::DuplicateTitle => 60,
             Self::MissingMeta => 55,
             Self::DuplicateMeta => 50,
+            Self::MixedContent => 48,
             Self::BrokenLinks => 45,
             Self::ThinRawHtmlForAi => 43,
             Self::MissingH1 => 42,
@@ -245,8 +250,10 @@ impl ReviewKind {
             Self::Structured => 35,
             Self::ContentSame => 33,
             Self::ContentSimilar => 32,
+            Self::OrphanPage => 31,
             Self::LinkFinding => 30,
             Self::SitemapLastmodHygiene => 28,
+            Self::MissingViewport => 27,
             Self::InvalidHreflang => 26,
             Self::TitleTooLong => 25,
             Self::TitleTooShort => 24,
@@ -258,6 +265,7 @@ impl ReviewKind {
             Self::InvalidOpenGraphImage => 19,
             Self::MissingHtmlLang => 19,
             Self::Redirect => 18,
+            Self::DeepPage => 17,
         }
     }
 
@@ -281,6 +289,7 @@ impl ReviewKind {
             | Self::DuplicateTitle
             | Self::MissingMeta
             | Self::DuplicateMeta
+            | Self::MixedContent
             | Self::BrokenLinks
             | Self::ThinRawHtmlForAi
             | Self::MissingH1
@@ -289,8 +298,10 @@ impl ReviewKind {
             | Self::Structured
             | Self::ContentSame
             | Self::ContentSimilar
+            | Self::OrphanPage
             | Self::LinkFinding
             | Self::SitemapLastmodHygiene
+            | Self::MissingViewport
             | Self::InvalidHreflang
             | Self::TitleTooLong
             | Self::TitleTooShort
@@ -301,7 +312,8 @@ impl ReviewKind {
             | Self::MissingOpenGraph
             | Self::InvalidOpenGraphImage
             | Self::MissingHtmlLang
-            | Self::Redirect => Signal::Amber,
+            | Self::Redirect
+            | Self::DeepPage => Signal::Amber,
         }
     }
 }
@@ -470,6 +482,22 @@ impl ReviewKind {
                 "Use valid BCP 47 language codes (such as en, en-US, fr, or x-default) on <link rel=\"alternate\" hreflang=\"...\"> tags.",
                 "Ensure every hreflang alternate includes a non-empty href pointing to the localized URL.",
             ],
+            Self::MixedContent => &[
+                "Update insecure http:// image, script, and stylesheet URLs to https:// on HTTPS pages.",
+                "Browsers block mixed active content (scripts/styles) and warn on mixed images.",
+            ],
+            Self::MissingViewport => &[
+                "Add <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"> inside <head>.",
+                "Set it in your shared layout template so mobile devices and Google's mobile-first indexer render the page properly.",
+            ],
+            Self::OrphanPage => &[
+                "Link to this page from relevant hub pages, navigation, or related articles so visitors and crawlers can discover it through internal links.",
+                "If the page is retired or not meant to be indexed, remove it from your XML sitemap.",
+            ],
+            Self::DeepPage => &[
+                "Bring important pages within 3 clicks of the homepage by linking from category hubs, top navigation, or footer links.",
+                "Deep pages receive less internal link equity and are crawled less frequently.",
+            ],
             Self::MissingHtmlLang => &[
                 "Add a BCP 47 lang attribute to the root <html> element (for example, <html lang=\"en\">).",
                 "Set it in your shared layout template so screen readers, search engines, and AI crawlers know the page language.",
@@ -514,6 +542,8 @@ impl ReviewKind {
                 | Self::ContentSame
                 | Self::ContentSimilar
                 | Self::LinkFinding
+                | Self::OrphanPage
+                | Self::DeepPage
                 | Self::Redirect
         )
     }
@@ -547,6 +577,7 @@ pub(super) enum ReviewTarget {
     DuplicateNotCompared,
     LinkEvidenceFindings,
     LinkEvidenceIncomplete,
+    Issue(ReviewKind),
 }
 
 /// A dominant URL path prefix shared by most affected pages in a finding.
@@ -870,6 +901,7 @@ pub(super) fn build(
         ..OverviewCounts::default()
     };
 
+    let has_internal_graph = state.pages.iter().any(|p| !p.links.is_empty());
     let mut title = FieldTally::default();
     let mut description = FieldTally::default();
     let mut heading = H1Tally::default();
@@ -886,6 +918,10 @@ pub(super) fn build(
     let mut invalid_og_image = Tally::default();
     let mut missing_lang = Tally::default();
     let mut invalid_hreflang = Tally::default();
+    let mut missing_viewport = Tally::default();
+    let mut mixed_content = Tally::default();
+    let mut orphan_pages = Tally::default();
+    let mut deep_pages = Tally::default();
     let mut thin_raw_html = Tally::default();
     let mut links = Tally::default();
     let mut auditable_count = 0_usize;
@@ -965,6 +1001,22 @@ pub(super) fn build(
                 .any(|alt| !crawl::is_valid_hreflang(&alt.lang) || alt.href.is_empty())
             {
                 invalid_hreflang.add(page);
+            }
+            if !page.has_viewport {
+                missing_viewport.add(page);
+            }
+            if page.mixed_content > 0 {
+                mixed_content.add(page);
+            }
+            if has_internal_graph
+                && page.depth > 0
+                && state.audit.inbound(page) == 0
+                && state.sitemap.contains_url(&page.url)
+            {
+                orphan_pages.add(page);
+            }
+            if page.depth >= 4 {
+                deep_pages.add(page);
             }
             if calmtoad::aeo::is_thin_raw_html_for_ai(page.status, &page.content_type, page.words) {
                 thin_raw_html.add(page);
@@ -1118,6 +1170,10 @@ pub(super) fn build(
         &invalid_og_image,
         &missing_lang,
         &invalid_hreflang,
+        &missing_viewport,
+        &mixed_content,
+        &orphan_pages,
+        &deep_pages,
         &thin_raw_html,
         &links,
         content_partial,
@@ -1147,6 +1203,10 @@ fn model_from(
     invalid_og_image: &Tally,
     missing_lang: &Tally,
     invalid_hreflang: &Tally,
+    missing_viewport: &Tally,
+    mixed_content: &Tally,
+    orphan_pages: &Tally,
+    deep_pages: &Tally,
     thin_raw_html: &Tally,
     links: &Tally,
     content_partial: usize,
@@ -1699,6 +1759,50 @@ fn model_from(
         "pages have invalid hreflang tags",
         "Malformed hreflang language codes or empty href targets prevent search engines from matching localized pages.",
         invalid_hreflang,
+        auditable_eligible,
+        ReviewTarget::InternalFindings,
+        None,
+    );
+    push_field(
+        &mut review,
+        ReviewKind::MixedContent,
+        "HTTPS page loads insecure http:// assets",
+        "HTTPS pages load insecure http:// assets",
+        "Browsers block mixed active scripts/stylesheets and warn on insecure images loaded on HTTPS pages.",
+        mixed_content,
+        auditable_eligible,
+        ReviewTarget::InternalFindings,
+        None,
+    );
+    push_field(
+        &mut review,
+        ReviewKind::MissingViewport,
+        "page is missing <meta name=\"viewport\">",
+        "pages are missing <meta name=\"viewport\">",
+        "Without a viewport meta tag, mobile browsers zoom out to desktop layout and mobile-first indexing signals degrade.",
+        missing_viewport,
+        auditable_eligible,
+        ReviewTarget::InternalFindings,
+        None,
+    );
+    push_field(
+        &mut review,
+        ReviewKind::OrphanPage,
+        "sitemap page has no internal links pointing to it",
+        "sitemap pages have no internal links pointing to them",
+        "Orphan pages listed only in sitemaps receive no internal link equity and are harder for users and crawlers to find.",
+        orphan_pages,
+        auditable_eligible,
+        ReviewTarget::Links,
+        None,
+    );
+    push_field(
+        &mut review,
+        ReviewKind::DeepPage,
+        "page is 4 or more clicks from the start URL",
+        "pages are 4 or more clicks from the start URL",
+        "Pages buried 4+ clicks deep receive less crawl budget and weaker internal link signals.",
+        deep_pages,
         auditable_eligible,
         ReviewTarget::InternalFindings,
         None,
@@ -2298,12 +2402,14 @@ fn optional_rows(
     let aeo_files = if state.robots_txt.is_some() || state.llms_txt.is_some() {
         let mut parts = Vec::new();
         let mut findings = 0usize;
+        let mut primary_issue = None;
         if let Some(robots_txt) = state.robots_txt.as_deref() {
             let blocked = calmtoad::aeo::audit_robots_ai_bots(robots_txt, calmtoad::aeo::KEY_PATHS)
                 .blocked_search_bots()
                 .len();
             if blocked > 0 {
                 findings += 1;
+                primary_issue = Some(ReviewKind::AiSearchBotsBlocked);
                 parts.push(format!(
                     "{blocked} AI search {} blocked",
                     if blocked == 1 { "bot" } else { "bots" }
@@ -2319,10 +2425,12 @@ fn optional_rows(
                 }
                 calmtoad::aeo::LlmsTxtStatus::Missing => {
                     findings += 1;
+                    primary_issue.get_or_insert(ReviewKind::LlmsTxt);
                     parts.push("/llms.txt missing".into());
                 }
                 calmtoad::aeo::LlmsTxtStatus::Error { status } => {
                     findings += 1;
+                    primary_issue.get_or_insert(ReviewKind::LlmsTxt);
                     parts.push(format!("/llms.txt HTTP {status}"));
                 }
             }
@@ -2343,7 +2451,7 @@ fn optional_rows(
             partial: 0,
             unit: Unit::Files,
             note: parts.join(" · "),
-            target: None,
+            target: primary_issue.map(ReviewTarget::Issue),
         }
     } else {
         OptionalRow {

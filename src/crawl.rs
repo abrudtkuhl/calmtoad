@@ -167,6 +167,10 @@ pub struct Page {
     pub html_lang: String,
     /// `<link rel="alternate" hreflang="...">` declarations observed on the page (bounded to 64).
     pub hreflangs: Vec<HreflangAlternate>,
+    /// True when the HTML includes a non-empty `<meta name="viewport">`.
+    pub has_viewport: bool,
+    /// Count of insecure `http://` images, scripts, or stylesheets referenced on an `https://` page.
+    pub mixed_content: usize,
     pub h1s: Vec<String>,
     /// Compatibility derivative of the assessment: an applicable generic or Googlebot rule.
     /// The authoritative object is [`Page::indexability`].
@@ -3083,6 +3087,8 @@ fn crawl_engine(
                 og_image,
                 html_lang,
                 hreflangs,
+                has_viewport,
+                insecure_assets,
                 h1s,
                 words,
                 images,
@@ -3098,6 +3104,8 @@ fn crawl_engine(
                     parsed.og_image,
                     parsed.html_lang,
                     parsed.hreflangs,
+                    parsed.has_viewport,
+                    parsed.insecure_assets,
                     parsed.h1s,
                     parsed.words,
                     parsed.images,
@@ -3113,6 +3121,8 @@ fn crawl_engine(
                     String::new(),
                     String::new(),
                     Vec::new(),
+                    false,
+                    0,
                     Vec::new(),
                     0,
                     0,
@@ -3200,6 +3210,11 @@ fn crawl_engine(
                 } else {
                     structured
                 };
+            let mixed_content = if url.starts_with("https://") {
+                insecure_assets
+            } else {
+                0
+            };
             let page = Page {
                 url,
                 status: fetched.status,
@@ -3211,6 +3226,8 @@ fn crawl_engine(
                 og_image,
                 html_lang,
                 hreflangs,
+                has_viewport,
+                mixed_content,
                 h1s,
                 noindex: indexability.has_noindex(),
                 words,
@@ -3605,6 +3622,8 @@ struct Parsed {
     og_image: String,
     html_lang: String,
     hreflangs: Vec<HreflangAlternate>,
+    has_viewport: bool,
+    insecure_assets: usize,
     h1s: Vec<String>,
     words: usize,
     /// Every anchor href in document order, independent of the evidence cap.
@@ -3809,6 +3828,8 @@ fn parse_html_staged(
     let mut og_image = String::new();
     let mut html_lang = String::new();
     let mut hreflangs = Vec::new();
+    let mut has_viewport = false;
+    let mut insecure_assets = 0_usize;
     let mut h1s = Vec::new();
     let mut links: Vec<LinkRef> = Vec::new();
     let mut anchors = Vec::new();
@@ -3867,6 +3888,14 @@ fn parse_html_staged(
                     } else if og_image.is_empty() && og_key.eq_ignore_ascii_case("og:image") {
                         og_image = element.attr("content").map(clean).unwrap_or_default();
                     }
+                    if !has_viewport
+                        && name.eq_ignore_ascii_case("viewport")
+                        && element
+                            .attr("content")
+                            .is_some_and(|c| !c.trim().is_empty())
+                    {
+                        has_viewport = true;
+                    }
                     if let Some(directive) = element.attr("content").and_then(|content| {
                         indexability::parse_meta_directive_staged(name, content, stage)
                     }) {
@@ -3922,6 +3951,15 @@ fn parse_html_staged(
                         {
                             canonicals.push(element.attr("href").map(str::to_string));
                         }
+                        if rel
+                            .split_whitespace()
+                            .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+                            && element.attr("href").is_some_and(|h| {
+                                h.trim().len() >= 7 && h.trim()[..7].eq_ignore_ascii_case("http://")
+                            })
+                        {
+                            insecure_assets += 1;
+                        }
                         if hreflangs.len() < 64
                             && rel
                                 .split_whitespace()
@@ -3940,8 +3978,18 @@ fn parse_html_staged(
                     if element.attr("alt").is_none_or(|alt| alt.trim().is_empty()) {
                         images_missing_alt += 1;
                     }
+                    if element.attr("src").is_some_and(|s| {
+                        s.trim().len() >= 7 && s.trim()[..7].eq_ignore_ascii_case("http://")
+                    }) {
+                        insecure_assets += 1;
+                    }
                 }
                 "script" => {
+                    if element.attr("src").is_some_and(|s| {
+                        s.trim().len() >= 7 && s.trim()[..7].eq_ignore_ascii_case("http://")
+                    }) {
+                        insecure_assets += 1;
+                    }
                     let script_type = element.attr("type").unwrap_or("").trim();
                     let is_js_script = script_type.is_empty()
                         || script_type.eq_ignore_ascii_case("text/javascript")
@@ -4022,6 +4070,8 @@ fn parse_html_staged(
         og_image,
         html_lang,
         hreflangs,
+        has_viewport,
+        insecure_assets,
         h1s,
         words,
         links,
@@ -4685,6 +4735,8 @@ pub fn sample_pages() -> Vec<Page> {
         og_image: "https://example.com/og.png".into(),
         html_lang: "en".into(),
         hreflangs: Vec::new(),
+        has_viewport: true,
+        mixed_content: 0,
         h1s: Vec::new(),
         noindex: false,
         words: 0,
@@ -4846,6 +4898,8 @@ pub fn indexability_sample_pages() -> Vec<Page> {
         og_image: "https://example.com/og.png".into(),
         html_lang: "en".into(),
         hreflangs: Vec::new(),
+        has_viewport: true,
+        mixed_content: 0,
         h1s: Vec::new(),
         noindex: false,
         words: 0,
@@ -6690,6 +6744,14 @@ mod tests {
         assert!(is_valid_hreflang("en-US"));
         assert!(is_valid_hreflang("x-default"));
         assert!(!is_valid_hreflang("english"));
+        assert!(!parsed.has_viewport);
+        assert_eq!(parsed.insecure_assets, 0);
+
+        let mobile_mixed = parse_html(
+            "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"stylesheet\" href=\"http://cdn.example.com/a.css\"></head><body><img src=\"http://cdn.example.com/x.png\" alt=\"x\"></body></html>",
+        );
+        assert!(mobile_mixed.has_viewport);
+        assert_eq!(mobile_mixed.insecure_assets, 2);
     }
 
     #[test]
