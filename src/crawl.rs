@@ -123,6 +123,35 @@ const PAUSE_PUSHBACK_MS: u64 = 1_000;
 /// Transient failures get a couple of quick retries before they become crawl results.
 const FETCH_ATTEMPTS: usize = 3;
 
+/// One `<link rel="alternate" hreflang="...">` entry observed on a page.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HreflangAlternate {
+    pub lang: String,
+    pub href: String,
+}
+
+/// True when `og:image` is an absolute HTTP(S) URL with a host (social platforms ignore relative paths).
+pub fn is_valid_og_image_url(raw: &str) -> bool {
+    Url::parse(raw.trim())
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+}
+
+/// True when `lang` is `x-default` or a well-formed BCP 47 language tag (e.g. `en`, `en-US`, `zh-Hans`).
+pub fn is_valid_hreflang(lang: &str) -> bool {
+    let trimmed = lang.trim();
+    if trimmed.eq_ignore_ascii_case("x-default") {
+        return true;
+    }
+    let mut parts = trimmed.split('-');
+    let Some(primary) = parts.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    parts.all(|sub| (2..=4).contains(&sub.len()) && sub.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
     pub url: String,
@@ -136,6 +165,8 @@ pub struct Page {
     pub og_image: String,
     /// Root `<html lang="...">` attribute value, if present.
     pub html_lang: String,
+    /// `<link rel="alternate" hreflang="...">` declarations observed on the page (bounded to 64).
+    pub hreflangs: Vec<HreflangAlternate>,
     pub h1s: Vec<String>,
     /// Compatibility derivative of the assessment: an applicable generic or Googlebot rule.
     /// The authoritative object is [`Page::indexability`].
@@ -3051,6 +3082,7 @@ fn crawl_engine(
                 og_description,
                 og_image,
                 html_lang,
+                hreflangs,
                 h1s,
                 words,
                 images,
@@ -3065,6 +3097,7 @@ fn crawl_engine(
                     parsed.og_description,
                     parsed.og_image,
                     parsed.html_lang,
+                    parsed.hreflangs,
                     parsed.h1s,
                     parsed.words,
                     parsed.images,
@@ -3079,6 +3112,7 @@ fn crawl_engine(
                     String::new(),
                     String::new(),
                     String::new(),
+                    Vec::new(),
                     Vec::new(),
                     0,
                     0,
@@ -3176,6 +3210,7 @@ fn crawl_engine(
                 og_description,
                 og_image,
                 html_lang,
+                hreflangs,
                 h1s,
                 noindex: indexability.has_noindex(),
                 words,
@@ -3569,6 +3604,7 @@ struct Parsed {
     og_description: String,
     og_image: String,
     html_lang: String,
+    hreflangs: Vec<HreflangAlternate>,
     h1s: Vec<String>,
     words: usize,
     /// Every anchor href in document order, independent of the evidence cap.
@@ -3772,6 +3808,7 @@ fn parse_html_staged(
     let mut og_description = String::new();
     let mut og_image = String::new();
     let mut html_lang = String::new();
+    let mut hreflangs = Vec::new();
     let mut h1s = Vec::new();
     let mut links: Vec<LinkRef> = Vec::new();
     let mut anchors = Vec::new();
@@ -3878,11 +3915,24 @@ fn parse_html_staged(
                     }
                 }
                 "link" => {
-                    if element.attr("rel").is_some_and(|rel| {
-                        rel.split_whitespace()
+                    if let Some(rel) = element.attr("rel") {
+                        if rel
+                            .split_whitespace()
                             .any(|token| token.eq_ignore_ascii_case("canonical"))
-                    }) {
-                        canonicals.push(element.attr("href").map(str::to_string));
+                        {
+                            canonicals.push(element.attr("href").map(str::to_string));
+                        }
+                        if hreflangs.len() < 64
+                            && rel
+                                .split_whitespace()
+                                .any(|token| token.eq_ignore_ascii_case("alternate"))
+                            && let Some(lang) = element.attr("hreflang")
+                        {
+                            hreflangs.push(HreflangAlternate {
+                                lang: clean(lang),
+                                href: element.attr("href").map(clean).unwrap_or_default(),
+                            });
+                        }
                     }
                 }
                 "img" => {
@@ -3971,6 +4021,7 @@ fn parse_html_staged(
         og_description,
         og_image,
         html_lang,
+        hreflangs,
         h1s,
         words,
         links,
@@ -4633,6 +4684,7 @@ pub fn sample_pages() -> Vec<Page> {
         og_description: "Example summary".into(),
         og_image: "https://example.com/og.png".into(),
         html_lang: "en".into(),
+        hreflangs: Vec::new(),
         h1s: Vec::new(),
         noindex: false,
         words: 0,
@@ -4793,6 +4845,7 @@ pub fn indexability_sample_pages() -> Vec<Page> {
         og_description: "Example summary".into(),
         og_image: "https://example.com/og.png".into(),
         html_lang: "en".into(),
+        hreflangs: Vec::new(),
         h1s: Vec::new(),
         noindex: false,
         words: 0,
@@ -6623,12 +6676,20 @@ mod tests {
     #[test]
     fn html_parser_extracts_open_graph_tags() {
         let parsed = parse_html(
-            "<!doctype html><html lang=\"en-US\"><head><meta property=\"og:title\" content=\"Calm Toad\"><meta property=\"og:description\" content=\"Fast SEO spider\"><meta property=\"og:image\" content=\"https://calmtoad.com/og.png\"></head><body><p>Hello</p></body></html>",
+            "<!doctype html><html lang=\"en-US\"><head><meta property=\"og:title\" content=\"Calm Toad\"><meta property=\"og:description\" content=\"Fast SEO spider\"><meta property=\"og:image\" content=\"https://calmtoad.com/og.png\"><link rel=\"alternate\" hreflang=\"en-US\" href=\"https://calmtoad.com/\"><link rel=\"alternate\" hreflang=\"x-default\" href=\"https://calmtoad.com/\"></head><body><p>Hello</p></body></html>",
         );
         assert_eq!(parsed.html_lang, "en-US");
         assert_eq!(parsed.og_title, "Calm Toad");
         assert_eq!(parsed.og_description, "Fast SEO spider");
         assert_eq!(parsed.og_image, "https://calmtoad.com/og.png");
+        assert_eq!(parsed.hreflangs.len(), 2);
+        assert_eq!(parsed.hreflangs[0].lang, "en-US");
+        assert_eq!(parsed.hreflangs[1].lang, "x-default");
+        assert!(is_valid_og_image_url("https://calmtoad.com/og.png"));
+        assert!(!is_valid_og_image_url("/og.png"));
+        assert!(is_valid_hreflang("en-US"));
+        assert!(is_valid_hreflang("x-default"));
+        assert!(!is_valid_hreflang("english"));
     }
 
     #[test]

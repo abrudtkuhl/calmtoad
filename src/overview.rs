@@ -203,6 +203,7 @@ pub(super) enum ReviewKind {
     ContentSimilar,
     LinkFinding,
     SitemapLastmodHygiene,
+    InvalidHreflang,
     TitleTooLong,
     TitleTooShort,
     LlmsTxt,
@@ -210,6 +211,7 @@ pub(super) enum ReviewKind {
     MetaTooShort,
     MissingAlt,
     MissingOpenGraph,
+    InvalidOpenGraphImage,
     MissingHtmlLang,
     Redirect,
 }
@@ -245,6 +247,7 @@ impl ReviewKind {
             Self::ContentSimilar => 32,
             Self::LinkFinding => 30,
             Self::SitemapLastmodHygiene => 28,
+            Self::InvalidHreflang => 26,
             Self::TitleTooLong => 25,
             Self::TitleTooShort => 24,
             Self::LlmsTxt => 23,
@@ -252,6 +255,7 @@ impl ReviewKind {
             Self::MetaTooShort => 21,
             Self::MissingAlt => 20,
             Self::MissingOpenGraph => 19,
+            Self::InvalidOpenGraphImage => 19,
             Self::MissingHtmlLang => 19,
             Self::Redirect => 18,
         }
@@ -287,6 +291,7 @@ impl ReviewKind {
             | Self::ContentSimilar
             | Self::LinkFinding
             | Self::SitemapLastmodHygiene
+            | Self::InvalidHreflang
             | Self::TitleTooLong
             | Self::TitleTooShort
             | Self::LlmsTxt
@@ -294,6 +299,7 @@ impl ReviewKind {
             | Self::MetaTooShort
             | Self::MissingAlt
             | Self::MissingOpenGraph
+            | Self::InvalidOpenGraphImage
             | Self::MissingHtmlLang
             | Self::Redirect => Signal::Amber,
         }
@@ -455,6 +461,14 @@ impl ReviewKind {
             Self::MissingOpenGraph => &[
                 "Add <meta property=\"og:title\" content=\"...\">, <meta property=\"og:description\" content=\"...\">, and <meta property=\"og:image\" content=\"https://...\"> inside <head>.",
                 "Use an absolute HTTPS URL for og:image (1200×630 px renders cleanly across Slack, X, LinkedIn, and iMessage).",
+            ],
+            Self::InvalidOpenGraphImage => &[
+                "Replace relative or malformed og:image values with an absolute HTTPS URL (for example, https://example.com/og.png).",
+                "Social platforms like Slack, X, LinkedIn, and iMessage ignore relative og:image paths and show a blank preview.",
+            ],
+            Self::InvalidHreflang => &[
+                "Use valid BCP 47 language codes (such as en, en-US, fr, or x-default) on <link rel=\"alternate\" hreflang=\"...\"> tags.",
+                "Ensure every hreflang alternate includes a non-empty href pointing to the localized URL.",
             ],
             Self::MissingHtmlLang => &[
                 "Add a BCP 47 lang attribute to the root <html> element (for example, <html lang=\"en\">).",
@@ -869,7 +883,9 @@ pub(super) fn build(
     let mut canonical_review = Tally::default();
     let mut images = Tally::default();
     let mut missing_og = Tally::default();
+    let mut invalid_og_image = Tally::default();
     let mut missing_lang = Tally::default();
+    let mut invalid_hreflang = Tally::default();
     let mut thin_raw_html = Tally::default();
     let mut links = Tally::default();
     let mut auditable_count = 0_usize;
@@ -937,8 +953,18 @@ pub(super) fn build(
             {
                 missing_og.add(page);
             }
+            if !page.og_image.is_empty() && !crawl::is_valid_og_image_url(&page.og_image) {
+                invalid_og_image.add(page);
+            }
             if page.html_lang.is_empty() {
                 missing_lang.add(page);
+            }
+            if page
+                .hreflangs
+                .iter()
+                .any(|alt| !crawl::is_valid_hreflang(&alt.lang) || alt.href.is_empty())
+            {
+                invalid_hreflang.add(page);
             }
             if calmtoad::aeo::is_thin_raw_html_for_ai(page.status, &page.content_type, page.words) {
                 thin_raw_html.add(page);
@@ -1089,7 +1115,9 @@ pub(super) fn build(
         &canonical_review,
         &images,
         &missing_og,
+        &invalid_og_image,
         &missing_lang,
+        &invalid_hreflang,
         &thin_raw_html,
         &links,
         content_partial,
@@ -1116,7 +1144,9 @@ fn model_from(
     canonical_review: &Tally,
     images: &Tally,
     missing_og: &Tally,
+    invalid_og_image: &Tally,
     missing_lang: &Tally,
+    invalid_hreflang: &Tally,
     thin_raw_html: &Tally,
     links: &Tally,
     content_partial: usize,
@@ -1649,6 +1679,28 @@ fn model_from(
         missing_og,
         auditable_eligible,
         ReviewTarget::Meta,
+        None,
+    );
+    push_field(
+        &mut review,
+        ReviewKind::InvalidOpenGraphImage,
+        "page has a relative or invalid og:image URL",
+        "pages have relative or invalid og:image URLs",
+        "Social apps and messaging previews ignore relative og:image paths and require an absolute http:// or https:// URL.",
+        invalid_og_image,
+        auditable_eligible,
+        ReviewTarget::Meta,
+        None,
+    );
+    push_field(
+        &mut review,
+        ReviewKind::InvalidHreflang,
+        "page has an invalid hreflang tag",
+        "pages have invalid hreflang tags",
+        "Malformed hreflang language codes or empty href targets prevent search engines from matching localized pages.",
+        invalid_hreflang,
+        auditable_eligible,
+        ReviewTarget::InternalFindings,
         None,
     );
     push_field(
@@ -2242,6 +2294,72 @@ fn optional_rows(
         }
     };
     rows.push(link_checks);
+
+    let aeo_files = if state.robots_txt.is_some() || state.llms_txt.is_some() {
+        let mut parts = Vec::new();
+        let mut findings = 0usize;
+        if let Some(robots_txt) = state.robots_txt.as_deref() {
+            let blocked = calmtoad::aeo::audit_robots_ai_bots(robots_txt, calmtoad::aeo::KEY_PATHS)
+                .blocked_search_bots()
+                .len();
+            if blocked > 0 {
+                findings += 1;
+                parts.push(format!(
+                    "{blocked} AI search {} blocked",
+                    if blocked == 1 { "bot" } else { "bots" }
+                ));
+            } else {
+                parts.push("AI search bots allowed".into());
+            }
+        }
+        if let Some(llms) = state.llms_txt.as_ref() {
+            match llms {
+                calmtoad::aeo::LlmsTxtStatus::Present { bytes } => {
+                    parts.push(format!("/llms.txt present ({bytes} B)"));
+                }
+                calmtoad::aeo::LlmsTxtStatus::Missing => {
+                    findings += 1;
+                    parts.push("/llms.txt missing".into());
+                }
+                calmtoad::aeo::LlmsTxtStatus::Error { status } => {
+                    findings += 1;
+                    parts.push(format!("/llms.txt HTTP {status}"));
+                }
+            }
+        }
+        let status = if findings > 0 {
+            CheckStatus::Findings
+        } else {
+            CheckStatus::Clean
+        };
+        OptionalRow {
+            key: "overview-aeo-files",
+            label: "AI crawler files",
+            status,
+            signal: status_signal(status),
+            affected: findings,
+            eligible: usize::from(state.robots_txt.is_some())
+                + usize::from(state.llms_txt.is_some()),
+            partial: 0,
+            unit: Unit::Files,
+            note: parts.join(" · "),
+            target: None,
+        }
+    } else {
+        OptionalRow {
+            key: "overview-aeo-files",
+            label: "AI crawler files",
+            status: CheckStatus::NotRun,
+            signal: Signal::Muted,
+            affected: 0,
+            eligible: 0,
+            partial: 0,
+            unit: Unit::Files,
+            note: "Not probed in this run".into(),
+            target: None,
+        }
+    };
+    rows.push(aeo_files);
     rows
 }
 

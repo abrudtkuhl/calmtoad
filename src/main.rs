@@ -3170,7 +3170,9 @@ fn mcp_finding_key(kind: overview::ReviewKind) -> &'static str {
         MetaTooShort => "meta_too_short",
         MissingAlt => "missing_alt",
         MissingOpenGraph => "missing_open_graph",
+        InvalidOpenGraphImage => "invalid_open_graph_image",
         MissingHtmlLang => "missing_html_lang",
+        InvalidHreflang => "invalid_hreflang",
         AiSearchBotsBlocked => "ai_search_bots_blocked",
         ThinRawHtmlForAi => "thin_raw_html_for_ai",
         SitemapLastmodHygiene => "sitemap_lastmod_hygiene",
@@ -3185,12 +3187,15 @@ fn mcp_finding_category(kind: overview::ReviewKind) -> FindingCategory {
         HomepageError | ServerError | FetchFailure | ClientError | Redirect => {
             FindingCategory::Response
         }
-        Noindex | AiSearchBotsBlocked | LlmsTxt => FindingCategory::Indexing,
+        Noindex | AiSearchBotsBlocked | LlmsTxt | InvalidHreflang => FindingCategory::Indexing,
         CanonicalElsewhere | CanonicalReview => FindingCategory::Canonicals,
         MissingTitle | DuplicateTitle | TitleTooLong | TitleTooShort => FindingCategory::Titles,
-        MissingMeta | DuplicateMeta | MetaTooLong | MetaTooShort | MissingOpenGraph => {
-            FindingCategory::MetaDescriptions
-        }
+        MissingMeta
+        | DuplicateMeta
+        | MetaTooLong
+        | MetaTooShort
+        | MissingOpenGraph
+        | InvalidOpenGraphImage => FindingCategory::MetaDescriptions,
         MissingH1 | MultipleH1 | DuplicateH1 => FindingCategory::H1,
         MissingAlt => FindingCategory::Images,
         BrokenLinks | LinkFinding => FindingCategory::Links,
@@ -12158,6 +12163,17 @@ fn overview_actions(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
                 .disabled(state.phase.active() || !has_pages)
                 .on_select(cloud::open_cloud_bar),
         )
+        .item(
+            rune_kit::MenuItem::new("Issues & pages (JSON)…")
+                .description(
+                    "Structured JSON of all issues and captured pages for scripts or AI agents",
+                )
+                .disabled(state.phase.active() || !has_pages)
+                .on_select_tx(|state: &mut State, tx: &mut Tx| {
+                    state.export_menu_open = false;
+                    export_overview_json(state, tx);
+                }),
+        )
         .build(k, layer);
     let issue_count = state.overview_model.review.len();
     row()
@@ -12828,6 +12844,111 @@ fn export_overview_csv(state: &mut State, tx: &mut Tx) {
         "Internal URLs",
         "internal-urls",
         scope,
+    );
+}
+
+fn build_export_json(state: &State) -> String {
+    let issues: Vec<serde_json::Value> = state
+        .overview_model
+        .review
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "kind": mcp_finding_key(item.kind),
+                "title": item.title,
+                "why": item.why,
+                "affected": item.affected,
+                "eligible": item.eligible,
+                "urls": item.urls,
+            })
+        })
+        .collect();
+    let pages: Vec<serde_json::Value> = state
+        .pages
+        .iter()
+        .map(|page| {
+            serde_json::json!({
+                "url": page.url,
+                "status": page.status,
+                "content_type": page.content_type,
+                "title": page.title,
+                "meta_description": page.meta_description,
+                "h1s": page.h1s,
+                "canonical": page.canonical,
+                "words": page.words,
+                "html_lang": page.html_lang,
+                "og_title": page.og_title,
+                "og_description": page.og_description,
+                "og_image": page.og_image,
+                "hreflangs": page.hreflangs,
+                "indexability": page.indexability.label.text(),
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "seed": state.run.as_ref().map(|r| r.seed.as_str()).unwrap_or(""),
+        "host": state.run.as_ref().map(|r| r.host.as_str()).unwrap_or(""),
+        "captured_pages": state.pages.len(),
+        "llms_txt": state.llms_txt,
+        "issues": issues,
+        "pages": pages,
+    });
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+}
+
+fn export_overview_json(state: &mut State, tx: &mut Tx) {
+    if state.phase.active() || state.pages.is_empty() {
+        return;
+    }
+    let json = build_export_json(state);
+    let host = state
+        .run
+        .as_ref()
+        .map_or_else(|| "site".to_string(), |run| run.host.clone());
+    let file_name = format!(
+        "calmtoad-{}.json",
+        host.chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' {
+                    ch
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+    );
+    let options = FileDialogOptions {
+        title: "Save issues and pages as JSON".into(),
+        file_name: Some(file_name),
+        ..Default::default()
+    }
+    .filter("JSON files", &["json"]);
+    state.export_notice = None;
+    tx.save_file(
+        options,
+        move |state: &mut State, result, _tx| match result {
+            Ok(Some(path)) => {
+                let path = if path.extension().is_some() {
+                    path
+                } else {
+                    path.with_extension("json")
+                };
+                let cancel = AtomicBool::new(false);
+                state.export_notice = Some(
+                    match write_inventory_file(json.as_bytes(), &path, &cancel) {
+                        InventoryWriteOutcome::Complete(name) => {
+                            Ok(format!("Saved JSON to {name}"))
+                        }
+                        InventoryWriteOutcome::Failed(error) => Err(error.replace("CSV", "JSON")),
+                        InventoryWriteOutcome::Cancelled => Err("The JSON was not saved.".into()),
+                    },
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                state.export_notice = Some(Err(format!("Could not save JSON: {error}")));
+            }
+        },
     );
 }
 
@@ -20450,6 +20571,19 @@ fn page_fields(k: &Kit, state: &State, page: &Page) -> El {
         ))
         .child(detail_field_copy(
             k,
+            "Hreflang",
+            &if known && !page.hreflangs.is_empty() {
+                page.hreflangs
+                    .iter()
+                    .map(|alt| alt.lang.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                String::new()
+            },
+        ))
+        .child(detail_field_copy(
+            k,
             "Open Graph title",
             if known { &page.og_title } else { "" },
         ))
@@ -26552,6 +26686,7 @@ mod tests {
             og_description: String::new(),
             og_image: String::new(),
             html_lang: String::new(),
+            hreflangs: Vec::new(),
             h1s: vec!["Rendered heading".into()],
             noindex: assessment.has_noindex(),
             words: 2,
@@ -26695,6 +26830,7 @@ mod tests {
             og_description: String::new(),
             og_image: String::new(),
             html_lang: String::new(),
+            hreflangs: Vec::new(),
             h1s: vec!["Shell heading".into()],
             noindex: assessment.has_noindex(),
             words: 2,
@@ -31219,5 +31355,45 @@ mod tests {
         );
         let sm_row = sitemap_url_row(&state.sitemap.urls[0]);
         assert_eq!(sm_row[4], "2026-12-01");
+
+        // Relative og:image, invalid hreflang, AI crawler files optional row, and JSON export.
+        state.pages[0].og_image = "/relative-og.png".into();
+        state.pages[0].hreflangs = vec![calmtoad::crawl::HreflangAlternate {
+            lang: "english".into(),
+            href: "https://example.com/".into(),
+        }];
+        state.robots_txt = Some("User-agent: *\nAllow: /\n".into());
+        state.llms_txt = Some(calmtoad::aeo::LlmsTxtStatus::Present { bytes: 256 });
+        state.counts_dirty = true;
+        let _ = refresh_counts(&mut state, true);
+
+        let review = &state.overview_model.review;
+        assert!(
+            review
+                .iter()
+                .any(|item| item.kind == overview::ReviewKind::InvalidOpenGraphImage)
+        );
+        assert!(
+            review
+                .iter()
+                .any(|item| item.kind == overview::ReviewKind::InvalidHreflang)
+        );
+        let aeo_row = state
+            .overview_model
+            .optional
+            .iter()
+            .find(|r| r.key == "overview-aeo-files")
+            .expect("AI crawler files row");
+        assert_eq!(aeo_row.status, overview::CheckStatus::Clean);
+        assert!(aeo_row.note.contains("/llms.txt present (256 B)"));
+
+        let exported: serde_json::Value =
+            serde_json::from_str(&build_export_json(&state)).expect("valid export JSON");
+        assert_eq!(exported["captured_pages"], state.pages.len());
+        assert!(!exported["issues"].as_array().unwrap().is_empty());
+        assert_eq!(
+            exported["pages"].as_array().unwrap().len(),
+            state.pages.len()
+        );
     }
 }

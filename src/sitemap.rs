@@ -2149,6 +2149,7 @@ mod tests {
             og_description: String::new(),
             og_image: String::new(),
             html_lang: String::new(),
+            hreflangs: Vec::new(),
             h1s: Vec::new(),
             noindex: assessment.has_noindex(),
             words: 0,

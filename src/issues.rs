@@ -618,7 +618,9 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
                 | ReviewKind::Noindex
                 | ReviewKind::MissingAlt
                 | ReviewKind::MissingOpenGraph
+                | ReviewKind::InvalidOpenGraphImage
                 | ReviewKind::MissingHtmlLang
+                | ReviewKind::InvalidHreflang
                 | ReviewKind::AiSearchBotsBlocked
                 | ReviewKind::ThinRawHtmlForAi
                 | ReviewKind::SitemapLastmodHygiene
@@ -893,6 +895,24 @@ pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Opt
             }
             (!missing.is_empty()).then(|| format!("Missing {}", missing.join(", ")))
         }
+        ReviewKind::InvalidOpenGraphImage => (!page.og_image.is_empty()
+            && !crawl::is_valid_og_image_url(&page.og_image))
+        .then(|| format!("og:image = \"{}\"", truncate_inline(&page.og_image, 72))),
+        ReviewKind::InvalidHreflang => page.hreflangs.iter().find_map(|alt| {
+            if !crawl::is_valid_hreflang(&alt.lang) {
+                Some(format!(
+                    "hreflang=\"{}\" (invalid code)",
+                    truncate_inline(&alt.lang, 32)
+                ))
+            } else if alt.href.is_empty() {
+                Some(format!(
+                    "hreflang=\"{}\" (missing href)",
+                    truncate_inline(&alt.lang, 32)
+                ))
+            } else {
+                None
+            }
+        }),
         ReviewKind::MissingHtmlLang => page
             .html_lang
             .is_empty()
