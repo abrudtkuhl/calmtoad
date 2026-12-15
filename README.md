@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/abrudtkuhl/calmtoad/main/scripts/in
 
 Each Mac download is also available as a `.zip` with the same name; that is the package the in-app updater uses, and most people do not need it.
 
-The Mac downloads are ad-hoc signed unless the release is built with an Apple Developer ID identity (see [Apple signing and notarization](CONTRIBUTING.md#apple-signing-and-notarization)). If you download the disk image by hand and macOS warns about an unverified developer, the install command above avoids that entirely.
+The Mac downloads are ad-hoc signed unless the release is built with an Apple Developer ID identity (see [Apple signing and notarization](CONTRIBUTING.md#apple-signing-and-notarization)). If you download the disk image by hand and macOS warns about an unverified developer, the install command above avoids that entirely. Windows releases are Authenticode-signed via SignPath Foundation when signing credentials are configured (see [Code signing policy](#code-signing-policy) and [Windows signing with SignPath](CONTRIBUTING.md#windows-signing-with-signpath)).
 
 
 ### Updates
@@ -133,6 +133,14 @@ claude mcp add --scope user --transport stdio calmtoad -- "/Applications/Calm To
 ```
 
 For Linux or Windows, use the path to the installed `calmtoad` executable instead. While Calm Toad is open, a connected assistant can start crawls without a separate approval prompt. Crawls use Calm Toad's current depth and crawl options; stop one from the main **Stop** button. **Disconnect** turns off the local listener and stops an active AI crawl. Calm Toad only accepts authenticated local connections while the app is open. See the client setup docs for [OpenCode](https://opencode.ai/docs/mcp-servers/), [Claude Code](https://code.claude.com/docs/en/mcp), [Cursor](https://cursor.com/docs/mcp), and [VS Code](https://code.visualstudio.com/docs/agent-customization/mcp-servers).
+
+### Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Project roles:** Committer, Reviewer, and Approver: Andy Brudtkuhl (`@abrudtkuhl`).
+- **Build provenance:** Signed Windows binaries are built exclusively from this public repository by `.github/workflows/release.yml` on GitHub Actions and require manual approval in SignPath before release publication.
+- **Privacy:** Calm Toad runs locally and collects no telemetry, analytics, or crash reports. It only sends network requests to websites you choose to crawl and, when update checks are enabled, to GitHub Releases to check for new versions.
 
 ### License and project name
 

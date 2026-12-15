@@ -313,6 +313,29 @@ notarizes it, staples it, and validates it. Both the app and the dmg therefore c
 their own stapled ticket. `assets/entitlements.plist` is intentionally empty; add a
 key only with the feature that needs it.
 
+### Windows signing with SignPath
+
+Without Windows signing credentials, `Calm-Toad-Windows.zip` ships an unsigned
+`Calm Toad.exe` so forks and local builds continue to work without private keys.
+
+To publish Authenticode-signed Windows downloads through SignPath Foundation, add
+these repository secrets:
+
+- `SIGNPATH_API_TOKEN` - API token for the SignPath GitHub Actions connector.
+- `SIGNPATH_ORGANIZATION_ID` - your SignPath organization ID.
+
+Optional repository variables override the default SignPath slugs if needed:
+
+- `SIGNPATH_PROJECT_SLUG` (defaults to `calmtoad`).
+- `SIGNPATH_SIGNING_POLICY_SLUG` (defaults to `release-signing`).
+- `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` (optional; omit to use the project default).
+
+When `SIGNPATH_API_TOKEN` is configured, the Windows release job uploads the
+staged `Calm Toad.exe` as a short-lived GitHub Actions artifact, submits a
+signing request to SignPath, waits up to 30 minutes for manual approval in the
+SignPath dashboard, verifies the returned Authenticode signature and timestamp
+with `Get-AuthenticodeSignature`, and then packs `Calm-Toad-Windows.zip`.
+
 ### Update signing key
 
 The app downloads `latest.json` from `releases/latest/download/` and verifies its

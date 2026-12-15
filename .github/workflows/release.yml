@@ -316,11 +316,10 @@ jobs:
             --name "${DOWNLOAD%.zip}" \
             --out dist
 
-      - name: Prepare Windows download
+      - name: Stage Windows package
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          DOWNLOAD: ${{ matrix.download }}
           VERSION: ${{ needs.create_tag.outputs.version }}
           RUST_TARGET: ${{ matrix.rust_target }}
         run: |
@@ -346,13 +345,72 @@ jobs:
 
           The source includes Cargo.lock, vendored axe-core files and notices, release and
           packaging scripts, and the GitHub Actions build workflow. Build instructions are
-          in CONTRIBUTING.md. The build does not require private keys; without Apple's
-          Developer ID credentials it produces an ad-hoc-signed Mac app.
+          in CONTRIBUTING.md. The build does not require private keys; without signing
+          credentials it produces an ad-hoc-signed Mac app and an unsigned Windows binary.
 
           The application does not require a key or password to install modified builds.
           "@
           $sourceNotice | Set-Content -Encoding utf8 "$package/SOURCE-CODE.txt"
-          Compress-Archive -Path "$package/*" -DestinationPath "dist/$env:DOWNLOAD" -Force
+
+      - name: Check SignPath configuration
+        id: signpath-config
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:SIGNPATH_API_TOKEN)) {
+            Write-Host "No SIGNPATH_API_TOKEN secret; Calm Toad.exe will remain unsigned."
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Upload unsigned Windows binary for SignPath
+        id: windows-unsigned-exe
+        if: steps.signpath-config.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-unsigned-exe
+          path: dist/Calm Toad/Calm Toad.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign Windows binary with SignPath
+        if: steps.signpath-config.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'calmtoad' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.windows-unsigned-exe.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: dist/Calm Toad
+
+      - name: Verify Windows signature
+        if: steps.signpath-config.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $exe = "dist/Calm Toad/Calm Toad.exe"
+          $sig = Get-AuthenticodeSignature -FilePath $exe
+          if ($sig.Status -ne 'Valid') {
+            throw "Expected a valid Authenticode signature on $exe, got $($sig.Status): $($sig.StatusMessage)"
+          }
+          if ($null -eq $sig.TimeStamperCertificate) {
+            throw "Expected an RFC 3161 timestamp on $exe, but TimeStamperCertificate is empty."
+          }
+          Write-Host "Verified signature by $($sig.SignerCertificate.Subject)"
+
+      - name: Archive Windows download
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          DOWNLOAD: ${{ matrix.download }}
+        run: |
+          Compress-Archive -Path "dist/Calm Toad/*" -DestinationPath "dist/$env:DOWNLOAD" -Force
 
       - uses: actions/upload-artifact@v7
         with:
