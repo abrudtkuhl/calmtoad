@@ -5,6 +5,18 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-15
+
+### Added
+
+- **Detect orphan & deep pages.** Surfaces sitemap-listed pages with zero internal inbound links (**Orphan pages**) and pages buried 4 or more clicks from the start URL (**Deep pages**) in **Issues** with inline evidence.
+- **Audit `<meta name="viewport">` and mixed content.** Flags pages missing a viewport meta tag for mobile indexing and HTTPS pages loading insecure `http://` images, scripts, or stylesheets.
+
+### Improved
+
+- **Clickable AI crawler files row.** Clicking **AI crawler files** in **Overview → All checks** when findings exist now jumps straight to the `robots.txt` AI bot or `/llms.txt` issue in **Issues**.
+- **Deterministic macOS integration tests.** Fixed a non-blocking socket inheritance race in `tests/url_list_audit.rs` on macOS/BSD.
+
 ## [0.24.0] - 2026-12-15
 
 ### Added
