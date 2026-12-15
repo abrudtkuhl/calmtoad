@@ -193,6 +193,36 @@ pub(super) fn build_snapshot(state: &State) -> Result<CloudSnapshot, String> {
                 unreachable_urls: unreachable_urls.clone(),
             });
         }
+        let mut evidence = json!({
+            "affected": candidate.affected,
+            "eligible": candidate.eligible,
+            "summary": candidate.count_text(),
+        });
+        match candidate.kind {
+            ReviewKind::AiSearchBotsBlocked => {
+                if let Some(robots_txt) = state.robots_txt.as_deref() {
+                    let report = aeo::audit_robots_ai_bots(robots_txt, aeo::KEY_PATHS);
+                    let blocked: Vec<&str> = report
+                        .blocked_search_bots()
+                        .into_iter()
+                        .map(|r| r.agent.as_str())
+                        .collect();
+                    evidence["blocked_search_bots"] = json!(blocked);
+                }
+            }
+            ReviewKind::SitemapLastmodHygiene => {
+                let hygiene = aeo::audit_sitemap_lastmod(
+                    state.sitemap.urls.iter().map(|u| u.lastmod.as_deref()),
+                );
+                evidence["hygiene"] = json!(hygiene);
+            }
+            ReviewKind::LlmsTxt => {
+                if let Some(status) = state.llms_txt.as_ref() {
+                    evidence["llms_txt"] = json!(status);
+                }
+            }
+            _ => {}
+        }
         findings.push(CloudFinding {
             key: kind.to_string(),
             kind: kind.to_string(),
@@ -200,60 +230,9 @@ pub(super) fn build_snapshot(state: &State) -> Result<CloudSnapshot, String> {
             description: candidate.why.chars().take(4000).collect(),
             severity: candidate_severity(candidate).to_string(),
             affected_urls,
-            evidence: json!({
-                "affected": candidate.affected,
-                "eligible": candidate.eligible,
-                "summary": candidate.count_text(),
-            }),
+            evidence,
             check_version: CHECK_VERSION.to_string(),
         });
-    }
-
-    // Emit AEO raw-HTML visibility check for HTML-mode crawls so Cloud can track JS-shell pages.
-    if matches!(run.rendering, RenderMode::Html) {
-        let thin_urls: Vec<String> = state
-            .pages
-            .iter()
-            .filter(|page| {
-                page.error.is_empty()
-                    && aeo::is_thin_raw_html_for_ai(page.status, &page.content_type, page.words)
-            })
-            .filter_map(|page| sanitize_url(&page.url))
-            .take(MAX_URLS_PER_LIST)
-            .collect();
-        if !thin_urls.is_empty() {
-            let kind = "ai_thin_raw_html";
-            if seen_kinds.insert(kind) {
-                checks.push(CloudCheckCoverage {
-                    kind: kind.to_string(),
-                    check_version: CHECK_VERSION.to_string(),
-                    complete,
-                    checked_urls: checked_urls.clone(),
-                    unreachable_urls: unreachable_urls.clone(),
-                });
-            }
-            findings.push(CloudFinding {
-                key: kind.to_string(),
-                kind: kind.to_string(),
-                title: format!(
-                    "{} {} almost no readable text in raw HTML",
-                    thin_urls.len(),
-                    if thin_urls.len() == 1 {
-                        "page has"
-                    } else {
-                        "pages have"
-                    }
-                ),
-                description: "Most AI search crawlers do not execute JavaScript. Pages with fewer than 40 words in raw HTML appear empty to AI answer engines; render key marketing, pricing, and docs pages server-side.".to_string(),
-                severity: "high".to_string(),
-                affected_urls: thin_urls,
-                evidence: json!({
-                    "threshold_words": 40,
-                    "capture_mode": "html"
-                }),
-                check_version: CHECK_VERSION.to_string(),
-            });
-        }
     }
 
     let settings = json!({
@@ -691,6 +670,7 @@ fn review_kind_slug(kind: ReviewKind) -> &'static str {
         ReviewKind::ContentSimilar => "similar_content",
         ReviewKind::MissingAlt => "missing_image_alt",
         ReviewKind::MissingOpenGraph => "missing_open_graph",
+        ReviewKind::MissingHtmlLang => "missing_html_lang",
         ReviewKind::AiSearchBotsBlocked => "ai_search_bots_blocked",
         ReviewKind::ThinRawHtmlForAi => "thin_raw_html_for_ai",
         ReviewKind::SitemapLastmodHygiene => "sitemap_lastmod_hygiene",

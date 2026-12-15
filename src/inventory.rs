@@ -30,6 +30,10 @@ pub const HEADERS: &[&str] = &[
     "INBOUND",
     "OUTBOUND",
     "CANONICAL",
+    "HTML LANG",
+    "OG TITLE",
+    "OG DESCRIPTION",
+    "OG IMAGE",
     "INDEXABILITY",
     "REASONS",
     "TITLE FINDING",
@@ -147,6 +151,26 @@ fn row(page: &Page, audit: &Audit, summary: &InventorySummary<'_>) -> Vec<String
         audit.inbound(page).to_string(),
         page.links.len().to_string(),
         page.canonical.clone(),
+        if known {
+            page.html_lang.clone()
+        } else {
+            String::new()
+        },
+        if known {
+            page.og_title.clone()
+        } else {
+            String::new()
+        },
+        if known {
+            page.og_description.clone()
+        } else {
+            String::new()
+        },
+        if known {
+            page.og_image.clone()
+        } else {
+            String::new()
+        },
         page.indexability.label.text().to_string(),
         page.indexability.reason_text(),
         finding(known, title_issue(page, audit)),
@@ -334,27 +358,45 @@ mod tests {
         let rows = rows(&pages, &audit, &indices, &summary);
         assert_eq!(rows.len(), pages.len());
         assert!(rows.iter().all(|row| row.len() == HEADERS.len()));
+        let col = |name: &str| {
+            HEADERS
+                .iter()
+                .position(|h| *h == name)
+                .unwrap_or_else(|| panic!("missing header {name}"))
+        };
         let pdf = rows
             .iter()
             .find(|row| row[0].ends_with("/report-2026.pdf"))
             .expect("pdf row");
-        assert_eq!(pdf[1], "200");
-        assert_eq!(pdf[7], "", "a PDF has no title finding or invented title");
-        assert_eq!(pdf[10], "", "unmeasured words stay empty, not zero");
-        assert_eq!(pdf[29], "2026-11-17T00:00:00Z");
-        assert_eq!(pdf[32], "on");
-        assert_eq!(pdf[33], "on");
-        assert_eq!(pdf[37], "2");
+        assert_eq!(pdf[col("STATUS")], "200");
+        assert_eq!(
+            pdf[col("TITLE")],
+            "",
+            "a PDF has no title finding or invented title"
+        );
+        assert_eq!(
+            pdf[col("WORDS")],
+            "",
+            "unmeasured words stay empty, not zero"
+        );
+        assert_eq!(pdf[col("HTML LANG")], "");
+        assert_eq!(pdf[col("OG TITLE")], "");
+        assert_eq!(pdf[col("RUN STARTED UTC")], "2026-11-17T00:00:00Z");
+        assert_eq!(pdf[col("RUN SITEMAPS")], "on");
+        assert_eq!(pdf[col("RUN CHECK LINKS")], "on");
+        assert_eq!(pdf[col("RUN SITEMAP URL CHECKS INCOMPLETE")], "2");
         let home = rows
             .iter()
             .find(|row| row[0] == "https://example.com/")
             .unwrap();
-        assert_eq!(home[10], "86");
-        assert_eq!(home[12], audit.inbound(&pages[0]).to_string());
+        assert_eq!(home[col("WORDS")], "86");
+        assert_eq!(home[col("HTML LANG")], "en");
+        assert_eq!(home[col("OG TITLE")], "Example");
+        assert_eq!(home[col("INBOUND")], audit.inbound(&pages[0]).to_string());
         assert!(
-            home[9].starts_with('['),
+            home[col("H1S")].starts_with('['),
             "H1s are a JSON array: {}",
-            home[9]
+            home[col("H1S")]
         );
         assert_eq!(
             home.last().map(String::as_str),

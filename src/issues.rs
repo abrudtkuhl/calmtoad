@@ -618,6 +618,7 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
                 | ReviewKind::Noindex
                 | ReviewKind::MissingAlt
                 | ReviewKind::MissingOpenGraph
+                | ReviewKind::MissingHtmlLang
                 | ReviewKind::AiSearchBotsBlocked
                 | ReviewKind::ThinRawHtmlForAi
                 | ReviewKind::SitemapLastmodHygiene
@@ -892,6 +893,10 @@ pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Opt
             }
             (!missing.is_empty()).then(|| format!("Missing {}", missing.join(", ")))
         }
+        ReviewKind::MissingHtmlLang => page
+            .html_lang
+            .is_empty()
+            .then(|| "Missing <html lang>".into()),
         ReviewKind::ThinRawHtmlForAi => Some(if page.js_app_shell {
             format!(
                 "{} {} in HTML · JS app shell",

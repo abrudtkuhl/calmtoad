@@ -210,6 +210,7 @@ pub(super) enum ReviewKind {
     MetaTooShort,
     MissingAlt,
     MissingOpenGraph,
+    MissingHtmlLang,
     Redirect,
 }
 
@@ -251,6 +252,7 @@ impl ReviewKind {
             Self::MetaTooShort => 21,
             Self::MissingAlt => 20,
             Self::MissingOpenGraph => 19,
+            Self::MissingHtmlLang => 19,
             Self::Redirect => 18,
         }
     }
@@ -292,6 +294,7 @@ impl ReviewKind {
             | Self::MetaTooShort
             | Self::MissingAlt
             | Self::MissingOpenGraph
+            | Self::MissingHtmlLang
             | Self::Redirect => Signal::Amber,
         }
     }
@@ -452,6 +455,10 @@ impl ReviewKind {
             Self::MissingOpenGraph => &[
                 "Add <meta property=\"og:title\" content=\"...\">, <meta property=\"og:description\" content=\"...\">, and <meta property=\"og:image\" content=\"https://...\"> inside <head>.",
                 "Use an absolute HTTPS URL for og:image (1200×630 px renders cleanly across Slack, X, LinkedIn, and iMessage).",
+            ],
+            Self::MissingHtmlLang => &[
+                "Add a BCP 47 lang attribute to the root <html> element (for example, <html lang=\"en\">).",
+                "Set it in your shared layout template so screen readers, search engines, and AI crawlers know the page language.",
             ],
             Self::AiSearchBotsBlocked => &[
                 "Open /robots.txt and review Disallow rules matching OAI-SearchBot, PerplexityBot, Claude-SearchBot, or User-agent: *.",
@@ -862,6 +869,7 @@ pub(super) fn build(
     let mut canonical_review = Tally::default();
     let mut images = Tally::default();
     let mut missing_og = Tally::default();
+    let mut missing_lang = Tally::default();
     let mut thin_raw_html = Tally::default();
     let mut links = Tally::default();
     let mut auditable_count = 0_usize;
@@ -928,6 +936,9 @@ pub(super) fn build(
                 || page.og_image.is_empty()
             {
                 missing_og.add(page);
+            }
+            if page.html_lang.is_empty() {
+                missing_lang.add(page);
             }
             if calmtoad::aeo::is_thin_raw_html_for_ai(page.status, &page.content_type, page.words) {
                 thin_raw_html.add(page);
@@ -1078,6 +1089,7 @@ pub(super) fn build(
         &canonical_review,
         &images,
         &missing_og,
+        &missing_lang,
         &thin_raw_html,
         &links,
         content_partial,
@@ -1104,6 +1116,7 @@ fn model_from(
     canonical_review: &Tally,
     images: &Tally,
     missing_og: &Tally,
+    missing_lang: &Tally,
     thin_raw_html: &Tally,
     links: &Tally,
     content_partial: usize,
@@ -1636,6 +1649,17 @@ fn model_from(
         missing_og,
         auditable_eligible,
         ReviewTarget::Meta,
+        None,
+    );
+    push_field(
+        &mut review,
+        ReviewKind::MissingHtmlLang,
+        "page is missing <html lang>",
+        "pages are missing <html lang>",
+        "Screen readers, search engines, and AI crawlers rely on <html lang> to detect page language accurately.",
+        missing_lang,
+        auditable_eligible,
+        ReviewTarget::InternalFindings,
         None,
     );
     push_field(

@@ -134,6 +134,8 @@ pub struct Page {
     pub og_title: String,
     pub og_description: String,
     pub og_image: String,
+    /// Root `<html lang="...">` attribute value, if present.
+    pub html_lang: String,
     pub h1s: Vec<String>,
     /// Compatibility derivative of the assessment: an applicable generic or Googlebot rule.
     /// The authoritative object is [`Page::indexability`].
@@ -3048,6 +3050,7 @@ fn crawl_engine(
                 og_title,
                 og_description,
                 og_image,
+                html_lang,
                 h1s,
                 words,
                 images,
@@ -3061,6 +3064,7 @@ fn crawl_engine(
                     parsed.og_title,
                     parsed.og_description,
                     parsed.og_image,
+                    parsed.html_lang,
                     parsed.h1s,
                     parsed.words,
                     parsed.images,
@@ -3069,6 +3073,7 @@ fn crawl_engine(
                     parsed.robots_directives,
                 ),
                 None => (
+                    String::new(),
                     String::new(),
                     String::new(),
                     String::new(),
@@ -3170,6 +3175,7 @@ fn crawl_engine(
                 og_title,
                 og_description,
                 og_image,
+                html_lang,
                 h1s,
                 noindex: indexability.has_noindex(),
                 words,
@@ -3562,6 +3568,7 @@ struct Parsed {
     og_title: String,
     og_description: String,
     og_image: String,
+    html_lang: String,
     h1s: Vec<String>,
     words: usize,
     /// Every anchor href in document order, independent of the evidence cap.
@@ -3764,6 +3771,7 @@ fn parse_html_staged(
     let mut og_title = String::new();
     let mut og_description = String::new();
     let mut og_image = String::new();
+    let mut html_lang = String::new();
     let mut h1s = Vec::new();
     let mut links: Vec<LinkRef> = Vec::new();
     let mut anchors = Vec::new();
@@ -3793,6 +3801,13 @@ fn parse_html_staged(
     for node in doc.tree.nodes() {
         match node.value() {
             Node::Element(element) => match element.name() {
+                "html" => {
+                    if html_lang.is_empty()
+                        && let Some(lang) = element.attr("lang")
+                    {
+                        html_lang = clean(lang);
+                    }
+                }
                 "title" => {
                     if title.is_none() {
                         title = ElementRef::wrap(node).map(|element| text_of(element.text()));
@@ -3955,6 +3970,7 @@ fn parse_html_staged(
         og_title,
         og_description,
         og_image,
+        html_lang,
         h1s,
         words,
         links,
@@ -4616,6 +4632,7 @@ pub fn sample_pages() -> Vec<Page> {
         og_title: "Example".into(),
         og_description: "Example summary".into(),
         og_image: "https://example.com/og.png".into(),
+        html_lang: "en".into(),
         h1s: Vec::new(),
         noindex: false,
         words: 0,
@@ -4775,6 +4792,7 @@ pub fn indexability_sample_pages() -> Vec<Page> {
         og_title: "Example".into(),
         og_description: "Example summary".into(),
         og_image: "https://example.com/og.png".into(),
+        html_lang: "en".into(),
         h1s: Vec::new(),
         noindex: false,
         words: 0,
@@ -6605,8 +6623,9 @@ mod tests {
     #[test]
     fn html_parser_extracts_open_graph_tags() {
         let parsed = parse_html(
-            "<!doctype html><html><head><meta property=\"og:title\" content=\"Calm Toad\"><meta property=\"og:description\" content=\"Fast SEO spider\"><meta property=\"og:image\" content=\"https://calmtoad.com/og.png\"></head><body><p>Hello</p></body></html>",
+            "<!doctype html><html lang=\"en-US\"><head><meta property=\"og:title\" content=\"Calm Toad\"><meta property=\"og:description\" content=\"Fast SEO spider\"><meta property=\"og:image\" content=\"https://calmtoad.com/og.png\"></head><body><p>Hello</p></body></html>",
         );
+        assert_eq!(parsed.html_lang, "en-US");
         assert_eq!(parsed.og_title, "Calm Toad");
         assert_eq!(parsed.og_description, "Fast SEO spider");
         assert_eq!(parsed.og_image, "https://calmtoad.com/og.png");

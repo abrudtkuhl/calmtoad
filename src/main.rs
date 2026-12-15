@@ -3170,6 +3170,7 @@ fn mcp_finding_key(kind: overview::ReviewKind) -> &'static str {
         MetaTooShort => "meta_too_short",
         MissingAlt => "missing_alt",
         MissingOpenGraph => "missing_open_graph",
+        MissingHtmlLang => "missing_html_lang",
         AiSearchBotsBlocked => "ai_search_bots_blocked",
         ThinRawHtmlForAi => "thin_raw_html_for_ai",
         SitemapLastmodHygiene => "sitemap_lastmod_hygiene",
@@ -3194,7 +3195,7 @@ fn mcp_finding_category(kind: overview::ReviewKind) -> FindingCategory {
         MissingAlt => FindingCategory::Images,
         BrokenLinks | LinkFinding => FindingCategory::Links,
         SitemapFile | SitemapLastmodHygiene => FindingCategory::Sitemaps,
-        Accessibility => FindingCategory::Accessibility,
+        Accessibility | MissingHtmlLang => FindingCategory::Accessibility,
         Structured => FindingCategory::StructuredData,
         ContentSame | ContentSimilar | ThinRawHtmlForAi => FindingCategory::Content,
     }
@@ -7208,6 +7209,7 @@ fn compare_sitemap_url(a: &SitemapUrl, b: &SitemapUrl, column: &str) -> std::cmp
             .then_with(|| a.issue.cmp(&b.issue))
             .then_with(|| a.url.cmp(&b.url)),
         "source" => a.sources.first().cmp(&b.sources.first()),
+        "lastmod" => a.lastmod.cmp(&b.lastmod).then_with(|| a.url.cmp(&b.url)),
         _ => a.url.cmp(&b.url),
     }
 }
@@ -16077,7 +16079,9 @@ fn export_headers(tab: Tab) -> &'static [&'static str] {
 
 fn sitemap_export_headers(view: SitemapView) -> &'static [&'static str] {
     match view {
-        SitemapView::Urls => &["ADDRESS", "STATE", "STATUS", "SOURCE", "CAPTURE", "ISSUE"],
+        SitemapView::Urls => &[
+            "ADDRESS", "STATE", "STATUS", "SOURCE", "LASTMOD", "CAPTURE", "ISSUE",
+        ],
         SitemapView::Files => &["ADDRESS", "ORIGIN", "STATE", "STATUS", "URLS", "ISSUE"],
     }
 }
@@ -16092,6 +16096,7 @@ fn sitemap_url_row(entry: &SitemapUrl) -> Vec<String> {
             entry.status.to_string()
         },
         entry.sources.join(" · "),
+        entry.lastmod.as_deref().unwrap_or("—").to_string(),
         entry.assessment.capture.csv_label(),
         if entry.issue.is_empty() {
             "OK".into()
@@ -18720,6 +18725,11 @@ fn sitemap_table(k: &Kit, state: &State) -> El {
                 .sortable(),
         )
         .column(
+            TableColumn::new("lastmod", "LASTMOD")
+                .width(108.0)
+                .sortable(),
+        )
+        .column(
             TableColumn::new("issue", "ISSUE")
                 .flex(1.8)
                 .min(160.0)
@@ -18809,6 +18819,9 @@ fn cell_sitemap_url(k: &Kit, entry: &SitemapUrl, column: &str) -> Cell {
             }
         }
         "source" => Cell::text(source_label(&entry.sources)).muted(),
+        "lastmod" => Cell::text(entry.lastmod.as_deref().unwrap_or("—").to_string())
+            .mono()
+            .muted(),
         "issue" => {
             if entry.state == UrlState::Checked
                 && !entry.issue.is_empty()
@@ -20430,6 +20443,11 @@ fn page_fields(k: &Kit, state: &State, page: &Page) -> El {
         ));
     }
     fields = fields
+        .child(detail_field_copy(
+            k,
+            "HTML lang",
+            if known { &page.html_lang } else { "" },
+        ))
         .child(detail_field_copy(
             k,
             "Open Graph title",
@@ -22103,6 +22121,7 @@ fn overview_scene_page(n: usize, host: &str) -> Page {
     );
     page.h1s = vec![format!("Page {n}: what this crawl found")];
     page.canonical = url;
+    page.html_lang = "en".into();
     page.words = 120;
     page.depth = (n % 3) as u8;
     page.images = 1;
@@ -26025,7 +26044,9 @@ mod tests {
         );
         assert_eq!(
             sitemap_export_headers(SitemapView::Urls),
-            &["ADDRESS", "STATE", "STATUS", "SOURCE", "CAPTURE", "ISSUE"]
+            &[
+                "ADDRESS", "STATE", "STATUS", "SOURCE", "LASTMOD", "CAPTURE", "ISSUE"
+            ]
         );
         let url_rows = rt
             .state
@@ -26033,9 +26054,9 @@ mod tests {
             .iter()
             .map(|index| sitemap_url_row(&rt.state.sitemap.urls[*index]))
             .collect::<Vec<_>>();
-        assert!(url_rows.iter().all(|row| row.len() == 6));
+        assert!(url_rows.iter().all(|row| row.len() == 7));
         assert!(
-            url_rows.iter().all(|row| row[4] == "HTML"),
+            url_rows.iter().all(|row| row[5] == "HTML"),
             "an HTML crawl has no browser provenance: {url_rows:?}"
         );
 
@@ -26530,6 +26551,7 @@ mod tests {
             og_title: String::new(),
             og_description: String::new(),
             og_image: String::new(),
+            html_lang: String::new(),
             h1s: vec!["Rendered heading".into()],
             noindex: assessment.has_noindex(),
             words: 2,
@@ -26672,6 +26694,7 @@ mod tests {
             og_title: String::new(),
             og_description: String::new(),
             og_image: String::new(),
+            html_lang: String::new(),
             h1s: vec!["Shell heading".into()],
             noindex: assessment.has_noindex(),
             words: 2,
@@ -31138,9 +31161,13 @@ mod tests {
         if let Some(first) = state.pages.first_mut() {
             first.words = 12;
             first.js_app_shell = true;
+            first.html_lang.clear();
             first.og_title = "Calm Toad Guide".into();
             first.og_description = "Fast local SEO crawler".into();
             first.og_image = "https://example.com/og.png".into();
+        }
+        if let Some(first_sm) = state.sitemap.urls.first_mut() {
+            first_sm.lastmod = Some("2026-12-01".into());
         }
         state.llms_txt = Some(calmtoad::aeo::LlmsTxtStatus::Missing);
         state.counts_dirty = true;
@@ -31183,5 +31210,14 @@ mod tests {
         assert_eq!(row[7], "Calm Toad Guide");
         assert_eq!(row[8], "Fast local SEO crawler");
         assert_eq!(row[9], "https://example.com/og.png");
+
+        assert!(
+            review
+                .iter()
+                .any(|item| item.kind == overview::ReviewKind::MissingHtmlLang),
+            "missing <html lang> is surfaced as an issue"
+        );
+        let sm_row = sitemap_url_row(&state.sitemap.urls[0]);
+        assert_eq!(sm_row[4], "2026-12-01");
     }
 }
