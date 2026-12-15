@@ -5,6 +5,18 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-14
+
+### Added
+
+- **Audit missing `<html lang>` attributes.** Extracts `<html lang>` during HTML parsing (no extra requests), flags pages missing a language declaration in **Issues**, and displays `HTML lang` in the **Pages** inspector.
+- **Show `<lastmod>` in Sitemaps.** Added a sortable **LASTMOD** column to the **Sitemaps → URLs** table and included `LASTMOD` in the Sitemap URLs CSV export.
+
+### Improved
+
+- **Richer Full Inventory & Cloud v2 exports.** Added `HTML LANG`, `OG TITLE`, `OG DESCRIPTION`, and `OG IMAGE` columns to the full inventory CSV export, and enriched Calm Toad Cloud v2 snapshot findings with structured AEO evidence (`blocked_search_bots`, sitemap `hygiene`, and `llms_txt` status).
+- **Updated README.** Documented the **Pages** tab, Open Graph and `<html lang>` inspection/exports, zero-API-key AEO checks, **Crawl remaining** resume, and the Sitemaps `LASTMOD` column.
+
 ## [0.22.0] - 2026-12-14
 
 ### Added
