@@ -115,6 +115,10 @@ Structured data's Pages and Blocks views also switch between All, Findings and I
 
 Use **Export CSV** above the results to save the active tab or Sitemaps view. The file includes the columns and rows currently shown, so the current search, sort, and All/Findings/Incomplete filter are applied. On Internal, the export adds a **CAPTURE** column plus **REASONS** and **EVIDENCE** so the row label can be traced back to the exact declarations. The Sitemaps URLs export also includes **CAPTURE** after **SOURCE**.
 
+## Workflows and guides
+
+- Find and fix broken links: https://calmtoad.com/guides/find-and-fix-broken-links/
+
 ## Building or improving Calm Toad
 
 Developers: see [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks, pull requests, and releases.
