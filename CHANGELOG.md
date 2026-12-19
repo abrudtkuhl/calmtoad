@@ -5,6 +5,12 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.25.1] - 2026-12-19
+
+### Fixed
+
+- **Detect sitemap-only orphan pages.** Sitemap-discovered URLs enter the crawl queue at depth 0, so the automatic **Issues** orphan check now excludes the start URL (and any 3xx redirect chain from it) instead of skipping every depth-0 page. Truly unlinked sitemap-only pages are now flagged, while the start URL, linked pages, and unvisited page-limit sitemap URLs stay excluded.
+
 ## [0.25.0] - 2026-12-15
 
 ### Added
