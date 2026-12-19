@@ -877,6 +877,48 @@ fn subtype_note(counts: &[(usize, &'static str)]) -> String {
     }
 }
 
+/// The normalized start URL and every URL reachable from it via 3xx redirects in this crawl.
+///
+/// Sitemap-only pages enter the crawl queue at depth 0, so excluding `depth == 0` would hide
+/// truly unlinked sitemap pages. Excluding the start URL and its redirect landing page instead
+/// keeps the homepage from being flagged as an orphan while still catching sitemap-only pages
+/// and non-seed redirect targets with zero internal inbound links.
+fn seed_urls(seed: &str, pages: &[Page]) -> Vec<String> {
+    if seed.is_empty() {
+        return Vec::new();
+    }
+    let start = crawl::normalize_seed(seed).unwrap_or_else(|_| seed.to_string());
+    let mut excluded = vec![start.clone()];
+    if start != seed {
+        excluded.push(seed.to_string());
+    }
+    let mut current = start;
+    for _ in 0..16 {
+        let Some(next) = pages.iter().find_map(|page| {
+            if (300..400).contains(&page.status)
+                && page.url == current
+                && !page.redirect_to.is_empty()
+            {
+                Some(page.redirect_to.as_str())
+            } else {
+                None
+            }
+        }) else {
+            break;
+        };
+        let normalized = crawl::normalize_seed(next).unwrap_or_else(|_| next.to_string());
+        if excluded.iter().any(|seen| seen == &normalized) {
+            break;
+        }
+        excluded.push(normalized.clone());
+        if normalized != next && !excluded.iter().any(|seen| seen == next) {
+            excluded.push(next.to_string());
+        }
+        current = normalized;
+    }
+    excluded
+}
+
 /// Build the Overview counts and its ranked model in one pass over the retained crawl.
 pub(super) fn build(
     state: &State,
@@ -902,6 +944,7 @@ pub(super) fn build(
     };
 
     let has_internal_graph = state.pages.iter().any(|p| !p.links.is_empty());
+    let excluded_seed_urls = seed_urls(seed, &state.pages);
     let mut title = FieldTally::default();
     let mut description = FieldTally::default();
     let mut heading = H1Tally::default();
@@ -1009,7 +1052,7 @@ pub(super) fn build(
                 mixed_content.add(page);
             }
             if has_internal_graph
-                && page.depth > 0
+                && !excluded_seed_urls.iter().any(|url| url == &page.url)
                 && state.audit.inbound(page) == 0
                 && state.sitemap.contains_url(&page.url)
             {
@@ -3165,5 +3208,214 @@ mod tests {
         assert_eq!(cluster.prefix, "/blog/*");
         assert_eq!(cluster.count, 3);
         assert_eq!(cluster.total, 4);
+    }
+
+    fn orphan_run_state(seed: &str, pages: Vec<Page>, sitemap_entries: Vec<SitemapUrl>) -> State {
+        let mut state = init();
+        state.pages = pages;
+        state.audit = Arc::new(Audit::from_pages(&state.pages));
+        let host = url::Url::parse(seed)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| "example.com".into());
+        state.run = Some(RunContext {
+            seed: seed.into(),
+            host,
+            limits: Limits {
+                max_pages: 40,
+                max_depth: 3,
+            },
+            rendering: RenderMode::Html,
+            sitemaps: true,
+            check_links: false,
+            accessibility: false,
+            started_utc: String::new(),
+            extraction_rules: Vec::new(),
+            list_total: 0,
+        });
+        state.phase = RunPhase::Completed;
+        state.sitemap.discovery_done = true;
+        for entry in sitemap_entries {
+            state.sitemap.insert_url(entry);
+        }
+        state
+    }
+
+    #[test]
+    fn orphan_check_flags_sitemap_only_page_and_ignores_linked_and_unvisited() {
+        let mut home = page("https://example.com/", &title(1), &meta(1), "Home");
+        home.depth = 0;
+        home.links = Arc::new(vec!["https://example.com/about".into()]);
+
+        let mut about = page("https://example.com/about", &title(2), &meta(2), "About");
+        about.depth = 1;
+        about.links = Arc::new(vec!["https://example.com/".into()]);
+
+        // Sitemap-only pages enter the crawl queue at depth 0.
+        let mut orphan = page("https://example.com/orphan", &title(3), &meta(3), "Orphan");
+        orphan.depth = 0;
+
+        let sitemap = vec![
+            SitemapUrl {
+                url: "https://example.com/".into(),
+                state: UrlState::Checked,
+                ..SitemapUrl::default()
+            },
+            SitemapUrl {
+                url: "https://example.com/about".into(),
+                state: UrlState::Checked,
+                ..SitemapUrl::default()
+            },
+            SitemapUrl {
+                url: "https://example.com/orphan".into(),
+                state: UrlState::Checked,
+                ..SitemapUrl::default()
+            },
+            // Unvisited sitemap URL when the crawl hits the page limit.
+            SitemapUrl {
+                url: "https://example.com/over-limit".into(),
+                state: UrlState::NotChecked,
+                issue: "Page limit".into(),
+                ..SitemapUrl::default()
+            },
+        ];
+
+        let state = orphan_run_state("https://example.com/", vec![home, about, orphan], sitemap);
+        let (_, _, model) = build(&state, false);
+        let item = model
+            .review
+            .iter()
+            .find(|item| item.kind == ReviewKind::OrphanPage)
+            .expect("sitemap-only page at depth 0 should be flagged as an orphan");
+        assert_eq!(item.affected, 1);
+        assert_eq!(item.urls, vec!["https://example.com/orphan".to_string()]);
+    }
+
+    #[test]
+    fn orphan_check_excludes_seed_url_even_with_zero_inbound_links() {
+        let mut home = page("https://example.com/", &title(1), &meta(1), "Home");
+        home.depth = 0;
+        home.links = Arc::new(vec!["https://example.com/about".into()]);
+
+        // About does not link back to the homepage, so the homepage has 0 inbound links.
+        let mut about = page("https://example.com/about", &title(2), &meta(2), "About");
+        about.depth = 1;
+
+        let sitemap = vec![
+            SitemapUrl {
+                url: "https://example.com/".into(),
+                state: UrlState::Checked,
+                ..SitemapUrl::default()
+            },
+            SitemapUrl {
+                url: "https://example.com/about".into(),
+                state: UrlState::Checked,
+                ..SitemapUrl::default()
+            },
+        ];
+
+        // Even an unnormalized seed without a trailing slash matches the normalized homepage URL.
+        let state = orphan_run_state("https://example.com", vec![home, about], sitemap);
+        let (_, _, model) = build(&state, false);
+        assert!(
+            !model
+                .review
+                .iter()
+                .any(|item| item.kind == ReviewKind::OrphanPage),
+            "start URL must not be flagged as an orphan"
+        );
+    }
+
+    #[test]
+    fn orphan_check_excludes_redirected_seed_landing_page() {
+        let mut http_apex = page("http://example.com/", "", "", "");
+        http_apex.depth = 0;
+        http_apex.status = 301;
+        http_apex.redirect_to = "https://example.com/".into();
+        http_apex.indexability = super::super::scene_complete_assessment(&http_apex);
+
+        let mut https_apex = page("https://example.com/", "", "", "");
+        https_apex.depth = 0;
+        https_apex.status = 301;
+        https_apex.redirect_to = "https://www.example.com/".into();
+        https_apex.indexability = super::super::scene_complete_assessment(&https_apex);
+
+        let mut www_home = page("https://www.example.com/", &title(1), &meta(1), "Home");
+        www_home.depth = 0;
+        www_home.links = Arc::new(vec!["https://www.example.com/about".into()]);
+
+        let mut about = page(
+            "https://www.example.com/about",
+            &title(2),
+            &meta(2),
+            "About",
+        );
+        about.depth = 1;
+
+        let sitemap = vec![
+            SitemapUrl {
+                url: "https://www.example.com/".into(),
+                state: UrlState::Checked,
+                ..SitemapUrl::default()
+            },
+            SitemapUrl {
+                url: "https://www.example.com/about".into(),
+                state: UrlState::Checked,
+                ..SitemapUrl::default()
+            },
+        ];
+
+        let state = orphan_run_state(
+            "http://example.com",
+            vec![http_apex, https_apex, www_home, about],
+            sitemap,
+        );
+        let (_, _, model) = build(&state, false);
+        assert!(
+            !model
+                .review
+                .iter()
+                .any(|item| item.kind == ReviewKind::OrphanPage),
+            "redirected start URL landing page must not be flagged as an orphan"
+        );
+    }
+
+    #[test]
+    fn orphan_check_flags_non_seed_redirect_target_with_zero_inbound_links() {
+        let mut home = page("https://example.com/", &title(1), &meta(1), "Home");
+        home.depth = 0;
+        home.links = Arc::new(vec!["https://example.com/old".into()]);
+
+        let mut old = page("https://example.com/old", "", "", "");
+        old.depth = 1;
+        old.status = 301;
+        old.redirect_to = "https://example.com/new".into();
+        old.indexability = super::super::scene_complete_assessment(&old);
+
+        let mut new_page = page("https://example.com/new", &title(2), &meta(2), "New");
+        new_page.depth = 1;
+
+        let sitemap = vec![
+            SitemapUrl {
+                url: "https://example.com/".into(),
+                state: UrlState::Checked,
+                ..SitemapUrl::default()
+            },
+            SitemapUrl {
+                url: "https://example.com/new".into(),
+                state: UrlState::Checked,
+                ..SitemapUrl::default()
+            },
+        ];
+
+        let state = orphan_run_state("https://example.com/", vec![home, old, new_page], sitemap);
+        let (_, _, model) = build(&state, false);
+        let item = model
+            .review
+            .iter()
+            .find(|item| item.kind == ReviewKind::OrphanPage)
+            .expect("non-seed redirect target with 0 inbound links should be flagged as an orphan");
+        assert_eq!(item.affected, 1);
+        assert_eq!(item.urls, vec!["https://example.com/new".to_string()]);
     }
 }
