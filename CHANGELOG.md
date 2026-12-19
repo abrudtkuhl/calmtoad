@@ -5,6 +5,19 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.25.2] - 2026-12-19
+
+### Fixed
+
+- **Honor wildcard `robots.txt` rules in the AI bot check.** The AI crawler audit now shares the crawler's wildcard matcher (`*` and `$` end-anchors, longest-match specificity, and `Allow` tie-breaking), so rules like `User-agent: *` + `Disallow: /*` and `Disallow: /*.pdf$` are caught accurately.
+- **Follow redirects on `/llms.txt`.** Redirects (`301`, `302`, `303`, `307`, `308`, relative or absolute) are now followed up to 5 hops with loop protection before classifying `/llms.txt` as present, missing, or an error.
+- **Align thin-HTML fix wording to HTML mode.** Updated the **Thin HTML for AI crawlers** fix guidance to reference **HTML mode** instead of the old "Fast mode" label.
+
+### Improved
+
+- **Surface blocked AI training bots separately in the desktop UI.** Blocked training crawlers (`GPTBot`, `ClaudeBot`, `Google-Extended`, `Meta-ExternalAgent`, `Amazonbot`, `Applebot-Extended`) now appear in **Issues** as their own **Polish** card (`robots.txt blocks N AI training bot(s)`, muted signal, with inline `Blocked: ...` evidence) and in **Overview → All checks → AI crawler files** without raising a warning when AI search bots are allowed.
+- **Expand AI bot path coverage with crawled top-level paths.** The `robots.txt` AI bot audit now tests the 4 baseline paths (`/`, `/blog/`, `/docs/`, `/pricing`) plus up to 16 unique top-level paths discovered during the crawl.
+
 ## [0.25.1] - 2026-12-19
 
 ### Fixed
