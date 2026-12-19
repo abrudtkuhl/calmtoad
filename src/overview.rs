@@ -218,6 +218,7 @@ pub(super) enum ReviewKind {
     MissingHtmlLang,
     Redirect,
     DeepPage,
+    AiTrainingBotsBlocked,
 }
 
 impl ReviewKind {
@@ -266,6 +267,7 @@ impl ReviewKind {
             Self::MissingHtmlLang => 19,
             Self::Redirect => 18,
             Self::DeepPage => 17,
+            Self::AiTrainingBotsBlocked => 16,
         }
     }
 
@@ -314,6 +316,7 @@ impl ReviewKind {
             | Self::MissingHtmlLang
             | Self::Redirect
             | Self::DeepPage => Signal::Amber,
+            Self::AiTrainingBotsBlocked => Signal::Muted,
         }
     }
 }
@@ -507,9 +510,14 @@ impl ReviewKind {
                 "Add explicit Allow: / rules for AI search bots if you want pages cited in live AI answers (you can still block training crawlers like GPTBot separately).",
                 "Re-crawl after updating robots.txt to confirm AI search bots can access key paths.",
             ],
+            Self::AiTrainingBotsBlocked => &[
+                "Review Disallow rules in /robots.txt for GPTBot, ClaudeBot, Google-Extended, Meta-ExternalAgent, Amazonbot, and Applebot-Extended.",
+                "If you intentionally opt out of AI model training, no change is needed — keep AI search bots like OAI-SearchBot and PerplexityBot allowed separately.",
+                "Note that blocking Google-Extended opts out of Gemini grounding as well as training; remove that rule if you want Gemini citations.",
+            ],
             Self::ThinRawHtmlForAi => &[
                 "Render primary page copy on the server (SSR or static generation) so the initial HTML contains full readable text.",
-                "Verify with Fast mode or curl that key headings and paragraphs appear without executing JavaScript.",
+                "Verify with HTML mode or curl that key headings and paragraphs appear without executing JavaScript.",
             ],
             Self::SitemapLastmodHygiene => &[
                 "Populate <lastmod> on each <url> entry with the page's real content modification date in ISO 8601 format (YYYY-MM-DD).",
@@ -537,6 +545,7 @@ impl ReviewKind {
                 | Self::ClientError
                 | Self::SitemapFile
                 | Self::AiSearchBotsBlocked
+                | Self::AiTrainingBotsBlocked
                 | Self::SitemapLastmodHygiene
                 | Self::LlmsTxt
                 | Self::ContentSame
@@ -1621,7 +1630,13 @@ fn model_from(
     if let Some(robots_txt) = state.robots_txt.as_deref()
         && !robots_txt.trim().is_empty()
     {
-        let report = calmtoad::aeo::audit_robots_ai_bots(robots_txt, calmtoad::aeo::KEY_PATHS);
+        let report = audit_robots_for_state(state, robots_txt);
+        let robots_url = state
+            .run
+            .as_ref()
+            .and_then(|run| url::Url::parse(&run.seed).ok())
+            .map(|u| format!("{}/robots.txt", u.origin().ascii_serialization()))
+            .unwrap_or_else(|| "/robots.txt".to_string());
         let blocked = report.blocked_search_bots();
         let total_search = report
             .results
@@ -1629,12 +1644,6 @@ fn model_from(
             .filter(|r| r.category == calmtoad::aeo::BotCategory::Search)
             .count();
         if !blocked.is_empty() {
-            let robots_url = state
-                .run
-                .as_ref()
-                .and_then(|run| url::Url::parse(&run.seed).ok())
-                .map(|u| format!("{}/robots.txt", u.origin().ascii_serialization()))
-                .unwrap_or_else(|| "/robots.txt".to_string());
             let mut item = candidate(
                 ReviewKind::AiSearchBotsBlocked,
                 format!(
@@ -1645,6 +1654,35 @@ fn model_from(
                 "Blocking AI search crawlers prevents engines like ChatGPT Search, Perplexity, and Claude Search from citing your pages.",
                 blocked.len(),
                 Some(total_search),
+                Unit::Bots,
+                Some(robots_url.clone()),
+                ReviewTarget::InternalFindings,
+                None,
+            );
+            item.urls = vec![robots_url.clone()];
+            review.push(item);
+        }
+        let blocked_training = report.blocked_training_bots();
+        let total_training = report
+            .results
+            .iter()
+            .filter(|r| r.category == calmtoad::aeo::BotCategory::Training)
+            .count();
+        if !blocked_training.is_empty() {
+            let mut item = candidate(
+                ReviewKind::AiTrainingBotsBlocked,
+                format!(
+                    "robots.txt blocks {} AI training {}",
+                    blocked_training.len(),
+                    if blocked_training.len() == 1 {
+                        "bot"
+                    } else {
+                        "bots"
+                    }
+                ),
+                "Blocking AI training crawlers is often intentional to opt out of model training. Confirm this matches your policy — Google-Extended also governs Gemini grounding.",
+                blocked_training.len(),
+                Some(total_training),
                 Unit::Bots,
                 Some(robots_url.clone()),
                 ReviewTarget::InternalFindings,
@@ -2446,10 +2484,11 @@ fn optional_rows(
         let mut parts = Vec::new();
         let mut findings = 0usize;
         let mut primary_issue = None;
+        let mut blocked_training = 0usize;
         if let Some(robots_txt) = state.robots_txt.as_deref() {
-            let blocked = calmtoad::aeo::audit_robots_ai_bots(robots_txt, calmtoad::aeo::KEY_PATHS)
-                .blocked_search_bots()
-                .len();
+            let report = audit_robots_for_state(state, robots_txt);
+            let blocked = report.blocked_search_bots().len();
+            blocked_training = report.blocked_training_bots().len();
             if blocked > 0 {
                 findings += 1;
                 primary_issue = Some(ReviewKind::AiSearchBotsBlocked);
@@ -2459,6 +2498,12 @@ fn optional_rows(
                 ));
             } else {
                 parts.push("AI search bots allowed".into());
+            }
+            if blocked_training > 0 {
+                parts.push(format!(
+                    "{blocked_training} AI training {} blocked",
+                    if blocked_training == 1 { "bot" } else { "bots" }
+                ));
             }
         }
         if let Some(llms) = state.llms_txt.as_ref() {
@@ -2483,6 +2528,9 @@ fn optional_rows(
         } else {
             CheckStatus::Clean
         };
+        let target = primary_issue
+            .or_else(|| (blocked_training > 0).then_some(ReviewKind::AiTrainingBotsBlocked))
+            .map(ReviewTarget::Issue);
         OptionalRow {
             key: "overview-aeo-files",
             label: "AI crawler files",
@@ -2494,7 +2542,7 @@ fn optional_rows(
             partial: 0,
             unit: Unit::Files,
             note: parts.join(" · "),
-            target: primary_issue.map(ReviewTarget::Issue),
+            target,
         }
     } else {
         OptionalRow {
@@ -2512,6 +2560,16 @@ fn optional_rows(
     };
     rows.push(aeo_files);
     rows
+}
+
+/// Evaluate `robots.txt` AI search and training bot access using `KEY_PATHS` plus unique
+/// top-level paths discovered in the current crawl.
+pub(super) fn audit_robots_for_state(
+    state: &State,
+    robots_txt: &str,
+) -> calmtoad::aeo::RobotsAiReport {
+    let paths = calmtoad::aeo::ai_bot_audit_paths(state.pages.iter().map(|p| p.url.as_str()));
+    calmtoad::aeo::audit_robots_ai_bots(robots_txt, &paths)
 }
 
 fn coverage_rows(state: &State, oc: &OverviewCounts, content_partial: usize) -> Vec<CoverageRow> {

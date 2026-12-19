@@ -430,11 +430,11 @@ impl Robots {
         let agent = user_agent.to_ascii_lowercase();
         let mut best = 0;
         let mut matched: Vec<&Group> = Vec::new();
-        let mut wildcard: Option<&Group> = None;
+        let mut wildcard: Vec<&Group> = Vec::new();
         for group in &groups {
             for token in &group.agents {
                 if token == "*" {
-                    wildcard = Some(group);
+                    wildcard.push(group);
                 } else if agent.contains(token.as_str()) {
                     if token.len() > best {
                         best = token.len();
@@ -446,10 +446,8 @@ impl Robots {
                 }
             }
         }
-        if matched.is_empty()
-            && let Some(group) = wildcard
-        {
-            matched.push(group);
+        if matched.is_empty() {
+            matched = wildcard;
         }
 
         let mut rules = Vec::new();
@@ -475,7 +473,7 @@ impl Robots {
     pub(crate) fn allows(&self, path: &str) -> bool {
         let mut best: Option<(usize, bool)> = None;
         for rule in &self.rules {
-            if !pattern_matches(&rule.pattern, path) {
+            if !robots_pattern_matches(&rule.pattern, path) {
                 continue;
             }
             let replace = match best {
@@ -496,7 +494,9 @@ impl Robots {
     }
 }
 
-fn pattern_matches(pattern: &str, path: &str) -> bool {
+/// Match a `robots.txt` `Allow`/`Disallow` pattern supporting `*` wildcards and trailing `$`
+/// end-anchors. Shared between the crawler and the AEO AI-bot audit.
+pub(crate) fn robots_pattern_matches(pattern: &str, path: &str) -> bool {
     if pattern.is_empty() {
         return false;
     }
@@ -504,27 +504,36 @@ fn pattern_matches(pattern: &str, path: &str) -> bool {
         Some(pattern) => (pattern, true),
         None => (pattern, false),
     };
-    let mut rest = path;
-    let mut first = true;
-    for part in pattern.split('*') {
-        if part.is_empty() {
-            first = false;
-            continue;
-        }
-        if first && !pattern.starts_with('*') {
-            if !rest.starts_with(part) {
-                return false;
-            }
-            rest = &rest[part.len()..];
-        } else {
-            let Some(index) = rest.find(part) else {
-                return false;
-            };
-            rest = &rest[index + part.len()..];
-        }
-        first = false;
+    if pattern.is_empty() {
+        return false;
     }
-    !anchored || rest.is_empty()
+    let pat = pattern.as_bytes();
+    let txt = path.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+
+    while ti < txt.len() {
+        if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if !anchored && pi == pat.len() {
+            return true;
+        } else if pi < pat.len() && pat[pi] == txt[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 pub(crate) fn request_path(url: &Url) -> Cow<'_, str> {
@@ -1403,9 +1412,7 @@ fn crawl_site_with_mode(
         && let Ok(parsed_seed) = Url::parse(&norm)
     {
         let origin = parsed_seed.origin().ascii_serialization();
-        let fetched = fetch(agent(), &format!("{origin}/llms.txt"));
-        let status =
-            crate::aeo::classify_llms_txt(fetched.status, &fetched.content_type, &fetched.body);
+        let status = fetch_llms_txt(&origin, |url| fetch(agent(), url));
         on_event(CrawlEvent::LlmsTxt(status.clone()));
         Some(status)
     } else {
@@ -1427,6 +1434,44 @@ fn crawl_site_with_mode(
     result.llms_txt = llms_txt;
     drop(browser);
     result
+}
+
+/// Probe `/llms.txt` at `origin`, following HTTP redirects (relative or absolute) up to
+/// `links::MAX_REDIRECT_HOPS` with cycle protection before classifying the final response.
+pub(crate) fn fetch_llms_txt(
+    origin: &str,
+    fetch: impl Fn(&str) -> Fetched,
+) -> crate::aeo::LlmsTxtStatus {
+    let mut url = format!("{origin}/llms.txt");
+    let mut visited = HashSet::new();
+    for hop in 0..=links::MAX_REDIRECT_HOPS {
+        if !visited.insert(url.clone()) {
+            return crate::aeo::LlmsTxtStatus::Missing;
+        }
+        let fetched = fetch(&url);
+        if matches!(fetched.status, 301 | 302 | 303 | 307 | 308) {
+            if hop == links::MAX_REDIRECT_HOPS {
+                return crate::aeo::LlmsTxtStatus::Missing;
+            }
+            let location = fetched.location.trim();
+            if location.is_empty() {
+                return crate::aeo::LlmsTxtStatus::Missing;
+            }
+            let Ok(base) = Url::parse(&url) else {
+                return crate::aeo::LlmsTxtStatus::Missing;
+            };
+            let Ok(next) = base.join(location) else {
+                return crate::aeo::LlmsTxtStatus::Missing;
+            };
+            if next.scheme() != "http" && next.scheme() != "https" {
+                return crate::aeo::LlmsTxtStatus::Missing;
+            }
+            url = next.to_string();
+            continue;
+        }
+        return crate::aeo::classify_llms_txt(fetched.status, &fetched.content_type, &fetched.body);
+    }
+    crate::aeo::LlmsTxtStatus::Missing
 }
 
 /// A shared agent keeps its connection pool (and TLS sessions) warm between crawls, so
@@ -5672,6 +5717,10 @@ mod tests {
         assert!(!robots.allows("/private/deep"));
         assert!(robots.allows("/private/ok"), "the longer Allow wins");
         assert!(!robots.allows("/guide.pdf"), "$ anchors the pattern");
+        assert!(
+            !robots.allows("/a.pdf/b.pdf"),
+            "anchored wildcard matches the final suffix even after an earlier occurrence"
+        );
         assert!(robots.allows("/guide.pdf?v=2"));
         assert!(robots.allows("/"));
         assert_eq!(robots.crawl_delay(), Some(Duration::from_millis(1_500)));
@@ -5694,6 +5743,106 @@ mod tests {
             !sitemap_between_agents.allows("/"),
             "a Sitemap directive does not split adjacent user-agent groups"
         );
+    }
+
+    #[test]
+    fn fetch_llms_txt_follows_redirects_and_stops_on_loops_or_hop_limits() {
+        let status = fetch_llms_txt("https://example.com", |url| match url {
+            "https://example.com/llms.txt" => Fetched {
+                status: 301,
+                location: "/static/llms.txt".into(),
+                ..Fetched::default()
+            },
+            "https://example.com/static/llms.txt" => Fetched {
+                status: 200,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: "# Example\n- /docs\n".into(),
+                ..Fetched::default()
+            },
+            other => panic!("unexpected url {other}"),
+        });
+        assert_eq!(status, crate::aeo::LlmsTxtStatus::Present { bytes: 17 });
+
+        let status = fetch_llms_txt("https://example.com", |url| match url {
+            "https://example.com/llms.txt" => Fetched {
+                status: 302,
+                location: "https://www.example.com/llms.txt".into(),
+                ..Fetched::default()
+            },
+            "https://www.example.com/llms.txt" => Fetched {
+                status: 308,
+                location: "https://docs.example.com/llms.txt".into(),
+                ..Fetched::default()
+            },
+            "https://docs.example.com/llms.txt" => Fetched {
+                status: 200,
+                content_type: "text/markdown".into(),
+                body: "# Docs".into(),
+                ..Fetched::default()
+            },
+            other => panic!("unexpected url {other}"),
+        });
+        assert_eq!(status, crate::aeo::LlmsTxtStatus::Present { bytes: 6 });
+
+        let status = fetch_llms_txt("https://example.com", |url| match url {
+            "https://example.com/llms.txt" => Fetched {
+                status: 301,
+                location: "/missing.txt".into(),
+                ..Fetched::default()
+            },
+            "https://example.com/missing.txt" => Fetched {
+                status: 404,
+                content_type: "text/plain".into(),
+                body: "Not Found".into(),
+                ..Fetched::default()
+            },
+            other => panic!("unexpected url {other}"),
+        });
+        assert_eq!(status, crate::aeo::LlmsTxtStatus::Missing);
+
+        let status = fetch_llms_txt("https://example.com", |url| match url {
+            "https://example.com/llms.txt" => Fetched {
+                status: 307,
+                location: "/llms-v2.txt".into(),
+                ..Fetched::default()
+            },
+            "https://example.com/llms-v2.txt" => Fetched {
+                status: 503,
+                ..Fetched::default()
+            },
+            other => panic!("unexpected url {other}"),
+        });
+        assert_eq!(status, crate::aeo::LlmsTxtStatus::Error { status: 503 });
+
+        let status = fetch_llms_txt("https://example.com", |url| match url {
+            "https://example.com/llms.txt" => Fetched {
+                status: 302,
+                location: "/a".into(),
+                ..Fetched::default()
+            },
+            "https://example.com/a" => Fetched {
+                status: 302,
+                location: "/llms.txt".into(),
+                ..Fetched::default()
+            },
+            other => panic!("unexpected url {other}"),
+        });
+        assert_eq!(status, crate::aeo::LlmsTxtStatus::Missing);
+
+        let status = fetch_llms_txt("https://example.com", |url| {
+            let hop: usize = url
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.strip_prefix("hop-"))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            Fetched {
+                status: 302,
+                location: format!("/hop-{}", hop + 1),
+                ..Fetched::default()
+            }
+        });
+        assert_eq!(status, crate::aeo::LlmsTxtStatus::Missing);
     }
 
     #[test]

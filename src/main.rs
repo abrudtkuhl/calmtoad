@@ -3178,6 +3178,7 @@ fn mcp_finding_key(kind: overview::ReviewKind) -> &'static str {
         OrphanPage => "orphan_page",
         DeepPage => "deep_page",
         AiSearchBotsBlocked => "ai_search_bots_blocked",
+        AiTrainingBotsBlocked => "ai_training_bots_blocked",
         ThinRawHtmlForAi => "thin_raw_html_for_ai",
         SitemapLastmodHygiene => "sitemap_lastmod_hygiene",
         LlmsTxt => "llms_txt",
@@ -3191,9 +3192,12 @@ fn mcp_finding_category(kind: overview::ReviewKind) -> FindingCategory {
         HomepageError | ServerError | FetchFailure | ClientError | Redirect | MixedContent => {
             FindingCategory::Response
         }
-        Noindex | AiSearchBotsBlocked | LlmsTxt | InvalidHreflang | MissingViewport => {
-            FindingCategory::Indexing
-        }
+        Noindex
+        | AiSearchBotsBlocked
+        | AiTrainingBotsBlocked
+        | LlmsTxt
+        | InvalidHreflang
+        | MissingViewport => FindingCategory::Indexing,
         CanonicalElsewhere | CanonicalReview => FindingCategory::Canonicals,
         MissingTitle | DuplicateTitle | TitleTooLong | TitleTooShort => FindingCategory::Titles,
         MissingMeta
@@ -31293,6 +31297,72 @@ mod tests {
         )
         .expect("blocked AI bots inline evidence");
         assert!(ai_ev.contains("OAI-SearchBot"));
+
+        state.robots_txt =
+            Some("User-agent: GPTBot\nDisallow: /\n\nUser-agent: ClaudeBot\nDisallow: /*\n".into());
+        state.llms_txt = Some(calmtoad::aeo::LlmsTxtStatus::Present { bytes: 128 });
+        state.counts_dirty = true;
+        let _ = refresh_counts(&mut state, true);
+
+        assert!(
+            !state
+                .overview_model
+                .review
+                .iter()
+                .any(|item| item.kind == overview::ReviewKind::AiSearchBotsBlocked),
+            "blocking only training bots must not flag AI search bots"
+        );
+        let training_issue = state
+            .overview_model
+            .review
+            .iter()
+            .find(|item| item.kind == overview::ReviewKind::AiTrainingBotsBlocked)
+            .expect("blocked AI training bots surfaced as a separate Polish card");
+        assert_eq!(training_issue.title, "robots.txt blocks 2 AI training bots");
+        assert_eq!(training_issue.tier(), overview::IssueTier::Polish);
+        assert_eq!(training_issue.signal, overview::Signal::Muted);
+        let training_ev = issues::inline_evidence(
+            &state,
+            overview::ReviewKind::AiTrainingBotsBlocked,
+            &training_issue.urls[0],
+        )
+        .expect("blocked AI training bots inline evidence");
+        assert_eq!(training_ev, "Blocked: GPTBot, ClaudeBot");
+
+        let aeo_row = state
+            .overview_model
+            .optional
+            .iter()
+            .find(|r| r.key == "overview-aeo-files")
+            .expect("AI crawler files optional row");
+        assert_eq!(aeo_row.status, overview::CheckStatus::Clean);
+        assert!(aeo_row.note.contains("AI search bots allowed"));
+        assert!(aeo_row.note.contains("2 AI training bots blocked"));
+        assert_eq!(
+            aeo_row.target,
+            Some(overview::ReviewTarget::Issue(
+                overview::ReviewKind::AiTrainingBotsBlocked
+            ))
+        );
+
+        if let Some(first) = state.pages.first_mut() {
+            first.url = "https://example.com/guides/seo-audit/".into();
+        }
+        state.robots_txt = Some("User-agent: *\nDisallow: /guides/\n".into());
+        state.counts_dirty = true;
+        let _ = refresh_counts(&mut state, true);
+        assert!(
+            state
+                .overview_model
+                .review
+                .iter()
+                .any(|item| item.kind == overview::ReviewKind::AiSearchBotsBlocked),
+            "blocking a crawled top-level path flags AI search bots"
+        );
+
+        let thin_fix = overview::ReviewKind::ThinRawHtmlForAi.fix().join(" ");
+        assert!(thin_fix.contains("HTML mode"));
+        assert!(!thin_fix.contains("Fast mode"));
 
         issues::open_issue(&mut state, Some(overview::ReviewKind::MissingOpenGraph));
         let clipboard = rune::clipboard::memory();

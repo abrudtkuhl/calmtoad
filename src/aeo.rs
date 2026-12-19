@@ -112,6 +112,62 @@ pub const AI_BOTS: &[AiBotSpec] = &[
 
 pub const KEY_PATHS: &[&str] = &["/", "/blog/", "/docs/", "/pricing"];
 
+/// Maximum number of additional top-level paths discovered from crawled URLs to test
+/// alongside `KEY_PATHS` during the `robots.txt` AI-bot audit.
+pub const MAX_CRAWLED_TOP_LEVEL_PATHS: usize = 16;
+
+/// Build the deterministic list of paths to test in the `robots.txt` AI-bot audit:
+/// the 4 baseline `KEY_PATHS` (`/`, `/blog/`, `/docs/`, `/pricing`) plus up to
+/// `MAX_CRAWLED_TOP_LEVEL_PATHS` unique top-level paths discovered during the crawl
+/// (sorted lexicographically).
+pub fn ai_bot_audit_paths<'a, I>(crawled_urls: I) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut paths: Vec<String> = KEY_PATHS.iter().map(|p| (*p).to_string()).collect();
+    let mut discovered: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    for raw in crawled_urls {
+        let path_str = if let Ok(parsed) = url::Url::parse(raw) {
+            parsed.path().to_string()
+        } else if raw.starts_with('/') {
+            raw.split(['?', '#']).next().unwrap_or("").to_string()
+        } else {
+            continue;
+        };
+        let trimmed = path_str.trim_start_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (seg, rest) = match trimmed.split_once('/') {
+            Some((head, tail)) => (head, Some(tail)),
+            None => (trimmed, None),
+        };
+        if seg.is_empty() {
+            continue;
+        }
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "blog" | "docs" | "pricing" | "robots.txt" | "sitemap.xml" | "llms.txt"
+        ) {
+            continue;
+        }
+        let is_section = rest.is_some();
+        discovered
+            .entry(lower)
+            .and_modify(|(_, section)| *section |= is_section)
+            .or_insert_with(|| (seg.to_string(), is_section));
+    }
+    for (_, (seg, is_section)) in discovered.into_iter().take(MAX_CRAWLED_TOP_LEVEL_PATHS) {
+        if is_section {
+            paths.push(format!("/{seg}/"));
+        } else {
+            paths.push(format!("/{seg}"));
+        }
+    }
+    paths
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotAccessResult {
     pub agent: String,
@@ -146,16 +202,16 @@ struct RuleGroup {
     rules: Vec<(bool, String)>, // (is_allow, path_prefix)
 }
 
-/// Evaluate `robots.txt` against all tracked AI search and training bots on key paths.
-pub fn audit_robots_ai_bots(robots_txt: &str, paths: &[&str]) -> RobotsAiReport {
+/// Evaluate `robots.txt` against all tracked AI search and training bots on the given paths.
+pub fn audit_robots_ai_bots<S: AsRef<str>>(robots_txt: &str, paths: &[S]) -> RobotsAiReport {
     let groups = parse_robots_groups(robots_txt);
     let results = AI_BOTS
         .iter()
         .map(|spec| {
             let blocked_paths = paths
                 .iter()
-                .filter(|path| !is_path_allowed(&groups, spec.agent, path))
-                .map(|path| (*path).to_string())
+                .filter(|path| !is_path_allowed(&groups, spec.agent, path.as_ref()))
+                .map(|path| path.as_ref().to_string())
                 .collect();
             BotAccessResult {
                 agent: spec.agent.to_string(),
@@ -237,20 +293,25 @@ fn is_path_allowed(groups: &[RuleGroup], agent: &str, path: &str) -> bool {
             .collect()
     };
 
-    let mut best_len = 0usize;
-    let mut allowed = true;
+    let mut best: Option<(usize, bool)> = None;
     for group in active {
-        for (is_allow, prefix) in &group.rules {
-            if path.starts_with(prefix.as_str()) {
-                let len = prefix.len();
-                if len > best_len || (len == best_len && *is_allow) {
-                    best_len = len;
-                    allowed = *is_allow;
+        for (is_allow, pattern) in &group.rules {
+            if !crate::crawl::robots_pattern_matches(pattern, path) {
+                continue;
+            }
+            let len = pattern.len();
+            let replace = match best {
+                None => true,
+                Some((best_len, best_allow)) => {
+                    len > best_len || (len == best_len && *is_allow && !best_allow)
                 }
+            };
+            if replace {
+                best = Some((len, *is_allow));
             }
         }
     }
-    allowed
+    best.is_none_or(|(_, allowed)| allowed)
 }
 
 /// True when raw HTML has almost no readable text, meaning non-JS AI crawlers see an empty shell.
@@ -350,7 +411,7 @@ pub fn classify_llms_txt(status: u16, content_type: &str, body: &str) -> LlmsTxt
                 bytes: trimmed.len(),
             }
         }
-    } else if matches!(status, 404 | 410 | 301 | 302 | 307 | 308) {
+    } else if matches!(status, 404 | 410 | 301 | 302 | 303 | 307 | 308) {
         LlmsTxtStatus::Missing
     } else {
         LlmsTxtStatus::Error { status }
@@ -451,6 +512,93 @@ Allow: /
         assert!(!is_thin_raw_html_for_ai(200, "text/html", 250));
         assert!(!is_thin_raw_html_for_ai(404, "text/html", 5));
         assert!(!is_thin_raw_html_for_ai(200, "application/json", 5));
+    }
+
+    #[test]
+    fn robots_audit_honors_wildcards_anchors_specific_overrides_and_allow_precedence() {
+        let wildcard_all = "User-agent: *\nDisallow: /*\n";
+        let report = audit_robots_ai_bots(wildcard_all, KEY_PATHS);
+        assert_eq!(report.blocked_search_bots().len(), 10);
+        assert_eq!(report.blocked_training_bots().len(), 6);
+
+        let pdf_rule = "User-agent: *\nDisallow: /*.pdf$\n";
+        let pdf_report = audit_robots_ai_bots(
+            pdf_rule,
+            &["/", "/guide.pdf", "/docs/a.pdf/b.pdf", "/guide.pdf?v=2"],
+        );
+        let oai = pdf_report
+            .results
+            .iter()
+            .find(|r| r.agent == "OAI-SearchBot")
+            .unwrap();
+        assert_eq!(
+            oai.blocked_paths,
+            vec!["/guide.pdf".to_string(), "/docs/a.pdf/b.pdf".to_string()]
+        );
+
+        let specific_override =
+            "User-agent: *\nDisallow: /*\n\nUser-agent: OAI-SearchBot\nAllow: /\n";
+        let report = audit_robots_ai_bots(specific_override, KEY_PATHS);
+        assert!(
+            !report
+                .blocked_search_bots()
+                .iter()
+                .any(|r| r.agent == "OAI-SearchBot"),
+            "OAI-SearchBot has its own Allow group overriding User-agent: *"
+        );
+        assert_eq!(report.blocked_search_bots().len(), 9);
+
+        let allow_precedence = "User-agent: *\nDisallow: /docs/*\nAllow: /docs/public/*\nDisallow: /pricing\nAllow: /pricing\n";
+        let report = audit_robots_ai_bots(
+            allow_precedence,
+            &["/", "/docs/private", "/docs/public/intro", "/pricing"],
+        );
+        let perplexity = report
+            .results
+            .iter()
+            .find(|r| r.agent == "PerplexityBot")
+            .unwrap();
+        assert_eq!(perplexity.blocked_paths, vec!["/docs/private".to_string()]);
+    }
+
+    #[test]
+    fn ai_bot_audit_paths_merges_key_paths_and_crawled_top_level_paths() {
+        assert_eq!(
+            ai_bot_audit_paths(std::iter::empty()),
+            vec!["/", "/blog/", "/docs/", "/pricing"]
+        );
+
+        let paths = ai_bot_audit_paths([
+            "https://example.com/",
+            "https://example.com/blog/post-1",
+            "https://example.com/docs/getting-started",
+            "https://example.com/pricing",
+            "https://example.com/guides/audit-sitemap/",
+            "https://example.com/guides/broken-links/",
+            "https://example.com/about",
+            "https://example.com/products",
+            "https://example.com/products/widget",
+        ]);
+        assert_eq!(
+            paths,
+            vec![
+                "/",
+                "/blog/",
+                "/docs/",
+                "/pricing",
+                "/about",
+                "/guides/",
+                "/products/",
+            ]
+        );
+
+        let many: Vec<String> = (0..30)
+            .map(|i| format!("https://example.com/sec-{i:02}/page"))
+            .collect();
+        let capped = ai_bot_audit_paths(many.iter().map(String::as_str));
+        assert_eq!(capped.len(), KEY_PATHS.len() + MAX_CRAWLED_TOP_LEVEL_PATHS);
+        assert_eq!(capped[4], "/sec-00/");
+        assert_eq!(capped.last().unwrap(), "/sec-15/");
     }
 
     #[test]

@@ -626,6 +626,7 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
                 | ReviewKind::OrphanPage
                 | ReviewKind::DeepPage
                 | ReviewKind::AiSearchBotsBlocked
+                | ReviewKind::AiTrainingBotsBlocked
                 | ReviewKind::ThinRawHtmlForAi
                 | ReviewKind::SitemapLastmodHygiene
                 | ReviewKind::LlmsTxt
@@ -773,9 +774,19 @@ fn truncate_inline(value: &str, max_chars: usize) -> String {
 pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Option<String> {
     if kind == ReviewKind::AiSearchBotsBlocked {
         let robots_txt = state.robots_txt.as_deref()?;
-        let report = calmtoad::aeo::audit_robots_ai_bots(robots_txt, calmtoad::aeo::KEY_PATHS);
+        let report = overview::audit_robots_for_state(state, robots_txt);
         let blocked: Vec<&str> = report
             .blocked_search_bots()
+            .into_iter()
+            .map(|r| r.agent.as_str())
+            .collect();
+        return (!blocked.is_empty()).then(|| format!("Blocked: {}", blocked.join(", ")));
+    }
+    if kind == ReviewKind::AiTrainingBotsBlocked {
+        let robots_txt = state.robots_txt.as_deref()?;
+        let report = overview::audit_robots_for_state(state, robots_txt);
+        let blocked: Vec<&str> = report
+            .blocked_training_bots()
             .into_iter()
             .map(|r| r.agent.as_str())
             .collect();
@@ -951,6 +962,7 @@ pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Opt
             )
         }),
         ReviewKind::AiSearchBotsBlocked
+        | ReviewKind::AiTrainingBotsBlocked
         | ReviewKind::SitemapLastmodHygiene
         | ReviewKind::LlmsTxt => None,
         ReviewKind::BrokenLinks => page.links.iter().find_map(|target| {

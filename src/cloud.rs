@@ -201,13 +201,24 @@ pub(super) fn build_snapshot(state: &State) -> Result<CloudSnapshot, String> {
         match candidate.kind {
             ReviewKind::AiSearchBotsBlocked => {
                 if let Some(robots_txt) = state.robots_txt.as_deref() {
-                    let report = aeo::audit_robots_ai_bots(robots_txt, aeo::KEY_PATHS);
+                    let report = crate::overview::audit_robots_for_state(state, robots_txt);
                     let blocked: Vec<&str> = report
                         .blocked_search_bots()
                         .into_iter()
                         .map(|r| r.agent.as_str())
                         .collect();
                     evidence["blocked_search_bots"] = json!(blocked);
+                }
+            }
+            ReviewKind::AiTrainingBotsBlocked => {
+                if let Some(robots_txt) = state.robots_txt.as_deref() {
+                    let report = crate::overview::audit_robots_for_state(state, robots_txt);
+                    let blocked: Vec<&str> = report
+                        .blocked_training_bots()
+                        .into_iter()
+                        .map(|r| r.agent.as_str())
+                        .collect();
+                    evidence["blocked_training_bots"] = json!(blocked);
                 }
             }
             ReviewKind::SitemapLastmodHygiene => {
@@ -678,6 +689,7 @@ fn review_kind_slug(kind: ReviewKind) -> &'static str {
         ReviewKind::OrphanPage => "orphan_page",
         ReviewKind::DeepPage => "deep_page",
         ReviewKind::AiSearchBotsBlocked => "ai_search_bots_blocked",
+        ReviewKind::AiTrainingBotsBlocked => "ai_training_bots_blocked",
         ReviewKind::ThinRawHtmlForAi => "thin_raw_html_for_ai",
         ReviewKind::SitemapLastmodHygiene => "sitemap_lastmod_hygiene",
         ReviewKind::LlmsTxt => "llms_txt",
