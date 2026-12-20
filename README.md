@@ -120,6 +120,7 @@ Use **Export CSV** above the results to save the active tab or Sitemaps view. Th
 - Find and fix broken links: https://calmtoad.com/guides/find-and-fix-broken-links/
 - Validate redirects after a site migration: https://calmtoad.com/guides/validate-redirects-after-a-site-migration/
 - Audit an XML sitemap and find orphan pages: https://calmtoad.com/guides/audit-xml-sitemap-and-find-orphan-pages/
+- Check AI search readiness: https://calmtoad.com/guides/check-ai-search-readiness/
 
 ## Building or improving Calm Toad
 
