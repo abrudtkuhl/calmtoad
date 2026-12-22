@@ -615,7 +615,10 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
                 | ReviewKind::ClientError
                 | ReviewKind::FetchFailure
                 | ReviewKind::Redirect
+                | ReviewKind::RedirectChain
                 | ReviewKind::Noindex
+                | ReviewKind::CanonicalTargetBroken
+                | ReviewKind::MissingFromSitemap
                 | ReviewKind::MissingAlt
                 | ReviewKind::MissingOpenGraph
                 | ReviewKind::InvalidOpenGraphImage
@@ -833,6 +836,50 @@ pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Opt
         ReviewKind::FetchFailure => {
             (!page.error.is_empty()).then(|| truncate_inline(&page.error, 80))
         }
+        ReviewKind::RedirectChain => {
+            let by_url: std::collections::HashMap<&str, &Page> =
+                state.pages.iter().map(|p| (p.url.as_str(), p)).collect();
+            let (hops, is_loop) = overview::trace_redirect_chain(page, &by_url)?;
+            let short = |raw: &str| -> String {
+                url::Url::parse(raw)
+                    .map(|u| u.path().to_string())
+                    .unwrap_or_else(|_| raw.to_string())
+            };
+            let chain = hops
+                .iter()
+                .map(|u| short(u))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            if is_loop {
+                Some(format!("Loop: {}", truncate_inline(&chain, 72)))
+            } else {
+                Some(format!(
+                    "{} hops: {}",
+                    hops.len().saturating_sub(1),
+                    truncate_inline(&chain, 68)
+                ))
+            }
+        }
+        ReviewKind::CanonicalTargetBroken => {
+            let target = state.pages.iter().find(|p| p.url == page.canonical)?;
+            let reason = if !target.error.is_empty() {
+                "fetch failed".to_string()
+            } else if (300..400).contains(&target.status) {
+                format!("{} redirect", target.status)
+            } else if target.status >= 400 {
+                format!("HTTP {}", target.status)
+            } else if target.noindex {
+                "noindex".to_string()
+            } else {
+                return None;
+            };
+            Some(format!(
+                "canonical -> {} ({})",
+                truncate_inline(&page.canonical, 56),
+                reason
+            ))
+        }
+        ReviewKind::MissingFromSitemap => Some("200 indexable · not in sitemap".into()),
         ReviewKind::Redirect => {
             if !page.redirect_to.is_empty() {
                 Some(format!(

@@ -187,9 +187,11 @@ pub(super) enum ReviewKind {
     Noindex,
     Accessibility,
     AiSearchBotsBlocked,
+    CanonicalTargetBroken,
     CanonicalElsewhere,
     CanonicalReview,
     MissingTitle,
+    RedirectChain,
     DuplicateTitle,
     MissingMeta,
     DuplicateMeta,
@@ -204,6 +206,7 @@ pub(super) enum ReviewKind {
     ContentSimilar,
     OrphanPage,
     LinkFinding,
+    MissingFromSitemap,
     SitemapLastmodHygiene,
     MissingViewport,
     InvalidHreflang,
@@ -236,9 +239,11 @@ impl ReviewKind {
             Self::Noindex => 80,
             Self::Accessibility => 75,
             Self::AiSearchBotsBlocked => 72,
+            Self::CanonicalTargetBroken => 74,
             Self::CanonicalElsewhere => 70,
             Self::CanonicalReview => 68,
             Self::MissingTitle => 65,
+            Self::RedirectChain => 62,
             Self::DuplicateTitle => 60,
             Self::MissingMeta => 55,
             Self::DuplicateMeta => 50,
@@ -253,6 +258,7 @@ impl ReviewKind {
             Self::ContentSimilar => 32,
             Self::OrphanPage => 31,
             Self::LinkFinding => 30,
+            Self::MissingFromSitemap => 29,
             Self::SitemapLastmodHygiene => 28,
             Self::MissingViewport => 27,
             Self::InvalidHreflang => 26,
@@ -285,9 +291,11 @@ impl ReviewKind {
             | Self::Accessibility => Signal::Red,
             Self::SitemapFile
             | Self::AiSearchBotsBlocked
+            | Self::CanonicalTargetBroken
             | Self::CanonicalElsewhere
             | Self::CanonicalReview
             | Self::MissingTitle
+            | Self::RedirectChain
             | Self::DuplicateTitle
             | Self::MissingMeta
             | Self::DuplicateMeta
@@ -302,6 +310,7 @@ impl ReviewKind {
             | Self::ContentSimilar
             | Self::OrphanPage
             | Self::LinkFinding
+            | Self::MissingFromSitemap
             | Self::SitemapLastmodHygiene
             | Self::MissingViewport
             | Self::InvalidHreflang
@@ -527,6 +536,18 @@ impl ReviewKind {
                 "Publish a concise Markdown file at /llms.txt linking to your key documentation, pricing, and product overview pages.",
                 "Serve /llms.txt with text/plain or text/markdown and HTTP 200 rather than an HTML SPA fallback page.",
             ],
+            Self::CanonicalTargetBroken => &[
+                "Update rel=\"canonical\" to point to a live, indexable 200 URL.",
+                "If the target URL moved, point the canonical directly at its final destination.",
+            ],
+            Self::RedirectChain => &[
+                "Update the first redirect so it points straight to the final destination in one hop.",
+                "If the chain loops back on itself, break the cycle so visitors and crawlers reach a 200 page.",
+            ],
+            Self::MissingFromSitemap => &[
+                "Add this URL to your XML sitemap so search engines discover it and track updates.",
+                "If this page should not be indexed, add a noindex directive or canonicalize it to the primary URL.",
+            ],
             Self::Redirect => &[
                 "Update internal links to point straight at the final URL.",
                 "Keep the redirect in place for visitors and links from other sites.",
@@ -547,6 +568,9 @@ impl ReviewKind {
                 | Self::AiSearchBotsBlocked
                 | Self::AiTrainingBotsBlocked
                 | Self::SitemapLastmodHygiene
+                | Self::MissingFromSitemap
+                | Self::CanonicalTargetBroken
+                | Self::RedirectChain
                 | Self::LlmsTxt
                 | Self::ContentSame
                 | Self::ContentSimilar
@@ -928,6 +952,40 @@ fn seed_urls(seed: &str, pages: &[Page]) -> Vec<String> {
     excluded
 }
 
+/// Trace a redirect chain or loop starting at `start` using crawled pages on the same host.
+/// Returns `Some((hops, is_loop))` only when the redirect has 2+ hops or loops back on itself.
+pub(super) fn trace_redirect_chain<'a>(
+    start: &'a Page,
+    by_url: &std::collections::HashMap<&'a str, &'a Page>,
+) -> Option<(Vec<&'a str>, bool)> {
+    if !(300..400).contains(&start.status) || start.redirect_to.is_empty() {
+        return None;
+    }
+    let mut hops: Vec<&'a str> = vec![start.url.as_str()];
+    let mut current: &'a str = start.redirect_to.as_str();
+    let mut is_loop = false;
+    for _ in 0..10 {
+        if hops.contains(&current) {
+            hops.push(current);
+            is_loop = true;
+            break;
+        }
+        hops.push(current);
+        let Some(next_page) = by_url.get(current) else {
+            break;
+        };
+        if !(300..400).contains(&next_page.status) || next_page.redirect_to.is_empty() {
+            break;
+        }
+        current = next_page.redirect_to.as_str();
+    }
+    if is_loop || hops.len() >= 3 {
+        Some((hops, is_loop))
+    } else {
+        None
+    }
+}
+
 /// Build the Overview counts and its ranked model in one pass over the retained crawl.
 pub(super) fn build(
     state: &State,
@@ -953,6 +1011,11 @@ pub(super) fn build(
     };
 
     let has_internal_graph = state.pages.iter().any(|p| !p.links.is_empty());
+    let has_complete_sitemap = state.sitemap.discovery_done
+        && state.sitemap.partial.is_none()
+        && !state.sitemap.urls.is_empty();
+    let page_by_url: std::collections::HashMap<&str, &Page> =
+        state.pages.iter().map(|p| (p.url.as_str(), p)).collect();
     let excluded_seed_urls = seed_urls(seed, &state.pages);
     let mut title = FieldTally::default();
     let mut description = FieldTally::default();
@@ -961,10 +1024,13 @@ pub(super) fn build(
     let mut client = Tally::default();
     let mut fetch = Tally::default();
     let mut redirect = Tally::default();
+    let mut redirect_chains = Tally::default();
     let mut homepage = Tally::default();
     let mut noindex = Tally::default();
+    let mut canonical_target_broken = Tally::default();
     let mut canonical_elsewhere = Tally::default();
     let mut canonical_review = Tally::default();
+    let mut missing_from_sitemap = Tally::default();
     let mut images = Tally::default();
     let mut missing_og = Tally::default();
     let mut invalid_og_image = Tally::default();
@@ -1008,6 +1074,10 @@ pub(super) fn build(
                     _ => {}
                 }
             }
+        }
+
+        if (300..400).contains(&page.status) && trace_redirect_chain(page, &page_by_url).is_some() {
+            redirect_chains.add(page);
         }
 
         match page.indexability.label {
@@ -1059,6 +1129,20 @@ pub(super) fn build(
             }
             if page.mixed_content > 0 {
                 mixed_content.add(page);
+            }
+            if !page.canonical.is_empty()
+                && page.canonical != page.url
+                && let Some(target) = page_by_url.get(page.canonical.as_str())
+                && (target.status >= 300 || !target.error.is_empty() || target.noindex)
+            {
+                canonical_target_broken.add(page);
+            }
+            if has_complete_sitemap
+                && !page.noindex
+                && (page.canonical.is_empty() || page.canonical == page.url)
+                && !state.sitemap.contains_url(&page.url)
+            {
+                missing_from_sitemap.add(page);
             }
             if has_internal_graph
                 && !excluded_seed_urls.iter().any(|url| url == &page.url)
@@ -1213,10 +1297,13 @@ pub(super) fn build(
         &client,
         &fetch,
         &redirect,
+        &redirect_chains,
         &homepage,
         &noindex,
+        &canonical_target_broken,
         &canonical_elsewhere,
         &canonical_review,
+        &missing_from_sitemap,
         &images,
         &missing_og,
         &invalid_og_image,
@@ -1246,10 +1333,13 @@ fn model_from(
     client: &Tally,
     fetch: &Tally,
     redirect: &Tally,
+    redirect_chains: &Tally,
     homepage: &Tally,
     noindex: &Tally,
+    canonical_target_broken: &Tally,
     canonical_elsewhere: &Tally,
     canonical_review: &Tally,
+    missing_from_sitemap: &Tally,
     images: &Tally,
     missing_og: &Tally,
     invalid_og_image: &Tally,
@@ -1403,6 +1493,39 @@ fn model_from(
         pages_eligible,
         ReviewTarget::InternalFindings,
         Some("Canonical elsewhere"),
+    );
+    push_field(
+        &mut review,
+        ReviewKind::CanonicalTargetBroken,
+        "page canonical points to a redirect, error, or noindex page",
+        "page canonicals point to redirects, errors, or noindex pages",
+        "Search engines ignore canonicals that point to broken, redirected, or noindexed URLs.",
+        canonical_target_broken,
+        auditable_eligible,
+        ReviewTarget::InternalFindings,
+        None,
+    );
+    push_pages(
+        &mut review,
+        ReviewKind::RedirectChain,
+        "page is in a redirect chain or loop",
+        "pages are in redirect chains or loops",
+        "Multi-hop redirect chains slow visitors down and waste crawl budget; loops stop crawlers completely.",
+        redirect_chains,
+        pages_eligible,
+        ReviewTarget::Response,
+        Some("Redirect"),
+    );
+    push_field(
+        &mut review,
+        ReviewKind::MissingFromSitemap,
+        "indexable page is missing from the sitemap",
+        "indexable pages are missing from the sitemap",
+        "Adding indexable pages to your XML sitemap helps search engines discover them and track updates faster.",
+        missing_from_sitemap,
+        auditable_eligible,
+        ReviewTarget::SitemapUrlsAll,
+        None,
     );
     push_pages(
         &mut review,

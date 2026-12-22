@@ -3150,8 +3150,11 @@ fn mcp_finding_key(kind: overview::ReviewKind) -> &'static str {
         SitemapFile => "sitemap_file",
         Noindex => "noindex",
         Accessibility => "accessibility",
+        CanonicalTargetBroken => "canonical_target_broken",
         CanonicalElsewhere => "canonical_elsewhere",
         CanonicalReview => "canonical_review",
+        RedirectChain => "redirect_chain",
+        MissingFromSitemap => "missing_from_sitemap",
         MissingTitle => "missing_title",
         DuplicateTitle => "duplicate_title",
         MissingMeta => "missing_meta",
@@ -3189,16 +3192,15 @@ fn mcp_finding_key(kind: overview::ReviewKind) -> &'static str {
 fn mcp_finding_category(kind: overview::ReviewKind) -> FindingCategory {
     use overview::ReviewKind::*;
     match kind {
-        HomepageError | ServerError | FetchFailure | ClientError | Redirect | MixedContent => {
-            FindingCategory::Response
-        }
+        HomepageError | ServerError | FetchFailure | ClientError | Redirect | RedirectChain
+        | MixedContent => FindingCategory::Response,
         Noindex
         | AiSearchBotsBlocked
         | AiTrainingBotsBlocked
         | LlmsTxt
         | InvalidHreflang
         | MissingViewport => FindingCategory::Indexing,
-        CanonicalElsewhere | CanonicalReview => FindingCategory::Canonicals,
+        CanonicalTargetBroken | CanonicalElsewhere | CanonicalReview => FindingCategory::Canonicals,
         MissingTitle | DuplicateTitle | TitleTooLong | TitleTooShort => FindingCategory::Titles,
         MissingMeta
         | DuplicateMeta
@@ -3209,7 +3211,7 @@ fn mcp_finding_category(kind: overview::ReviewKind) -> FindingCategory {
         MissingH1 | MultipleH1 | DuplicateH1 => FindingCategory::H1,
         MissingAlt => FindingCategory::Images,
         BrokenLinks | LinkFinding | OrphanPage | DeepPage => FindingCategory::Links,
-        SitemapFile | SitemapLastmodHygiene => FindingCategory::Sitemaps,
+        SitemapFile | SitemapLastmodHygiene | MissingFromSitemap => FindingCategory::Sitemaps,
         Accessibility | MissingHtmlLang => FindingCategory::Accessibility,
         Structured => FindingCategory::StructuredData,
         ContentSame | ContentSimilar | ThinRawHtmlForAi => FindingCategory::Content,
@@ -12184,6 +12186,15 @@ fn overview_actions(k: &Kit, state: &State, layer: &mut Vec<El>) -> El {
                     export_overview_json(state, tx);
                 }),
         )
+        .item(
+            rune_kit::MenuItem::new("Copy all issues (Markdown)")
+                .description("Grouped checklist ready for GitHub, Linear, Notion, or a PR")
+                .disabled(!has_pages)
+                .on_select_tx(|state: &mut State, tx: &mut Tx| {
+                    state.export_menu_open = false;
+                    copy_issues_markdown(state, tx);
+                }),
+        )
         .build(k, layer);
     let issue_count = state.overview_model.review.len();
     row()
@@ -12216,6 +12227,64 @@ fn copy_executive_summary(state: &mut State, tx: &mut Tx) {
     }
     tx.copy(summary);
     state.action_notice = Some("Copied crawl summary to clipboard".into());
+}
+
+fn copy_issues_markdown(state: &mut State, tx: &mut Tx) {
+    let md = format_issues_markdown(state);
+    if md.is_empty() {
+        return;
+    }
+    tx.copy(md);
+    state.action_notice = Some("Copied issues Markdown to clipboard".into());
+}
+
+fn format_issues_markdown(state: &State) -> String {
+    let Some(run) = &state.run else {
+        return String::new();
+    };
+    let review = &state.overview_model.review;
+    let mut lines = vec![
+        format!("# Calm Toad audit — {}", run.host),
+        String::new(),
+        format!(
+            "{} · {} {}",
+            overview_run_facts(state),
+            review.len(),
+            if review.len() == 1 { "issue" } else { "issues" }
+        ),
+    ];
+    if review.is_empty() {
+        lines.push(String::new());
+        lines.push("No confirmed issues found in the checks that completed.".into());
+        return lines.join("\n");
+    }
+    for tier in overview::IssueTier::ALL {
+        let items: Vec<&overview::ReviewCandidate> = issues::display_order(review)
+            .into_iter()
+            .filter(|item| item.tier() == tier)
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        lines.push(String::new());
+        lines.push(format!("## {}", tier.label()));
+        lines.push(String::new());
+        for item in items {
+            lines.push(format!(
+                "- [ ] **{}** ({}) — {}",
+                item.title,
+                item.count_text(),
+                item.why
+            ));
+            for url in item.urls.iter().take(5) {
+                lines.push(format!("  - {url}"));
+            }
+            if item.urls.len() > 5 {
+                lines.push(format!("  - … and {} more", item.urls.len() - 5));
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 fn format_executive_summary(state: &State) -> String {
@@ -31518,5 +31587,83 @@ mod tests {
                 overview::ReviewKind::AiSearchBotsBlocked
             ))
         );
+    }
+
+    #[test]
+    fn canonical_target_redirect_chain_missing_sitemap_and_markdown_export() {
+        let mut state = init();
+        load_sample(&mut state);
+
+        // 1. Canonical pointing to a 404 page on the same host.
+        let mut target_404 = overview_scene_page(20, "example.com");
+        target_404.url = "https://example.com/gone".into();
+        target_404.status = 404;
+        let mut bad_canon = overview_scene_page(21, "example.com");
+        bad_canon.url = "https://example.com/bad-canon".into();
+        bad_canon.canonical = "https://example.com/gone".into();
+
+        // 2. Two-hop redirect chain: /hop-a -> /hop-b -> /hop-c.
+        let mut hop_a = overview_scene_page(22, "example.com");
+        hop_a.url = "https://example.com/hop-a".into();
+        hop_a.status = 301;
+        hop_a.redirect_to = "https://example.com/hop-b".into();
+        let mut hop_b = overview_scene_page(23, "example.com");
+        hop_b.url = "https://example.com/hop-b".into();
+        hop_b.status = 302;
+        hop_b.redirect_to = "https://example.com/hop-c".into();
+        let mut hop_c = overview_scene_page(24, "example.com");
+        hop_c.url = "https://example.com/hop-c".into();
+
+        // 3. Indexable 200 HTML page not in a complete sitemap.
+        let mut unlisted = overview_scene_page(25, "example.com");
+        unlisted.url = "https://example.com/unlisted".into();
+        unlisted.canonical = "https://example.com/unlisted".into();
+
+        state.pages = vec![target_404, bad_canon, hop_a, hop_b, hop_c, unlisted];
+        state.sitemap = overview_scene_sitemap(&state.pages[..5], 0);
+        state.sitemap.partial = None;
+        state.counts_dirty = true;
+        let _ = refresh_counts(&mut state, true);
+
+        let review = &state.overview_model.review;
+        let broken_canon = review
+            .iter()
+            .find(|i| i.kind == overview::ReviewKind::CanonicalTargetBroken)
+            .expect("broken canonical target issue");
+        assert_eq!(broken_canon.urls, vec!["https://example.com/bad-canon"]);
+        let canon_ev = issues::inline_evidence(
+            &state,
+            overview::ReviewKind::CanonicalTargetBroken,
+            "https://example.com/bad-canon",
+        )
+        .expect("canonical evidence");
+        assert!(canon_ev.contains("HTTP 404"), "{canon_ev}");
+
+        let chain = review
+            .iter()
+            .find(|i| i.kind == overview::ReviewKind::RedirectChain)
+            .expect("redirect chain issue");
+        assert_eq!(chain.urls, vec!["https://example.com/hop-a"]);
+        let chain_ev = issues::inline_evidence(
+            &state,
+            overview::ReviewKind::RedirectChain,
+            "https://example.com/hop-a",
+        )
+        .expect("chain evidence");
+        assert!(
+            chain_ev.contains("2 hops: /hop-a -> /hop-b -> /hop-c"),
+            "{chain_ev}"
+        );
+
+        let missing_sm = review
+            .iter()
+            .find(|i| i.kind == overview::ReviewKind::MissingFromSitemap)
+            .expect("missing from sitemap issue");
+        assert_eq!(missing_sm.urls, vec!["https://example.com/unlisted"]);
+
+        let md = format_issues_markdown(&state);
+        assert!(md.starts_with("# Calm Toad audit — "));
+        assert!(md.contains("- [ ] **"));
+        assert!(md.contains("https://example.com/bad-canon"));
     }
 }
