@@ -5,6 +5,12 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-21
+
+### Added
+
+- **Add six bundled SEO workflow skills to desktop MCP.** Assistants can discover and read guides for technical SEO audits, indexability diagnosis, redirect and link QA, on-page SEO, AEO readiness, and fix verification, including through text-only MCP clients.
+
 ## [0.26.0] - 2026-12-21
 
 ### Added

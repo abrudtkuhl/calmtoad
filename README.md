@@ -141,6 +141,12 @@ claude mcp add --scope user --transport stdio calmtoad -- "/Applications/Calm To
 
 For Linux or Windows, use the path to the installed `calmtoad` executable instead. While Calm Toad is open, a connected assistant can start crawls without a separate approval prompt. Crawls use Calm Toad's current depth and crawl options; stop one from the main **Stop** button. **Disconnect** turns off the local listener and stops an active AI crawl. Calm Toad only accepts authenticated local connections while the app is open. See the client setup docs for [OpenCode](https://opencode.ai/docs/mcp-servers/), [Claude Code](https://code.claude.com/docs/en/mcp), [Cursor](https://cursor.com/docs/mcp), and [VS Code](https://code.visualstudio.com/docs/agent-customization/mcp-servers).
 
+### SEO workflow skills
+
+Calm Toad ships six guides for technical SEO audits, indexability diagnosis, redirect and link QA, on-page SEO, AEO readiness, and fix verification. Try asking your assistant, “Use Calm Toad’s technical SEO audit skill to review `https://example.com` and show the findings with URL evidence.”
+
+Agents can call `get_seo_skill` with no arguments to list the guides, then pass a name such as `technical-seo-audit` to load one. Clients that expose [MCP resources](https://modelcontextprotocol.io/specification/2025-06-18/server/resources) can also read the bundled Markdown at URIs such as `calmtoad://skills/technical-seo-audit/SKILL.md`. The guides are available through the installed executable, even while the app window is closed. Open the app and enable AI access to run crawls or read crawl results.
+
 ### Code signing policy
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).

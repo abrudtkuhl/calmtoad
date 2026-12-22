@@ -203,7 +203,7 @@ fn summary(run_id: &str) -> CrawlSummary {
 }
 
 #[test]
-fn initialize_and_tools_list_advertises_the_eight_desktop_tools() {
+fn initialize_and_tools_list_advertises_the_desktop_tools_and_seo_skills() {
     let mut lines = with_init(vec![json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -225,6 +225,13 @@ fn initialize_and_tools_list_advertises_the_eight_desktop_tools() {
     let init = &run.responses[0]["result"];
     assert_eq!(init["protocolVersion"], DEFAULT_MCP_PROTOCOL_VERSION);
     assert_eq!(init["capabilities"]["tools"]["listChanged"], false);
+    assert_eq!(init["capabilities"]["resources"], json!({}));
+    assert!(
+        init["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("get_seo_skill")
+    );
     assert_eq!(init["serverInfo"]["name"], "calmtoad-desktop-mcp");
 
     let tools = run.responses[1]["result"]["tools"]
@@ -245,6 +252,7 @@ fn initialize_and_tools_list_advertises_the_eight_desktop_tools() {
             "get_finding_evidence",
             "export_crawl",
             "get_export_status",
+            "get_seo_skill",
         ]
     );
 
@@ -282,8 +290,80 @@ fn initialize_and_tools_list_advertises_the_eight_desktop_tools() {
             .as_array()
             .unwrap()
             .len(),
-        8
+        9
     );
+}
+
+#[test]
+fn seo_skills_are_discoverable_and_readable_without_a_desktop_session() {
+    let skill_names = [
+        "technical-seo-audit",
+        "indexability-diagnosis",
+        "redirect-and-link-qa",
+        "on-page-seo",
+        "aeo-readiness",
+        "verify-seo-fixes",
+    ];
+    let mut requests = vec![
+        json!({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "resources/templates/list"}),
+        call(4, "get_seo_skill", json!({})),
+    ];
+    for (index, name) in skill_names.iter().enumerate() {
+        let id = 5 + 2 * index as i64;
+        requests.push(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "resources/read",
+            "params": {"uri": format!("calmtoad://skills/{name}/SKILL.md")},
+        }));
+        requests.push(call(id + 1, "get_seo_skill", json!({"name": name})));
+    }
+    let run = run_lines(with_init(requests), |_| Err(TransportFailure::Unavailable));
+    assert!(run.requests.is_empty());
+
+    let resources = run.responses[1]["result"]["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), skill_names.len());
+    assert_eq!(run.responses[2]["result"], json!({"resourceTemplates": []}));
+    assert_eq!(tool_data(&run.responses[3])["skills"], json!(resources));
+    for (index, name) in skill_names.iter().enumerate() {
+        let resource = &resources[index];
+        let read = &run.responses[4 + 2 * index]["result"]["contents"][0];
+        let result = &run.responses[5 + 2 * index];
+        let data = tool_data(result);
+        assert_eq!(resource["name"], *name);
+        assert_eq!(resource["mimeType"], "text/markdown");
+        assert_eq!(read["uri"], resource["uri"]);
+        assert_eq!(read["mimeType"], resource["mimeType"]);
+        assert_eq!(&data["skill"], resource);
+        assert_eq!(read["text"], data["markdown"]);
+        assert_eq!(tool_result(result)["content"][0]["text"], read["text"]);
+
+        let markdown = read["text"].as_str().unwrap();
+        let mut lines = markdown.lines();
+        assert_eq!(lines.next(), Some("---"));
+        assert_eq!(lines.next(), Some(format!("name: {name}").as_str()));
+        assert!(markdown.contains("## Working with Calm Toad Desktop MCP"));
+        assert!(serde_json::to_vec(tool_result(result)).unwrap().len() < MAX_TOOL_RESULT_BYTES);
+    }
+}
+
+#[test]
+fn seo_skill_discovery_rejects_unknown_resources_and_invalid_arguments() {
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": "file:///etc/hosts"}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": 1}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {"cursor": "unknown"}}),
+        call(5, "get_seo_skill", json!({"name": "unknown"})),
+        call(6, "get_seo_skill", json!({"name": true})),
+        call(7, "get_seo_skill", json!({"path": "/etc/hosts"})),
+    ];
+    let run = run_lines(with_init(requests), |_| Err(TransportFailure::Unavailable));
+    assert!(run.requests.is_empty());
+    assert_eq!(run.responses[1]["error"]["code"], -32002);
+    for response in &run.responses[2..] {
+        assert_eq!(response["error"]["code"], -32602);
+    }
 }
 
 #[test]
@@ -418,6 +498,10 @@ fn list_findings_pages_are_bounded_and_cover_every_item_once() {
         ));
 
         let data = tool_data(&run.responses[1]);
+        let text = tool_result(&run.responses[1])["content"][1]["text"]
+            .as_str()
+            .expect("JSON for text-only clients");
+        assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), data);
         let items = data["items"].as_array().expect("items");
         assert!(items.len() <= 30, "page exceeded the requested limit");
         assert!(
@@ -509,6 +593,10 @@ fn evidence_pages_bound_urls_facts_and_string_lengths() {
         assert!(!run.stdout.contains("Bearer secret"));
         assert!(!run.stdout.contains("alert(1)"));
         let data = tool_data(&run.responses[1]);
+        let text = tool_result(&run.responses[1])["content"][1]["text"]
+            .as_str()
+            .expect("JSON for text-only clients");
+        assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), data);
         let items = data["items"].as_array().expect("evidence items");
         assert!(items.len() <= 2);
         assert!(serde_json::to_vec(&run.responses[1]).unwrap().len() <= MAX_TOOL_RESULT_BYTES);
@@ -1032,7 +1120,7 @@ fn initialize_negotiates_supported_versions_and_requires_initialization() {
             .as_array()
             .unwrap()
             .len(),
-        8
+        9
     );
 }
 

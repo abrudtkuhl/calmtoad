@@ -1,7 +1,7 @@
 //! MCP stdio adapter for the desktop-owned Calm Toad MCP service.
 //!
 //! This module is the process boundary only. It speaks JSON-RPC over newline-delimited stdio,
-//! advertises the eight desktop tools, validates arguments, and forwards typed
+//! serves bundled SEO guides, advertises the desktop tools, validates arguments, and forwards typed
 //! [`IpcRequest`](crate::desktop_mcp::IpcRequest) values through a [`DesktopTransport`].
 //! Pairing, crawling, evidence projection, export dialogs, and the local IPC listener
 //! all belong to the desktop track. The transport implementation and the access token are
@@ -33,6 +33,8 @@ use crate::desktop_mcp::{
     IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, MAX_IPC_RESPONSE_BYTES, OverviewCounts,
     UrlEvidence,
 };
+
+mod seo_skills;
 
 /// Name reported in the MCP `initialize` response.
 pub const MCP_SERVER_NAME: &str = "calmtoad-desktop-mcp";
@@ -566,6 +568,20 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
                 self.require_initialized()?;
                 self.tools_call(params)
             }
+            "resources/list" | "resources/templates/list" | "resources/read" => {
+                self.require_initialized()?;
+                match method {
+                    "resources/read" => seo_skills::read_resource(params),
+                    "resources/list" => {
+                        validate_static_list_params(method, &params)?;
+                        Ok(seo_skills::list_resources())
+                    }
+                    _ => {
+                        validate_static_list_params(method, &params)?;
+                        Ok(json!({ "resourceTemplates": [] }))
+                    }
+                }
+            }
             _ => Err(RpcError {
                 code: -32601,
                 message: "Method not found",
@@ -612,26 +628,18 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
                 "tools": {
                     "listChanged": false,
                 },
+                "resources": {},
             },
             "serverInfo": {
                 "name": MCP_SERVER_NAME,
                 "version": MCP_SERVER_VERSION,
             },
-            "instructions": "Calm Toad desktop crawl tools. The desktop app owns pairing, crawl execution, evidence, and file export.",
+            "instructions": "For technical SEO and AEO workflows, call get_seo_skill to discover and load Calm Toad's bundled guides, or browse the server's Markdown resources. The desktop app owns pairing, crawl execution, evidence, and file export.",
         }))
     }
 
     fn tools_list(&self, params: Value) -> Result<Value, RpcError> {
-        if !params.is_null() {
-            let object = params
-                .as_object()
-                .ok_or_else(|| invalid_params("tools/list params must be an object"))?;
-            if let Some(cursor) = object.get("cursor")
-                && !cursor.is_null()
-            {
-                return Err(invalid_params("tools/list does not support a cursor"));
-            }
-        }
+        validate_static_list_params("tools/list", &params)?;
         Ok(json!({ "tools": tool_definitions() }))
     }
 
@@ -666,6 +674,7 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
             "get_finding_evidence" => self.get_finding_evidence(args),
             "export_crawl" => self.export_crawl(args),
             "get_export_status" => self.get_export_status(args),
+            "get_seo_skill" => seo_skills::get_skill(args),
             _ => Err(ToolFailure::Input(format!(
                 "unknown tool: {}",
                 safe_text(name, 64)
@@ -937,6 +946,21 @@ fn invalid_params(message: impl Into<String>) -> RpcError {
             "message": safe_text(&message.into(), MAX_MESSAGE_CHARS),
         })),
     }
+}
+
+fn validate_static_list_params(method: &str, params: &Value) -> Result<(), RpcError> {
+    if params.is_null() {
+        return Ok(());
+    }
+    let object = params
+        .as_object()
+        .ok_or_else(|| invalid_params(format!("{method} params must be an object")))?;
+    if object.get("cursor").is_some_and(|cursor| !cursor.is_null()) {
+        return Err(invalid_params(format!(
+            "{method} does not support a cursor"
+        )));
+    }
+    Ok(())
 }
 
 fn payload_mismatch(tool: &str, payload: &DesktopPayload) -> ToolFailure {
@@ -1258,9 +1282,14 @@ fn bounded_page_result(tool: &str, mut data: Value, plan: PagePlan) -> Result<Va
 }
 
 fn tool_success(tool: &str, data: Value) -> Value {
-    let summary = success_summary(tool, &data);
+    let mut content = vec![json!({"type": "text", "text": success_summary(tool, &data)})];
+    if tool != "get_seo_skill" {
+        // Some clients expose only text to the agent. Include the IDs, cursors and evidence
+        // they need for the next call. The paging budget includes both representations.
+        content.push(json!({"type": "text", "text": data.to_string()}));
+    }
     json!({
-        "content": [{"type": "text", "text": summary}],
+        "content": content,
         "structuredContent": {
             "ok": true,
             "data": data,
@@ -1291,6 +1320,7 @@ fn tool_failure(error: &DesktopError) -> Value {
 
 fn success_summary(tool: &str, data: &Value) -> String {
     match tool {
+        "get_seo_skill" => seo_skills::tool_text(data),
         "start_crawl" | "export_crawl" => {
             let request_id = data
                 .get("request_id")
@@ -1994,5 +2024,6 @@ fn tool_definitions() -> Vec<Value> {
                 "readOnlyHint": true,
             },
         }),
+        seo_skills::tool_definition(),
     ]
 }

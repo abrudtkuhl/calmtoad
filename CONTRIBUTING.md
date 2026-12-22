@@ -46,6 +46,16 @@ The app finds a browser from the usual per-platform locations. Set `CALMTOAD_BRO
 
 CI sets `CALMTOAD_REQUIRE_BROWSER=1`, which turns the suite's skip into a failure if no browser can launch. The GitHub runner images provide Chrome; if a runner image stops doing so, install Chrome there or set `CALMTOAD_BROWSER_PATH` for that job. Set the variable locally when you want to verify that the real-browser tests actually ran.
 
+The desktop MCP skill test runs the built executable over stdio without opening a window. To test a live audit and verify a fix through the desktop app, run this on a machine with an interactive desktop:
+
+```sh
+cargo test --test desktop_mcp_skill_e2e
+cargo build --bin calmtoad
+python3 scripts/test-desktop-mcp-live.py target/debug/calmtoad
+```
+
+The live test opens a temporary Calm Toad window with isolated settings and crawls a loopback fixture. On Windows, pass `target/debug/calmtoad.exe`.
+
 ## Vendored accessibility engine
 
 Accessibility checks use a pinned browser engine under `assets/axe/4.14.1/`. `axe.min.js`, its MPL-2.0 license and third-party notices are embedded in the binary; there is no runtime CDN, npm or Node.js dependency. `PROVENANCE.md` records the official source tag, npm tarball, integrity values, SHA-256 hashes and reproduction steps. Do not replace the bundle silently or load an unversioned download. If the engine is updated, update the constants and hashes in `src/accessibility.rs`, run the offline provenance test, and rerun the real-browser fixtures because rule selection and result shape can change. Preserve the license and third-party notices in every distribution.
