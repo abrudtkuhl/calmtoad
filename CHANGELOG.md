@@ -5,6 +5,15 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-21
+
+### Added
+
+- **Detect canonicals pointing to redirects, errors, or `noindex` pages.** Cross-checks declared `rel="canonical"` targets against crawled pages on the same host and shows the target status inline in **Issues**.
+- **Detect multi-hop redirect chains and loops.** Surfaces 2+ hop redirect chains and redirect loops during site crawls with the hop path displayed inline (`2 hops: /a -> /b -> /c` or `Loop: ...`).
+- **Flag indexable pages missing from XML sitemaps.** When sitemap discovery completes without truncation, surfaces indexable 200 HTML pages that are not listed in any sitemap.
+- **Copy all issues as Markdown.** Added **Copy all issues (Markdown)** to the **Share** menu to copy a grouped Fix first / Fix next / Polish checklist ready for GitHub, Linear, Notion, or a PR.
+
 ## [0.25.2] - 2026-12-19
 
 ### Fixed
