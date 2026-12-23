@@ -113,6 +113,7 @@ pub(super) fn tool_definition() -> Value {
                 },
             },
         },
+        "outputSchema": super::tool_output_schema(),
         "annotations": {
             "readOnlyHint": true,
             "openWorldHint": false,
@@ -128,7 +129,12 @@ pub(super) fn get_skill(args: &Map<String, Value>) -> Result<Value, ToolFailure>
     let skill = SKILLS
         .iter()
         .find(|skill| skill.name == name)
-        .ok_or_else(|| ToolFailure::Input("Unknown SEO skill. Omit name to list skills.".into()))?;
+        .ok_or_else(|| {
+            ToolFailure::input(
+                "name",
+                "Unknown SEO skill. Omit name to list skills, or pass one of the names from the catalog.",
+            )
+        })?;
 
     Ok(json!({ "skill": skill.metadata(), "markdown": skill.markdown() }))
 }

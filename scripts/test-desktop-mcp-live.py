@@ -85,7 +85,10 @@ def call_tool(binary, env, tool_name, **arguments):
     result = response["result"]
     structured = result["structuredContent"]
     if structured["ok"] and tool_name != "get_seo_skill":
-        text_data = json.loads(result["content"][1]["text"])
+        if tool_name == "get_audit_report":
+            assert result["content"][0]["text"] == structured["data"]["markdown"]
+            return {"ok": True, "data": structured["data"]}
+        text_data = json.loads(result["content"][0]["text"])
         assert text_data == structured["data"], tool_name
         return {"ok": True, "data": text_data}
     return structured
@@ -175,8 +178,13 @@ def run_desktop_test(binary, env, app_dir, port):
             AuditSite.fixed = True
             follow_up = run_crawl(tool, seed, "after-fix")
             assert follow_up != baseline
-            old_run = tool("get_crawl_summary", run_id=baseline)
-            assert old_run["error"]["code"] == "stale_run", old_run
+            old_summary = data(tool, "get_crawl_summary", run_id=baseline)
+            assert old_summary["summary"]["run_id"] == baseline, old_summary
+            assert old_summary["summary"]["findings"], old_summary
+            old_findings = data(tool, "list_findings", run_id=baseline, filter="indexing")
+            assert any(item["id"].endswith(":noindex") for item in old_findings["items"]), old_findings
+            old_report = data(tool, "get_audit_report", run_id=baseline)
+            assert old_report["run_id"] == baseline and "How to fix" in old_report["markdown"], old_report
             indexing = data(tool, "list_findings", run_id=follow_up, filter="indexing")
             assert all(not item["id"].endswith(":noindex") for item in indexing["items"]), indexing
             assert_url_fact(

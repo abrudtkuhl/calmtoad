@@ -2791,6 +2791,16 @@ fn crawl_engine(
                                 links::truncate_bytes(next.as_str(), links::MAX_URL_BYTES);
                             occurrence.key = key.clone();
                             occurrence.fragment = fragment;
+                            if is_cdn_synthetic_path(&next) {
+                                occurrence.skip_reason = "Synthetic CDN path; not fetched".into();
+                                occurrence.check = Some(Box::new(LinkCheckResult {
+                                    state: LinkCheckState::Invalid,
+                                    reason: "Synthetic CDN path; not fetched".into(),
+                                    ..LinkCheckResult::default()
+                                }));
+                                retain_occurrence(evidence, occurrence, limit);
+                                continue;
+                            }
                             let same = same_host(&next, &host);
                             let asset = looks_like_asset(&next);
                             let document = is_document_download(&next);
@@ -2868,6 +2878,9 @@ fn crawl_engine(
                         continue;
                     };
                     if !next.username().is_empty() || next.password().is_some() {
+                        continue;
+                    }
+                    if is_cdn_synthetic_path(&next) {
                         continue;
                     }
                     if !same_host(&next, &host) || looks_like_asset(&next) {
@@ -4508,6 +4521,12 @@ fn host_of(url: &str) -> Option<String> {
     })
 }
 
+/// Cloudflare injects synthetic paths such as `/cdn-cgi/l/email-protection` into pages at
+/// response time. They are not site content and often answer 404 when requested directly.
+fn is_cdn_synthetic_path(url: &Url) -> bool {
+    url.path().starts_with("/cdn-cgi/")
+}
+
 fn same_host(url: &Url, host: &str) -> bool {
     url.host_str()
         .is_some_and(|candidate| candidate.trim_end_matches('.').eq_ignore_ascii_case(host))
@@ -5885,6 +5904,41 @@ mod tests {
         let blocked = crawl_with("https://example.com/private", limits, fetch);
         assert!(blocked.pages.is_empty());
         assert_eq!(blocked.message, "Blocked by robots.txt · example.com");
+    }
+
+    #[test]
+    fn cloudflare_synthetic_cdn_cgi_links_are_not_crawled() {
+        let fetch = |url: &str| match url {
+            "https://example.com/robots.txt" => Fetched {
+                status: 404,
+                ..Fetched::default()
+            },
+            "https://example.com/" => html_fetch(
+                200,
+                r#"<title>Home page title that is comfortably long</title><a href="/cdn-cgi/l/email-protection#abc">Email</a><a href="/about">About</a>"#,
+            ),
+            "https://example.com/about" => {
+                html_fetch(200, "<title>About page title that is long enough</title>")
+            }
+            other => Fetched {
+                error: format!("unexpected {other}"),
+                ..Fetched::default()
+            },
+        };
+        let outcome = crawl_with(
+            "https://example.com/",
+            Limits {
+                max_pages: 10,
+                max_depth: 2,
+            },
+            fetch,
+        );
+        let urls: Vec<_> = outcome.pages.iter().map(|page| page.url.as_str()).collect();
+        assert!(urls.contains(&"https://example.com/about"), "{urls:?}");
+        assert!(
+            !urls.iter().any(|url| url.contains("/cdn-cgi/")),
+            "synthetic CDN paths must not become pages: {urls:?}"
+        );
     }
 
     #[test]

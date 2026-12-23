@@ -8,14 +8,14 @@ use std::collections::HashSet;
 use std::io::Cursor;
 
 use calmtoad::desktop_mcp::{
-    CoverageSummary, CrawlState, CrawlStatus, CrawlSummary, DesktopCommand, DesktopError,
-    DesktopPayload, ErrorCode, EvidenceFact, EvidencePage, ExportFormat, ExportState, ExportStatus,
-    FindingCategory, FindingPage, FindingSummary, IpcRequest, IpcResponse, OverviewCounts,
-    UrlEvidence,
+    AuditReport, CoverageSummary, CrawlState, CrawlStatus, CrawlSummary, DesktopCommand,
+    DesktopError, DesktopPayload, ErrorCode, EvidenceFact, EvidenceMode, EvidencePage,
+    ExportFormat, ExportState, ExportStatus, FindingCategory, FindingPage, FindingPriority,
+    FindingSummary, IpcRequest, IpcResponse, OverviewCounts, UrlEvidence,
 };
 use calmtoad::desktop_mcp_adapter::{
-    AdapterConfig, DEFAULT_MCP_PROTOCOL_VERSION, DesktopTransport, MAX_PAGE_ITEMS,
-    MAX_TOOL_RESULT_BYTES, SessionFileTransport, TransportFailure, serve,
+    AdapterConfig, DEFAULT_MCP_PROTOCOL_VERSION, DEFAULT_START_PAGE_LIMIT, DesktopTransport,
+    MAX_PAGE_ITEMS, MAX_TOOL_RESULT_BYTES, SessionFileTransport, TransportFailure, serve,
 };
 use serde_json::{Value, json};
 
@@ -194,11 +194,22 @@ fn summary(run_id: &str) -> CrawlSummary {
             canonicals: 0,
             images: 3,
             links: 4,
+            sitemaps: 0,
+            accessibility: 0,
+            structured_data: 0,
+            content: 0,
         },
         coverage: CoverageSummary {
             incomplete: false,
             notes: Vec::new(),
         },
+        findings: vec![calmtoad::desktop_mcp::FindingCount {
+            key: "missing_title".to_string(),
+            category: FindingCategory::Titles,
+            title: "2 pages are missing titles".to_string(),
+            affected_urls: 2,
+            priority: FindingPriority::FixNext,
+        }],
     }
 }
 
@@ -250,6 +261,7 @@ fn initialize_and_tools_list_advertises_the_desktop_tools_and_seo_skills() {
             "get_crawl_summary",
             "list_findings",
             "get_finding_evidence",
+            "get_audit_report",
             "export_crawl",
             "get_export_status",
             "get_seo_skill",
@@ -266,6 +278,13 @@ fn initialize_and_tools_list_advertises_the_desktop_tools_and_seo_skills() {
                 .as_str()
                 .is_some_and(|text| !text.is_empty())
         );
+        let output_schema = &tool["outputSchema"];
+        assert_eq!(output_schema["type"], "object", "{tool}");
+        assert_eq!(output_schema["required"], json!(["ok"]), "{tool}");
+        assert!(
+            output_schema["properties"]["error"].is_object(),
+            "output schema must describe the error envelope"
+        );
     }
 
     let start = tools
@@ -274,8 +293,26 @@ fn initialize_and_tools_list_advertises_the_desktop_tools_and_seo_skills() {
         .expect("start_crawl");
     assert_eq!(
         start["inputSchema"]["required"],
-        json!(["seed_url", "page_limit", "request_key"])
+        json!(["seed_url", "request_key"])
     );
+    assert_eq!(
+        start["inputSchema"]["properties"]["page_limit"]["default"],
+        DEFAULT_START_PAGE_LIMIT
+    );
+    let status = tools
+        .iter()
+        .find(|tool| tool["name"] == "get_crawl_status")
+        .expect("get_crawl_status");
+    assert_eq!(
+        status["inputSchema"]["properties"]["wait_seconds"]["maximum"],
+        30
+    );
+    let report = tools
+        .iter()
+        .find(|tool| tool["name"] == "get_audit_report")
+        .expect("get_audit_report");
+    assert_eq!(report["annotations"]["readOnlyHint"], true);
+    assert_eq!(report["inputSchema"]["required"], json!(["run_id"]));
     let list = tools
         .iter()
         .find(|tool| tool["name"] == "list_findings")
@@ -290,7 +327,7 @@ fn initialize_and_tools_list_advertises_the_desktop_tools_and_seo_skills() {
             .as_array()
             .unwrap()
             .len(),
-        9
+        10
     );
 }
 
@@ -361,9 +398,30 @@ fn seo_skill_discovery_rejects_unknown_resources_and_invalid_arguments() {
     let run = run_lines(with_init(requests), |_| Err(TransportFailure::Unavailable));
     assert!(run.requests.is_empty());
     assert_eq!(run.responses[1]["error"]["code"], -32002);
-    for response in &run.responses[2..] {
+    for response in &run.responses[2..=3] {
         assert_eq!(response["error"]["code"], -32602);
     }
+    for response in &run.responses[4..] {
+        let result = tool_result(response);
+        assert_eq!(result["isError"], true);
+        assert_eq!(
+            result["structuredContent"]["error"]["code"],
+            "invalid_params"
+        );
+        assert!(
+            result["structuredContent"]["error"]["field"]
+                .as_str()
+                .is_some()
+        );
+    }
+    assert_eq!(
+        run.responses[4]["result"]["structuredContent"]["error"]["field"],
+        "name"
+    );
+    assert_eq!(
+        run.responses[6]["result"]["structuredContent"]["error"]["field"],
+        "path"
+    );
 }
 
 #[test]
@@ -406,6 +464,7 @@ fn start_crawl_forwards_the_typed_request_and_preserves_the_idempotency_key() {
             DesktopPayload::CrawlRequest {
                 request_id: "crawl-1".to_string(),
                 status: status("crawl-1", CrawlState::Running),
+                replaces_run_id: Some("run-0".to_string()),
             },
         )
     });
@@ -432,8 +491,35 @@ fn start_crawl_forwards_the_typed_request_and_preserves_the_idempotency_key() {
     let first = tool_data(&run.responses[1]);
     assert_eq!(first["request_id"], "crawl-1");
     assert_eq!(first["status"]["state"], "running");
+    assert_eq!(first["replaces_run_id"], "run-0");
     assert_eq!(tool_data(&run.responses[2])["request_id"], "crawl-1");
     assert!(!run.stdout.contains("test-token"));
+}
+
+#[test]
+fn start_crawl_defaults_page_limit_and_accepts_a_missing_replaces_run() {
+    let lines = with_init(vec![call(
+        2,
+        "start_crawl",
+        json!({"seed_url": "https://example.com/", "request_key": "key-default"}),
+    )]);
+    let run = run_lines(lines, |request| {
+        let DesktopCommand::StartCrawl { page_limit, .. } = &request.command else {
+            panic!("unexpected command: {:?}", request.command);
+        };
+        assert_eq!(*page_limit, DEFAULT_START_PAGE_LIMIT);
+        success(
+            request,
+            DesktopPayload::CrawlRequest {
+                request_id: "crawl-1".to_string(),
+                status: status("crawl-1", CrawlState::Running),
+                replaces_run_id: None,
+            },
+        )
+    });
+    let data = tool_data(&run.responses[1]);
+    assert_eq!(data["replaces_run_id"], Value::Null);
+    assert_eq!(data["status"]["state"], "running");
 }
 
 fn findings(count: usize) -> Vec<FindingSummary> {
@@ -445,6 +531,9 @@ fn findings(count: usize) -> Vec<FindingSummary> {
             title: Some(format!("Page {index}")),
             summary: "Title is missing or empty.".to_string(),
             affected_urls: 1,
+            priority: FindingPriority::FixNext,
+            fix_steps: vec!["Add a unique title.".to_string()],
+            evidence_mode: EvidenceMode::Urls,
         })
         .collect()
 }
@@ -498,11 +587,16 @@ fn list_findings_pages_are_bounded_and_cover_every_item_once() {
         ));
 
         let data = tool_data(&run.responses[1]);
-        let text = tool_result(&run.responses[1])["content"][1]["text"]
+        let text = tool_result(&run.responses[1])["content"][0]["text"]
             .as_str()
             .expect("JSON for text-only clients");
         assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), data);
         let items = data["items"].as_array().expect("items");
+        for item in items {
+            assert_eq!(item["priority"], "fix_next");
+            assert_eq!(item["fix_steps"], json!(["Add a unique title."]));
+            assert_eq!(item["evidence_mode"], "urls");
+        }
         assert!(items.len() <= 30, "page exceeded the requested limit");
         assert!(
             serde_json::to_vec(&run.responses[1]).unwrap().len() <= MAX_TOOL_RESULT_BYTES,
@@ -566,6 +660,7 @@ fn evidence_reply(request: &IpcRequest) -> Result<IpcResponse, TransportFailure>
                 finding_id: "finding-001".to_string(),
                 items,
                 next_cursor: next.map(str::to_string),
+                evidence_mode: EvidenceMode::Urls,
             },
         },
     )
@@ -593,10 +688,11 @@ fn evidence_pages_bound_urls_facts_and_string_lengths() {
         assert!(!run.stdout.contains("Bearer secret"));
         assert!(!run.stdout.contains("alert(1)"));
         let data = tool_data(&run.responses[1]);
-        let text = tool_result(&run.responses[1])["content"][1]["text"]
+        let text = tool_result(&run.responses[1])["content"][0]["text"]
             .as_str()
             .expect("JSON for text-only clients");
         assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), data);
+        assert_eq!(data["evidence_mode"], "urls");
         let items = data["items"].as_array().expect("evidence items");
         assert!(items.len() <= 2);
         assert!(serde_json::to_vec(&run.responses[1]).unwrap().len() <= MAX_TOOL_RESULT_BYTES);
@@ -625,6 +721,112 @@ fn evidence_pages_bound_urls_facts_and_string_lengths() {
 }
 
 #[test]
+fn get_crawl_status_long_polls_until_the_crawl_stops() {
+    let lines = with_init(vec![call(
+        2,
+        "get_crawl_status",
+        json!({"request_id": "crawl-1", "wait_seconds": 5}),
+    )]);
+    let mut polls = 0;
+    let run = run_lines(lines, |request| {
+        polls += 1;
+        let state = if polls < 3 {
+            CrawlState::Running
+        } else {
+            CrawlState::Completed
+        };
+        success(
+            request,
+            DesktopPayload::CrawlStatus {
+                status: status("crawl-1", state),
+            },
+        )
+    });
+    let data = tool_data(&run.responses[1]);
+    assert_eq!(data["status"]["state"], "completed");
+    assert_eq!(data["timed_out"], false);
+    assert_eq!(run.requests.len(), 3);
+
+    let lines = with_init(vec![call(
+        2,
+        "get_crawl_status",
+        json!({"request_id": "crawl-1"}),
+    )]);
+    let mut polls = 0;
+    let run = run_lines(lines, |request| {
+        polls += 1;
+        success(
+            request,
+            DesktopPayload::CrawlStatus {
+                status: status("crawl-1", CrawlState::Running),
+            },
+        )
+    });
+    assert_eq!(run.requests.len(), 1, "wait_seconds 0 must not long-poll");
+    assert_eq!(polls, 1);
+    assert_eq!(tool_data(&run.responses[1])["timed_out"], false);
+}
+
+#[test]
+fn get_audit_report_returns_inline_markdown_and_structured_content() {
+    let lines = with_init(vec![call(
+        2,
+        "get_audit_report",
+        json!({"run_id": "run-1"}),
+    )]);
+    let markdown = "# SEO audit report — https://example.com/\n\nNo findings.\n";
+    let run = run_lines(lines, |request| {
+        let DesktopCommand::GetAuditReport { run_id } = &request.command else {
+            panic!("unexpected command: {:?}", request.command);
+        };
+        assert_eq!(run_id, "run-1");
+        success(
+            request,
+            DesktopPayload::AuditReport {
+                report: AuditReport {
+                    run_id: "run-1".to_string(),
+                    markdown: markdown.to_string(),
+                    truncated: false,
+                },
+            },
+        )
+    });
+    let result = tool_result(&run.responses[1]);
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["content"][0]["text"], markdown);
+    let data = tool_data(&run.responses[1]);
+    assert_eq!(data["run_id"], "run-1");
+    assert_eq!(data["markdown"], markdown);
+    assert_eq!(data["truncated"], false);
+}
+
+#[test]
+fn summary_only_evidence_is_labelled_in_the_response() {
+    let lines = with_init(vec![call(
+        2,
+        "get_finding_evidence",
+        json!({"run_id": "run-1", "finding_id": "run-1:content_same"}),
+    )]);
+    let run = run_lines(lines, |request| {
+        success(
+            request,
+            DesktopPayload::FindingEvidence {
+                page: EvidencePage {
+                    run_id: "run-1".to_string(),
+                    finding_id: "run-1:content_same".to_string(),
+                    items: Vec::new(),
+                    next_cursor: None,
+                    evidence_mode: EvidenceMode::SummaryOnly,
+                },
+            },
+        )
+    });
+    let data = tool_data(&run.responses[1]);
+    assert_eq!(data["evidence_mode"], "summary_only");
+    assert_eq!(data["items"], json!([]));
+}
+
+#[test]
 fn desktop_error_codes_are_preserved_and_messages_are_redacted() {
     let codes = vec![
         ErrorCode::InvalidRequest,
@@ -632,6 +834,8 @@ fn desktop_error_codes_are_preserved_and_messages_are_redacted() {
         ErrorCode::Unauthenticated,
         ErrorCode::Disconnected,
         ErrorCode::AppUnavailable,
+        ErrorCode::AppNotRunning,
+        ErrorCode::McpDisabled,
         ErrorCode::Busy,
         ErrorCode::Declined,
         ErrorCode::Expired,
@@ -666,7 +870,7 @@ fn desktop_error_codes_are_preserved_and_messages_are_redacted() {
         failure(request, code, "<b>bad</b> token=secret")
     });
 
-    assert_eq!(run.requests.len(), 12);
+    assert_eq!(run.requests.len(), expected.len());
     for (index, expected_code) in expected.iter().enumerate() {
         let response = &run.responses[index + 1];
         let result = tool_result(response);
@@ -721,7 +925,7 @@ fn transport_and_payload_failures_map_to_stable_typed_errors() {
     });
 
     let expected = [
-        "app_unavailable",
+        "app_not_running",
         "disconnected",
         "internal",
         "internal",
@@ -735,9 +939,8 @@ fn transport_and_payload_failures_map_to_stable_typed_errors() {
 }
 
 #[test]
-fn missing_session_file_is_reported_as_app_unavailable() {
+fn missing_session_file_explains_whether_mcp_is_disabled_or_the_app_is_not_running() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut transport = SessionFileTransport::new(dir.path().join("missing.json"));
     let request = IpcRequest {
         protocol_version: 1,
         request_id: "req-1".to_string(),
@@ -746,6 +949,30 @@ fn missing_session_file_is_reported_as_app_unavailable() {
             request_id: "crawl-1".to_string(),
         },
     };
+    let mut transport = SessionFileTransport::new(dir.path().join("missing.json"));
+    assert_eq!(
+        transport.exchange(request.clone()).unwrap_err(),
+        TransportFailure::McpDisabled,
+        "no settings means the app was never opened with AI access on"
+    );
+
+    let settings_dir = dir.path().join("updates");
+    std::fs::create_dir_all(&settings_dir).expect("settings dir");
+    std::fs::write(
+        settings_dir.join("updates.json"),
+        json!({"desktop_mcp_enabled": false}).to_string(),
+    )
+    .expect("disabled settings");
+    assert_eq!(
+        transport.exchange(request.clone()).unwrap_err(),
+        TransportFailure::McpDisabled
+    );
+
+    std::fs::write(
+        settings_dir.join("updates.json"),
+        json!({"desktop_mcp_enabled": true}).to_string(),
+    )
+    .expect("enabled settings");
     assert_eq!(
         transport.exchange(request).unwrap_err(),
         TransportFailure::Unavailable
@@ -838,7 +1065,41 @@ fn invalid_arguments_are_rejected_before_forwarding() {
     });
     assert!(run.requests.is_empty());
     assert_eq!(run.responses.len(), 17);
-    for response in &run.responses[1..] {
+    for response in &run.responses[1..=14] {
+        let result = tool_result(response);
+        assert_eq!(result["isError"], true, "{response}");
+        assert_eq!(result["structuredContent"]["ok"], false, "{response}");
+        assert_eq!(
+            result["structuredContent"]["error"]["code"], "invalid_params",
+            "{response}"
+        );
+        assert!(
+            result["structuredContent"]["error"]["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty()),
+            "{response}"
+        );
+        assert!(
+            result["structuredContent"]["error"]["field"]
+                .as_str()
+                .is_some_and(|field| !field.is_empty()),
+            "argument errors must name the field: {response}"
+        );
+    }
+    let field_of = |index: usize| {
+        run.responses[index + 1]["result"]["structuredContent"]["error"]["field"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(field_of(0), "seed_url");
+    assert_eq!(field_of(1), "seed_url");
+    assert_eq!(field_of(6), "extra");
+    assert_eq!(field_of(8), "filter");
+    assert_eq!(field_of(11), "format");
+    assert_eq!(field_of(13), "name");
+    // Protocol-level envelope errors remain JSON-RPC `Invalid params`.
+    for response in &run.responses[15..] {
         assert_eq!(response["error"]["code"], -32602, "{response}");
         assert_eq!(response["error"]["data"]["code"], "invalid_request");
     }
@@ -929,6 +1190,7 @@ fn successful_tool_output_has_no_html_cookies_or_credentials() {
                             "Authorization: Bearer abc".to_string(),
                         ],
                     },
+                    findings: Vec::new(),
                 },
             },
         ),
@@ -944,6 +1206,9 @@ fn successful_tool_output_has_no_html_cookies_or_credentials() {
                         title: Some("<img src=x onerror=alert(1)>".to_string()),
                         summary: "Cookie: session=abc".to_string(),
                         affected_urls: 1,
+                        priority: FindingPriority::FixNext,
+                        fix_steps: vec!["Use <b>safe</b> text".to_string()],
+                        evidence_mode: EvidenceMode::Urls,
                     }],
                     next_cursor: None,
                 },
@@ -977,6 +1242,7 @@ fn successful_tool_output_has_no_html_cookies_or_credentials() {
                         ],
                     }],
                     next_cursor: None,
+                    evidence_mode: EvidenceMode::Urls,
                 },
             },
         ),
@@ -1087,7 +1353,12 @@ fn export_and_status_forward_the_typed_format_and_request() {
     );
     assert_eq!(tool_data(&run.responses[2])["status"]["state"], "completed");
     assert_eq!(tool_data(&run.responses[3])["status"]["state"], "stopped");
-    assert_eq!(tool_data(&run.responses[4])["summary"]["run_id"], "run-1");
+    let summary = &tool_data(&run.responses[4])["summary"];
+    assert_eq!(summary["run_id"], "run-1");
+    assert_eq!(summary["counts"]["sitemaps"], 0);
+    assert_eq!(summary["counts"]["content"], 0);
+    assert_eq!(summary["findings"][0]["key"], "missing_title");
+    assert_eq!(summary["findings"][0]["priority"], "fix_next");
 }
 
 #[test]
@@ -1120,7 +1391,7 @@ fn initialize_negotiates_supported_versions_and_requires_initialization() {
             .as_array()
             .unwrap()
             .len(),
-        9
+        10
     );
 }
 

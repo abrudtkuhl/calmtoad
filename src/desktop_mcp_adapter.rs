@@ -51,6 +51,12 @@ pub const DEFAULT_PAGE_ITEMS: usize = 25;
 pub const MAX_PAGE_ITEMS: usize = crate::desktop_mcp::MAX_PAGE_SIZE;
 /// Largest serialized tool result. Items are dropped, with a continuation cursor, to fit.
 pub const MAX_TOOL_RESULT_BYTES: usize = 128 * 1024;
+/// Default page limit for `start_crawl` when the caller omits it.
+pub const DEFAULT_START_PAGE_LIMIT: usize = 100;
+/// Longest `get_crawl_status` wait the adapter will block for.
+pub const MAX_STATUS_WAIT_SECONDS: usize = 30;
+/// Delay between status polls while a long-poll wait is active.
+const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Largest single request line accepted from the client.
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Largest session file accepted from the desktop app.
@@ -85,6 +91,8 @@ const CURSOR_VERSION: u8 = 1;
 pub enum TransportFailure {
     /// The desktop app is not running or not accepting connections.
     Unavailable,
+    /// Calm Toad's saved settings show AI access is off, or the app was never opened.
+    McpDisabled,
     /// The local connection closed during the exchange.
     Disconnected,
     /// The local connection produced a response the client could not decode.
@@ -148,7 +156,7 @@ impl SessionFileTransport {
     fn read_session(&self) -> Result<SessionFile, TransportFailure> {
         let metadata = std::fs::symlink_metadata(&self.path).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
-                TransportFailure::Unavailable
+                self.missing_session_failure()
             } else {
                 TransportFailure::Protocol("The desktop session file could not be read.".into())
             }
@@ -197,6 +205,27 @@ impl SessionFileTransport {
             ));
         }
         Ok(session)
+    }
+
+    /// Explain why no session file exists. The desktop writes `updates/updates.json` beside the
+    /// session file, so an explicit `desktop_mcp_enabled: false` (or no settings at all, meaning
+    /// the app has never been opened) means AI access is off; `true` with no session means the
+    /// app is simply not running.
+    fn missing_session_failure(&self) -> TransportFailure {
+        let settings_path = self
+            .path
+            .parent()
+            .map(|dir| dir.join("updates").join("updates.json"));
+        let Some(bytes) = settings_path.and_then(|path| std::fs::read(path).ok()) else {
+            return TransportFailure::McpDisabled;
+        };
+        let enabled = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|settings| settings.get("desktop_mcp_enabled").and_then(Value::as_bool));
+        match enabled {
+            Some(true) => TransportFailure::Unavailable,
+            _ => TransportFailure::McpDisabled,
+        }
     }
 }
 
@@ -634,7 +663,7 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
                 "name": MCP_SERVER_NAME,
                 "version": MCP_SERVER_VERSION,
             },
-            "instructions": "For technical SEO and AEO workflows, call get_seo_skill to discover and load Calm Toad's bundled guides, or browse the server's Markdown resources. The desktop app owns pairing, crawl execution, evidence, and file export.",
+            "instructions": "For technical SEO and AEO workflows, call get_seo_skill to discover and load Calm Toad's bundled guides, or browse the server's Markdown resources. Start with start_crawl, long-poll get_crawl_status with wait_seconds, then read get_crawl_summary, list_findings, get_finding_evidence, and get_audit_report. Tools return structuredContent matching each tool's outputSchema; argument errors are tool errors with error.field so you can fix and retry. The desktop app owns pairing, crawl execution, evidence, and file export.",
         }))
     }
 
@@ -659,7 +688,7 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
 
         match self.call_tool(name, &arguments) {
             Ok(data) => Ok(tool_success(name, data)),
-            Err(ToolFailure::Input(message)) => Err(invalid_params(message)),
+            Err(ToolFailure::Input { field, message }) => Ok(tool_input_failure(field, message)),
             Err(failure) => Ok(tool_failure(&failure.into_error())),
         }
     }
@@ -672,20 +701,26 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
             "get_crawl_summary" => self.get_crawl_summary(args),
             "list_findings" => self.list_findings(args),
             "get_finding_evidence" => self.get_finding_evidence(args),
+            "get_audit_report" => self.get_audit_report(args),
             "export_crawl" => self.export_crawl(args),
             "get_export_status" => self.get_export_status(args),
             "get_seo_skill" => seo_skills::get_skill(args),
-            _ => Err(ToolFailure::Input(format!(
-                "unknown tool: {}",
-                safe_text(name, 64)
-            ))),
+            _ => Err(ToolFailure::Input {
+                field: Some("name".into()),
+                message: format!(
+                    "unknown tool: {}. Available tools: start_crawl, get_crawl_status, cancel_crawl, get_crawl_summary, list_findings, get_finding_evidence, get_audit_report, export_crawl, get_export_status, get_seo_skill",
+                    safe_text(name, 64)
+                ),
+            }),
         }
     }
 
     fn start_crawl(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
         let args = Args::new(args, &["seed_url", "page_limit", "request_key"])?;
         let seed_url = args.required_url("seed_url")?;
-        let page_limit = args.required_usize("page_limit", 1, MAX_PAGE_LIMIT)?;
+        let page_limit = args
+            .optional_usize("page_limit", 1, MAX_PAGE_LIMIT)?
+            .unwrap_or(DEFAULT_START_PAGE_LIMIT);
         let request_key = args.required_key("request_key")?;
 
         let payload = self.forward(DesktopCommand::StartCrawl {
@@ -694,24 +729,52 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
             page_limit,
         })?;
         match payload {
-            DesktopPayload::CrawlRequest { request_id, status } => Ok(json!({
+            DesktopPayload::CrawlRequest {
+                request_id,
+                status,
+                replaces_run_id,
+            } => Ok(json!({
                 "request_id": safe_id(&request_id),
                 "status": crawl_status_json(&status),
+                "replaces_run_id": replaces_run_id.as_deref().map(safe_id),
             })),
             other => Err(payload_mismatch("start_crawl", &other)),
         }
     }
 
     fn get_crawl_status(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
-        let args = Args::new(args, &["request_id"])?;
+        let args = Args::new(args, &["request_id", "wait_seconds"])?;
         let request_id = args.required_id("request_id")?;
-        let payload = self.forward(DesktopCommand::GetCrawlStatus { request_id })?;
-        match payload {
-            DesktopPayload::CrawlStatus { status } => Ok(json!({
-                "status": crawl_status_json(&status),
-            })),
-            other => Err(payload_mismatch("get_crawl_status", &other)),
-        }
+        let wait_seconds = args
+            .optional_usize("wait_seconds", 0, MAX_STATUS_WAIT_SECONDS)?
+            .unwrap_or(0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(wait_seconds as u64);
+        let (status, timed_out) = loop {
+            let payload = self.forward(DesktopCommand::GetCrawlStatus {
+                request_id: request_id.clone(),
+            })?;
+            let status = match payload {
+                DesktopPayload::CrawlStatus { status } => status,
+                other => return Err(payload_mismatch("get_crawl_status", &other)),
+            };
+            let active = matches!(
+                status.state,
+                crate::desktop_mcp::CrawlState::Running
+                    | crate::desktop_mcp::CrawlState::PendingApproval
+            );
+            if !active || wait_seconds == 0 {
+                break (status, false);
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break (status, true);
+            }
+            std::thread::sleep(STATUS_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+        };
+        Ok(json!({
+            "status": crawl_status_json(&status),
+            "timed_out": timed_out,
+        }))
     }
 
     fn cancel_crawl(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
@@ -815,10 +878,25 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
         let data = json!({
             "run_id": safe_id(&page.run_id),
             "finding_id": safe_id(&page.finding_id),
+            "evidence_mode": enum_json(&page.evidence_mode),
             "items": items,
             "next_cursor": Value::Null,
         });
         bounded_page_result("get_finding_evidence", data, plan)
+    }
+
+    fn get_audit_report(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
+        let args = Args::new(args, &["run_id"])?;
+        let run_id = args.required_id("run_id")?;
+        let payload = self.forward(DesktopCommand::GetAuditReport { run_id })?;
+        match payload {
+            DesktopPayload::AuditReport { report } => Ok(json!({
+                "run_id": safe_id(&report.run_id),
+                "markdown": report.markdown,
+                "truncated": report.truncated,
+            })),
+            other => Err(payload_mismatch("get_audit_report", &other)),
+        }
     }
 
     fn export_crawl(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
@@ -891,28 +969,42 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
 }
 
 enum ToolFailure {
-    Input(String),
+    Input {
+        field: Option<String>,
+        message: String,
+    },
     Desktop(DesktopError),
     Transport(TransportFailure),
     Internal(String),
 }
 
 impl ToolFailure {
+    fn input(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Input {
+            field: Some(field.into()),
+            message: message.into(),
+        }
+    }
+
     fn into_error(self) -> DesktopError {
         match self {
-            Self::Input(message) => DesktopError {
+            Self::Input { message, .. } => DesktopError {
                 code: ErrorCode::InvalidRequest,
                 message,
             },
             Self::Desktop(error) => error,
             Self::Transport(failure) => match failure {
                 TransportFailure::Unavailable => DesktopError {
-                    code: ErrorCode::AppUnavailable,
-                    message: "The desktop app is unavailable.".into(),
+                    code: ErrorCode::AppNotRunning,
+                    message: "Calm Toad is not running or its MCP session is not reachable. Open the Calm Toad desktop app, enable AI access in Tools → AI Connections…, and retry.".into(),
+                },
+                TransportFailure::McpDisabled => DesktopError {
+                    code: ErrorCode::McpDisabled,
+                    message: "Calm Toad AI access is off. Open the Calm Toad desktop app, choose Tools → AI Connections…, and turn on Enable AI access.".into(),
                 },
                 TransportFailure::Disconnected => DesktopError {
                     code: ErrorCode::Disconnected,
-                    message: "The desktop connection closed.".into(),
+                    message: "The Calm Toad desktop connection closed. Keep Calm Toad open and retry.".into(),
                 },
                 TransportFailure::Protocol(detail) => DesktopError {
                     code: ErrorCode::Internal,
@@ -979,6 +1071,7 @@ fn payload_kind(payload: &DesktopPayload) -> &'static str {
         DesktopPayload::CrawlSummary { .. } => "a crawl summary payload",
         DesktopPayload::Findings { .. } => "a findings payload",
         DesktopPayload::FindingEvidence { .. } => "an evidence payload",
+        DesktopPayload::AuditReport { .. } => "an audit report payload",
         DesktopPayload::ExportRequest { .. } => "an export request payload",
         DesktopPayload::ExportStatus { .. } => "an export status payload",
     }
@@ -992,10 +1085,10 @@ impl<'a> Args<'a> {
     fn new(map: &'a Map<String, Value>, allowed: &[&str]) -> Result<Self, ToolFailure> {
         for key in map.keys() {
             if !allowed.contains(&key.as_str()) {
-                return Err(ToolFailure::Input(format!(
-                    "unknown argument: {}",
-                    safe_text(key, 64)
-                )));
+                return Err(ToolFailure::input(
+                    key.clone(),
+                    format!("unknown argument: {}", safe_text(key, 64)),
+                ));
             }
         }
         Ok(Self { map })
@@ -1004,12 +1097,13 @@ impl<'a> Args<'a> {
     fn required_id(&self, key: &str) -> Result<String, ToolFailure> {
         let value = self.required_str(key, MAX_ID_CHARS)?;
         if value.is_empty() {
-            return Err(ToolFailure::Input(format!("{key} must not be empty")));
+            return Err(ToolFailure::input(key, format!("{key} must not be empty")));
         }
         if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(ToolFailure::Input(format!(
-                "{key} must not contain whitespace or control characters"
-            )));
+            return Err(ToolFailure::input(
+                key,
+                format!("{key} must not contain whitespace or control characters"),
+            ));
         }
         Ok(value)
     }
@@ -1017,12 +1111,13 @@ impl<'a> Args<'a> {
     fn required_key(&self, key: &str) -> Result<String, ToolFailure> {
         let value = self.required_str(key, MAX_ID_CHARS)?;
         if value.trim().is_empty() {
-            return Err(ToolFailure::Input(format!("{key} must not be empty")));
+            return Err(ToolFailure::input(key, format!("{key} must not be empty")));
         }
         if value.chars().any(char::is_control) {
-            return Err(ToolFailure::Input(format!(
-                "{key} must not contain control characters"
-            )));
+            return Err(ToolFailure::input(
+                key,
+                format!("{key} must not contain control characters"),
+            ));
         }
         Ok(value)
     }
@@ -1031,47 +1126,35 @@ impl<'a> Args<'a> {
         let value = self.required_str(key, MAX_URL_CHARS)?;
         let trimmed = value.trim();
         if trimmed.is_empty() {
-            return Err(ToolFailure::Input(format!("{key} must not be empty")));
+            return Err(ToolFailure::input(key, format!("{key} must not be empty")));
         }
         if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(ToolFailure::Input(format!(
-                "{key} must not contain whitespace or control characters"
-            )));
+            return Err(ToolFailure::input(
+                key,
+                format!("{key} must not contain whitespace or control characters"),
+            ));
         }
         let parsed = Url::parse(trimmed)
-            .map_err(|_| ToolFailure::Input(format!("{key} must be an absolute URL")))?;
+            .map_err(|_| ToolFailure::input(key, format!("{key} must be an absolute URL")))?;
         if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(ToolFailure::Input(format!(
-                "{key} must use the http or https scheme"
-            )));
+            return Err(ToolFailure::input(
+                key,
+                format!("{key} must use the http or https scheme"),
+            ));
         }
         if parsed.host_str().is_none() {
-            return Err(ToolFailure::Input(format!("{key} must include a host")));
+            return Err(ToolFailure::input(
+                key,
+                format!("{key} must include a host"),
+            ));
         }
         if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(ToolFailure::Input(format!(
-                "{key} must not include credentials"
-            )));
+            return Err(ToolFailure::input(
+                key,
+                format!("{key} must not include credentials"),
+            ));
         }
         Ok(trimmed.to_string())
-    }
-
-    fn required_usize(&self, key: &str, min: usize, max: usize) -> Result<usize, ToolFailure> {
-        let value = self
-            .map
-            .get(key)
-            .ok_or_else(|| ToolFailure::Input(format!("missing required argument: {key}")))?;
-        let number = value
-            .as_u64()
-            .ok_or_else(|| ToolFailure::Input(format!("{key} must be a non-negative integer")))?;
-        let number = usize::try_from(number)
-            .map_err(|_| ToolFailure::Input(format!("{key} is too large")))?;
-        if number < min || number > max {
-            return Err(ToolFailure::Input(format!(
-                "{key} must be between {min} and {max}"
-            )));
-        }
-        Ok(number)
     }
 
     fn optional_usize(
@@ -1084,14 +1167,15 @@ impl<'a> Args<'a> {
             None | Some(Value::Null) => Ok(None),
             Some(value) => {
                 let number = value.as_u64().ok_or_else(|| {
-                    ToolFailure::Input(format!("{key} must be a non-negative integer"))
+                    ToolFailure::input(key, format!("{key} must be a non-negative integer"))
                 })?;
                 let number = usize::try_from(number)
-                    .map_err(|_| ToolFailure::Input(format!("{key} is too large")))?;
+                    .map_err(|_| ToolFailure::input(key, format!("{key} is too large")))?;
                 if number < min || number > max {
-                    return Err(ToolFailure::Input(format!(
-                        "{key} must be between {min} and {max}"
-                    )));
+                    return Err(ToolFailure::input(
+                        key,
+                        format!("{key} must be between {min} and {max}"),
+                    ));
                 }
                 Ok(Some(number))
             }
@@ -1103,14 +1187,20 @@ impl<'a> Args<'a> {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(value)) => {
                 if value.is_empty() || value.chars().count() > MAX_CURSOR_CHARS {
-                    return Err(ToolFailure::Input(format!("{key} is invalid or expired")));
+                    return Err(ToolFailure::input(
+                        key,
+                        format!("{key} is invalid or expired"),
+                    ));
                 }
                 if value.chars().any(char::is_control) {
-                    return Err(ToolFailure::Input(format!("{key} is invalid or expired")));
+                    return Err(ToolFailure::input(
+                        key,
+                        format!("{key} is invalid or expired"),
+                    ));
                 }
                 Ok(Some(value.clone()))
             }
-            Some(_) => Err(ToolFailure::Input(format!("{key} must be a string"))),
+            Some(_) => Err(ToolFailure::input(key, format!("{key} must be a string"))),
         }
     }
 
@@ -1132,9 +1222,12 @@ impl<'a> Args<'a> {
             "structured_data" => Ok(Some(FindingFilter::StructuredData)),
             "content" => Ok(Some(FindingFilter::Content)),
             "sitemaps" => Ok(Some(FindingFilter::Sitemaps)),
-            _ => Err(ToolFailure::Input(format!(
-                "{key} must be one of: all, response, indexing, titles, meta_descriptions, h1, canonicals, images, links, accessibility, structured_data, content, sitemaps"
-            ))),
+            _ => Err(ToolFailure::input(
+                key,
+                format!(
+                    "{key} must be one of: all, response, indexing, titles, meta_descriptions, h1, canonicals, images, links, accessibility, structured_data, content, sitemaps"
+                ),
+            )),
         }
     }
 
@@ -1143,9 +1236,10 @@ impl<'a> Args<'a> {
         match value.as_str() {
             "csv" => Ok(ExportFormat::Csv),
             "html" => Ok(ExportFormat::Html),
-            _ => Err(ToolFailure::Input(format!(
-                "{key} must be one of: csv, html"
-            ))),
+            _ => Err(ToolFailure::input(
+                key,
+                format!("{key} must be one of: csv, html"),
+            )),
         }
     }
 
@@ -1153,14 +1247,15 @@ impl<'a> Args<'a> {
         let value = self
             .map
             .get(key)
-            .ok_or_else(|| ToolFailure::Input(format!("missing required argument: {key}")))?;
+            .ok_or_else(|| ToolFailure::input(key, format!("missing required argument: {key}")))?;
         let value = value
             .as_str()
-            .ok_or_else(|| ToolFailure::Input(format!("{key} must be a string")))?;
+            .ok_or_else(|| ToolFailure::input(key, format!("{key} must be a string")))?;
         if value.chars().count() > max_chars {
-            return Err(ToolFailure::Input(format!(
-                "{key} must be at most {max_chars} characters"
-            )));
+            return Err(ToolFailure::input(
+                key,
+                format!("{key} must be at most {max_chars} characters"),
+            ));
         }
         Ok(value.to_string())
     }
@@ -1170,13 +1265,14 @@ impl<'a> Args<'a> {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(value)) => {
                 if value.chars().count() > max_chars {
-                    return Err(ToolFailure::Input(format!(
-                        "{key} must be at most {max_chars} characters"
-                    )));
+                    return Err(ToolFailure::input(
+                        key,
+                        format!("{key} must be at most {max_chars} characters"),
+                    ));
                 }
                 Ok(Some(value.clone()))
             }
-            Some(_) => Err(ToolFailure::Input(format!("{key} must be a string"))),
+            Some(_) => Err(ToolFailure::input(key, format!("{key} must be a string"))),
         }
     }
 }
@@ -1200,20 +1296,20 @@ fn decode_page_request(
     };
     let bytes = URL_SAFE_NO_PAD
         .decode(cursor.as_bytes())
-        .map_err(|_| ToolFailure::Input("cursor is invalid or expired".into()))?;
+        .map_err(|_| ToolFailure::input("cursor", "cursor is invalid or expired"))?;
     let state: CursorState = serde_json::from_slice(&bytes)
-        .map_err(|_| ToolFailure::Input("cursor is invalid or expired".into()))?;
+        .map_err(|_| ToolFailure::input("cursor", "cursor is invalid or expired"))?;
     if state.v != CURSOR_VERSION || state.k != kind {
-        return Err(ToolFailure::Input("cursor is invalid or expired".into()));
+        return Err(ToolFailure::input("cursor", "cursor is invalid or expired"));
     }
     if state.l == 0 || state.l > MAX_PAGE_ITEMS || state.s > MAX_CURSOR_SKIP {
-        return Err(ToolFailure::Input("cursor is invalid or expired".into()));
+        return Err(ToolFailure::input("cursor", "cursor is invalid or expired"));
     }
     if let Some(desktop_cursor) = &state.c
         && (desktop_cursor.chars().count() > MAX_CURSOR_CHARS
             || desktop_cursor.chars().any(char::is_control))
     {
-        return Err(ToolFailure::Input("cursor is invalid or expired".into()));
+        return Err(ToolFailure::input("cursor", "cursor is invalid or expired"));
     }
     Ok((limit.unwrap_or(state.l), state.s, state.c))
 }
@@ -1282,14 +1378,19 @@ fn bounded_page_result(tool: &str, mut data: Value, plan: PagePlan) -> Result<Va
 }
 
 fn tool_success(tool: &str, data: Value) -> Value {
-    let mut content = vec![json!({"type": "text", "text": success_summary(tool, &data)})];
-    if tool != "get_seo_skill" {
-        // Some clients expose only text to the agent. Include the IDs, cursors and evidence
-        // they need for the next call. The paging budget includes both representations.
-        content.push(json!({"type": "text", "text": data.to_string()}));
-    }
+    // Structured content is authoritative. Keep one backwards-compatible text block for clients
+    // that only surface text, using the guide or report itself where that is the real payload.
+    let text = match tool {
+        "get_seo_skill" => seo_skills::tool_text(&data),
+        "get_audit_report" => data
+            .get("markdown")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        _ => data.to_string(),
+    };
     json!({
-        "content": content,
+        "content": [{"type": "text", "text": text}],
         "structuredContent": {
             "ok": true,
             "data": data,
@@ -1300,84 +1401,41 @@ fn tool_success(tool: &str, data: Value) -> Value {
 
 fn tool_failure(error: &DesktopError) -> Value {
     let code = enum_json(&error.code);
-    let code_text = code.as_str().unwrap_or("internal").to_string();
     let message = safe_text(&error.message, MAX_MESSAGE_CHARS);
+    tool_failure_envelope(code, message, None)
+}
+
+fn tool_input_failure(field: Option<String>, message: String) -> Value {
+    let message = safe_text(&message, MAX_MESSAGE_CHARS);
+    tool_failure_envelope(
+        json!("invalid_params"),
+        message,
+        field.map(|field| safe_text(&field, MAX_FACT_LABEL_CHARS)),
+    )
+}
+
+fn tool_failure_envelope(code: Value, message: String, field: Option<String>) -> Value {
+    let code_text = code.as_str().unwrap_or("internal").to_string();
+    let mut text = format!("{code_text}: {message}");
+    let mut error = json!({
+        "code": code,
+        "message": message,
+    });
+    if let Some(field) = field {
+        text.push_str(&format!(" (field: {field})"));
+        error["field"] = Value::String(field);
+    }
     json!({
         "content": [{
             "type": "text",
-            "text": format!("{code_text}: {message}"),
+            "text": text,
         }],
         "structuredContent": {
             "ok": false,
-            "error": {
-                "code": code,
-                "message": message,
-            },
+            "error": error,
         },
         "isError": true,
     })
-}
-
-fn success_summary(tool: &str, data: &Value) -> String {
-    match tool {
-        "get_seo_skill" => seo_skills::tool_text(data),
-        "start_crawl" | "export_crawl" => {
-            let request_id = data
-                .get("request_id")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let state = data
-                .get("status")
-                .and_then(|status| status.get("state"))
-                .and_then(Value::as_str)
-                .unwrap_or("updated");
-            format!("Request {request_id} is {state}.")
-        }
-        "get_crawl_status" | "cancel_crawl" | "get_export_status" => {
-            let state = data
-                .get("status")
-                .and_then(|status| status.get("state"))
-                .and_then(Value::as_str)
-                .unwrap_or("updated");
-            format!("Status is {state}.")
-        }
-        "get_crawl_summary" => {
-            let site = data
-                .get("summary")
-                .and_then(|summary| summary.get("site"))
-                .and_then(Value::as_str)
-                .unwrap_or("the crawl");
-            let outcome = data
-                .get("summary")
-                .and_then(|summary| summary.get("outcome"))
-                .and_then(Value::as_str)
-                .unwrap_or("complete");
-            format!("Summary for {site}: {outcome}.")
-        }
-        "list_findings" => {
-            let count = data
-                .get("items")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            if data.get("next_cursor").is_some_and(Value::is_string) {
-                format!("{count} findings returned. More pages are available.")
-            } else {
-                format!("{count} findings returned.")
-            }
-        }
-        "get_finding_evidence" => {
-            let count = data
-                .get("items")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            if data.get("next_cursor").is_some_and(Value::is_string) {
-                format!("{count} evidence URLs returned. More pages are available.")
-            } else {
-                format!("{count} evidence URLs returned.")
-            }
-        }
-        _ => format!("{tool} completed."),
-    }
 }
 
 fn crawl_status_json(status: &CrawlStatus) -> Value {
@@ -1409,6 +1467,18 @@ fn crawl_summary_json(summary: &CrawlSummary) -> Value {
                 .map(|note| safe_text(note, MAX_MESSAGE_CHARS))
                 .collect::<Vec<_>>(),
         },
+        "findings": summary
+            .findings
+            .iter()
+            .take(64)
+            .map(|finding| json!({
+                "key": safe_id(&finding.key),
+                "category": enum_json(&finding.category),
+                "title": safe_text(&finding.title, MAX_TITLE_CHARS),
+                "affected_urls": finding.affected_urls,
+                "priority": enum_json(&finding.priority),
+            }))
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -1423,6 +1493,10 @@ fn counts_json(counts: &OverviewCounts) -> Value {
         "canonicals": counts.canonicals,
         "images": counts.images,
         "links": counts.links,
+        "sitemaps": counts.sitemaps,
+        "accessibility": counts.accessibility,
+        "structured_data": counts.structured_data,
+        "content": counts.content,
     })
 }
 
@@ -1434,6 +1508,14 @@ fn finding_json(finding: &FindingSummary) -> Value {
         "title": finding.title.as_deref().map(|title| safe_text(title, MAX_TITLE_CHARS)),
         "summary": safe_text(&finding.summary, MAX_SUMMARY_CHARS),
         "affected_urls": finding.affected_urls,
+        "priority": enum_json(&finding.priority),
+        "fix_steps": finding
+            .fix_steps
+            .iter()
+            .take(8)
+            .map(|step| safe_text(step, MAX_FACT_VALUE_CHARS))
+            .collect::<Vec<_>>(),
+        "evidence_mode": enum_json(&finding.evidence_mode),
     })
 }
 
@@ -1786,16 +1868,41 @@ fn trim_line_ending(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
+/// Output schema shared by every tool. Every result carries `structuredContent` matching this
+/// envelope: `{ ok: true, data: {...} }` on success, or `{ ok: false, error: {...} }` with
+/// `isError: true` on failure.
+pub(crate) fn tool_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "ok": { "type": "boolean" },
+            "data": { "type": "object" },
+            "error": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string" },
+                    "message": { "type": "string" },
+                    "field": { "type": "string" },
+                },
+                "required": ["code", "message"],
+            },
+        },
+        "required": ["ok"],
+        "additionalProperties": false,
+    })
+}
+
 fn tool_definitions() -> Vec<Value> {
+    let output_schema = tool_output_schema();
     vec![
         json!({
             "name": "start_crawl",
             "title": "Start crawl",
-            "description": "Start a crawl in the desktop app after the user has enabled the MCP connection. Reusing request_key for the same crawl lets the desktop deduplicate retries.",
+            "description": "Start an HTML crawl of one host in Calm Toad. Reusing request_key for the same crawl lets the desktop deduplicate retries. A new crawl replaces the current run; the response reports replaces_run_id, and Calm Toad keeps the current run plus the three most recent replaced runs readable by run_id. Read any prior run before starting the next crawl.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["seed_url", "page_limit", "request_key"],
+                "required": ["seed_url", "request_key"],
                 "properties": {
                     "seed_url": {
                         "type": "string",
@@ -1807,7 +1914,8 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_PAGE_LIMIT,
-                        "description": "Maximum pages the crawl may capture.",
+                        "default": DEFAULT_START_PAGE_LIMIT,
+                        "description": "Maximum pages the crawl may capture. Defaults to 100.",
                     },
                     "request_key": {
                         "type": "string",
@@ -1817,6 +1925,7 @@ fn tool_definitions() -> Vec<Value> {
                     },
                 },
             },
+            "outputSchema": output_schema.clone(),
             "annotations": {
                 "readOnlyHint": false,
                 "openWorldHint": true,
@@ -1826,7 +1935,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_crawl_status",
             "title": "Get crawl status",
-            "description": "Read the current state of a crawl request.",
+            "description": "Read the current state of a crawl request. Set wait_seconds above 0 to long-poll for up to 30 seconds until the crawl finishes instead of sleeping between calls.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1838,8 +1947,16 @@ fn tool_definitions() -> Vec<Value> {
                         "maxLength": MAX_ID_CHARS,
                         "description": "Crawl request id returned by start_crawl.",
                     },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": MAX_STATUS_WAIT_SECONDS,
+                        "default": 0,
+                        "description": "Long-poll for up to this many seconds while the crawl is running or waiting for approval.",
+                    },
                 },
             },
+            "outputSchema": output_schema.clone(),
             "annotations": {
                 "readOnlyHint": true,
             },
@@ -1861,6 +1978,7 @@ fn tool_definitions() -> Vec<Value> {
                     },
                 },
             },
+            "outputSchema": output_schema.clone(),
             "annotations": {
                 "readOnlyHint": false,
             },
@@ -1868,7 +1986,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_crawl_summary",
             "title": "Get crawl summary",
-            "description": "Read the completed crawl summary, including counts and coverage notes.",
+            "description": "Read the crawl summary: affected-URL totals per category, a per-finding breakdown, and coverage notes. Counts are derived from the same findings as list_findings, so they reconcile. Works for the current run and the three most recent replaced runs.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1882,6 +2000,7 @@ fn tool_definitions() -> Vec<Value> {
                     },
                 },
             },
+            "outputSchema": output_schema.clone(),
             "annotations": {
                 "readOnlyHint": true,
             },
@@ -1889,7 +2008,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "list_findings",
             "title": "List findings",
-            "description": "List issue findings for a crawl run, one bounded page at a time.",
+            "description": "List issue findings for a crawl run, one bounded page at a time. Each finding carries its priority group (fix_first, fix_next, polish), concrete fix_steps, and evidence_mode (urls or summary_only) so you know before fetching evidence.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1934,6 +2053,7 @@ fn tool_definitions() -> Vec<Value> {
                     },
                 },
             },
+            "outputSchema": output_schema.clone(),
             "annotations": {
                 "readOnlyHint": true,
             },
@@ -1941,7 +2061,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_finding_evidence",
             "title": "Get finding evidence",
-            "description": "Read the URL evidence for one finding, one bounded page at a time.",
+            "description": "Read the URL evidence for one finding, one bounded page at a time. evidence_mode is urls when items carry URL-level facts, or summary_only when the finding is a total without per-URL evidence.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1973,6 +2093,29 @@ fn tool_definitions() -> Vec<Value> {
                     },
                 },
             },
+            "outputSchema": output_schema.clone(),
+            "annotations": {
+                "readOnlyHint": true,
+            },
+        }),
+        json!({
+            "name": "get_audit_report",
+            "title": "Get audit report",
+            "description": "Return a ready-to-share Markdown audit report for a run: scope and coverage, category counts, and findings grouped by priority with why it matters, concrete fix steps, and example URLs. Works for the current run and the three most recent replaced runs. Content is returned inline without a save dialog; use export_crawl only when the user asks for a saved CSV or HTML file.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_ID_CHARS,
+                        "description": "Run id from a crawl status or summary.",
+                    },
+                },
+            },
+            "outputSchema": output_schema.clone(),
             "annotations": {
                 "readOnlyHint": true,
             },
@@ -1980,7 +2123,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "export_crawl",
             "title": "Export crawl",
-            "description": "Ask the desktop app to write a CSV or HTML report. The app owns the save dialog and file destination.",
+            "description": "Ask the desktop app to write a CSV or HTML report for the current run. The app owns the save dialog and file destination. For inline Markdown without a dialog, use get_audit_report.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1999,6 +2142,7 @@ fn tool_definitions() -> Vec<Value> {
                     },
                 },
             },
+            "outputSchema": output_schema.clone(),
             "annotations": {
                 "readOnlyHint": false,
             },
@@ -2020,6 +2164,7 @@ fn tool_definitions() -> Vec<Value> {
                     },
                 },
             },
+            "outputSchema": output_schema.clone(),
             "annotations": {
                 "readOnlyHint": true,
             },

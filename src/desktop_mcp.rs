@@ -329,6 +329,9 @@ pub enum DesktopCommand {
         finding_id: String,
         cursor: Option<String>,
     },
+    GetAuditReport {
+        run_id: String,
+    },
     ExportCrawl {
         run_id: String,
         format: ExportFormat,
@@ -341,6 +344,7 @@ pub enum DesktopCommand {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "result", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
     Success {
         request_id: String,
@@ -361,6 +365,8 @@ pub enum DesktopPayload {
     CrawlRequest {
         request_id: String,
         status: CrawlStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces_run_id: Option<String>,
     },
     CrawlStatus {
         status: CrawlStatus,
@@ -376,6 +382,9 @@ pub enum DesktopPayload {
     },
     FindingEvidence {
         page: EvidencePage,
+    },
+    AuditReport {
+        report: AuditReport,
     },
     ExportRequest {
         request_id: String,
@@ -394,6 +403,8 @@ pub enum ErrorCode {
     Unauthenticated,
     Disconnected,
     AppUnavailable,
+    AppNotRunning,
+    McpDisabled,
     Busy,
     Declined,
     Expired,
@@ -438,8 +449,14 @@ pub struct CrawlSummary {
     pub site: String,
     pub page_limit: usize,
     pub outcome: String,
+    /// Affected-URL totals per finding category, derived from the same findings as
+    /// `list_findings` so the summary reconciles with the detail tool.
     pub counts: OverviewCounts,
     pub coverage: CoverageSummary,
+    /// One entry per finding with its affected count and priority, derived from the same
+    /// review list as `list_findings`.
+    #[serde(default)]
+    pub findings: Vec<FindingCount>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -453,6 +470,19 @@ pub struct OverviewCounts {
     pub canonicals: usize,
     pub images: usize,
     pub links: usize,
+    pub sitemaps: usize,
+    pub accessibility: usize,
+    pub structured_data: usize,
+    pub content: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct FindingCount {
+    pub key: String,
+    pub category: FindingCategory,
+    pub title: String,
+    pub affected_urls: usize,
+    pub priority: FindingPriority,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -503,6 +533,23 @@ pub struct FindingPage {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingPriority {
+    FixFirst,
+    FixNext,
+    Polish,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceMode {
+    /// The finding has URL evidence items.
+    Urls,
+    /// The finding is a summary-only tally with no URL-level evidence.
+    SummaryOnly,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct FindingSummary {
     pub id: String,
@@ -511,6 +558,9 @@ pub struct FindingSummary {
     pub title: Option<String>,
     pub summary: String,
     pub affected_urls: usize,
+    pub priority: FindingPriority,
+    pub fix_steps: Vec<String>,
+    pub evidence_mode: EvidenceMode,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -519,6 +569,14 @@ pub struct EvidencePage {
     pub finding_id: String,
     pub items: Vec<UrlEvidence>,
     pub next_cursor: Option<String>,
+    pub evidence_mode: EvidenceMode,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AuditReport {
+    pub run_id: String,
+    pub markdown: String,
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

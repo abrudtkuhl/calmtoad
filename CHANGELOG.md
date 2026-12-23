@@ -5,6 +5,22 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-22
+
+### Added
+
+- **MCP keeps replaced runs readable.** Starting a new crawl snapshots the current run in memory before its pages are replaced; the current run plus the three most recent replaced runs stay readable by `run_id` for summary, findings, evidence, and reports. `start_crawl` reports `replaces_run_id`, and evicted or unknown runs return actionable `stale_run` or `not_found` errors.
+- **Inline Markdown audit report over MCP.** New read-only `get_audit_report` tool returns scope, coverage, category counts, and findings grouped by Fix first / Fix next / Polish with why it matters, concrete fix steps, and example evidence, without opening a save dialog.
+- **Long-poll crawl status over MCP.** `get_crawl_status` accepts `wait_seconds` up to 30 so assistants don't have to sleep between status calls; `start_crawl` defaults `page_limit` to 100 when omitted.
+- **Findings carry priority, fix steps, and evidence mode.** `list_findings` includes `priority`, `fix_steps`, and `evidence_mode`; `get_finding_evidence` returns `evidence_mode` so summary-only findings are explicit. Duplicate-content findings now include their URLs and `/llms.txt` evidence includes the checked URL and result.
+- **MCP tools advertise output schemas** for the shared `{ok, data | error}` envelope, and argument validation errors return a structured tool error with `error.field` so assistants can correct and retry.
+
+### Fixed
+
+- **MCP summary counts reconcile with findings.** `get_crawl_summary` counts are derived from the same review list as `list_findings` and include sitemap, accessibility, structured-data, and content categories, plus a per-finding breakdown.
+- **MCP explains unavailable states.** Session discovery now tells `mcp_disabled` (AI access off or app never opened) apart from `app_not_running` (enabled but no running app) with actionable messages instead of a generic `app_unavailable`.
+- **Cloudflare email-protection links are no longer crawled.** Synthetic `/cdn-cgi/` paths such as `/cdn-cgi/l/email-protection` stay as link evidence but are not fetched as pages, avoiding false 404 client-error findings.
+
 ## [0.27.0] - 2026-12-21
 
 ### Added
