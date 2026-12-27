@@ -1993,16 +1993,19 @@ fn list_links_and_compare_runs_forward_and_render() {
 
 #[test]
 fn export_crawl_forwards_optional_destination() {
+    let destination = std::env::temp_dir().join("calmtoad-report.html");
+    let destination_text = destination.to_string_lossy().to_string();
     let lines = with_init(vec![call(
         2,
         "export_crawl",
-        json!({"run_id": "run-1", "format": "html", "destination": "/tmp/calmtoad-report.html"}),
+        json!({"run_id": "run-1", "format": "html", "destination": destination_text}),
     )]);
-    let run = run_lines(lines, |request| {
+    let expected = destination_text.clone();
+    let run = run_lines(lines, move |request| {
         let DesktopCommand::ExportCrawl { destination, .. } = &request.command else {
             panic!("unexpected command: {:?}", request.command);
         };
-        assert_eq!(destination.as_deref(), Some("/tmp/calmtoad-report.html"));
+        assert_eq!(destination.as_deref(), Some(expected.as_str()));
         success(
             request,
             DesktopPayload::ExportStatus {
@@ -2011,7 +2014,7 @@ fn export_crawl_forwards_optional_destination() {
                     run_id: "run-1".to_string(),
                     format: ExportFormat::Html,
                     state: ExportState::Writing,
-                    message: Some("Writing to /tmp/calmtoad-report.html".to_string()),
+                    message: Some(format!("Writing to {expected}")),
                 },
             },
         )
