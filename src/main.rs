@@ -1796,6 +1796,35 @@ const MAX_ARCHIVED_MCP_RUNS: usize = 3;
 const MAX_REMEMBERED_MCP_RUNS: usize = 32;
 /// Largest inline Markdown audit report returned over MCP.
 const MAX_MCP_REPORT_BYTES: usize = 64 * 1024;
+/// Link occurrences retained in an archived MCP run for `list_links`.
+const MAX_ARCHIVED_MCP_LINKS: usize = 5_000;
+
+/// The crawl options an MCP `start_crawl` request used. Stored with the crawl so idempotent
+/// replays only match when the full request (not just seed and page limit) is identical.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct McpCrawlOptions {
+    capture: String,
+    depth: u8,
+    use_sitemaps: bool,
+    check_external_links: bool,
+    check_accessibility: bool,
+    extraction_rules: Vec<ExtractionRule>,
+    urls: Vec<String>,
+}
+
+impl Default for McpCrawlOptions {
+    fn default() -> Self {
+        Self {
+            capture: "html".into(),
+            depth: MAX_DEPTH,
+            use_sitemaps: true,
+            check_external_links: false,
+            check_accessibility: false,
+            extraction_rules: Vec::new(),
+            urls: Vec::new(),
+        }
+    }
+}
 
 #[derive(Default)]
 struct DesktopMcpUi {
@@ -1816,6 +1845,14 @@ struct DesktopMcpUi {
 struct ArchivedMcpRun {
     summary: CrawlSummary,
     findings: Vec<ArchivedMcpFinding>,
+    request_key: String,
+    status: CrawlStatus,
+    options: McpCrawlOptions,
+    /// Compact captured-page inventory, sorted by URL.
+    pages: Vec<mcp::PageInfo>,
+    /// Bounded link-occurrence snapshot for `list_links`.
+    links: Vec<mcp::LinkInfo>,
+    links_total: usize,
 }
 
 #[derive(Clone)]
@@ -1836,10 +1873,14 @@ struct DesktopMcpCrawl {
     run_epoch: Option<u64>,
     captured_pages: usize,
     stop_reason: Option<String>,
+    options: McpCrawlOptions,
+    started_utc: String,
+    finished_utc: Option<String>,
 }
 
 struct DesktopMcpExport {
     status: ExportStatus,
+    destination: Option<PathBuf>,
     preparation: Option<McpExportPreparation>,
     prepare_result: Option<mpsc::Receiver<Result<Vec<u8>, String>>>,
     result: Option<mpsc::Receiver<Result<(), String>>>,
@@ -2626,6 +2667,21 @@ fn desktop_mcp_status(crawl: &DesktopMcpCrawl) -> CrawlStatus {
     }
 }
 
+/// Pages that actually received an HTTP response (or failed to fetch). A refused seed fetch
+/// (status 0) is a failure, not a captured page. Only the MCP projection uses this narrower
+/// count; the desktop tables keep their failed-fetch row.
+fn mcp_captured_pages(state: &State) -> usize {
+    state.pages.iter().filter(|page| page.status != 0).count()
+}
+
+/// `CrawlState` serialized names: `completed`, `stopped`, `failed`, `running`, ...
+fn mcp_outcome_label(state: &CrawlState) -> String {
+    serde_json::to_value(state)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "completed".to_string())
+}
+
 fn mcp_response(request_id: String, payload: DesktopPayload) -> IpcResponse {
     IpcResponse::Success {
         request_id,
@@ -2648,6 +2704,7 @@ fn poll_desktop_mcp(state: &mut State, tx: &mut Tx) -> bool {
     if state.desktop_mcp.service.is_some() {
         tx.wake_after(Duration::from_millis(100));
     }
+    let captured_pages_now = mcp_captured_pages(state);
     if let Some(crawl) = state.desktop_mcp.crawl.as_mut()
         && crawl.state == CrawlState::Running
     {
@@ -2656,7 +2713,7 @@ fn poll_desktop_mcp(state: &mut State, tx: &mut Tx) -> bool {
             crawl.stop_reason = Some("This crawl's results were replaced by a newer run.".into());
             changed = true;
         } else {
-            crawl.captured_pages = state.pages.len();
+            crawl.captured_pages = captured_pages_now;
             if !state.phase.active() {
                 crawl.state = match state.phase {
                     RunPhase::Stopped => CrawlState::Stopped,
@@ -2673,6 +2730,9 @@ fn poll_desktop_mcp(state: &mut State, tx: &mut Tx) -> bool {
                     && crawl.state != CrawlState::Completed
                 {
                     crawl.stop_reason = Some(outcome.clone());
+                }
+                if crawl.finished_utc.is_none() {
+                    crawl.finished_utc = Some(inventory::utc_now());
                 }
                 changed = true;
             }
@@ -2707,7 +2767,10 @@ fn poll_desktop_mcp(state: &mut State, tx: &mut Tx) -> bool {
         match receiver.try_recv() {
             Ok(Ok(())) => {
                 export.status.state = ExportState::Completed;
-                export.status.message = Some("The report was saved.".into());
+                export.status.message = Some(match &export.destination {
+                    Some(path) => format!("Saved to {}", path.display()),
+                    None => "The report was saved.".into(),
+                });
                 export.result = None;
                 changed = true;
             }
@@ -2742,6 +2805,7 @@ fn poll_desktop_mcp_exports(state: &mut State, tx: &mut Tx) -> bool {
     let mut changed = false;
     let mut ready_dialogs = Vec::new();
     let epoch = state.pages_epoch;
+    let export_extraction_rules = state.extraction_rules.clone();
     for (export_id, export) in &mut state.desktop_mcp.exports {
         if let Some(preparation) = export.preparation.as_mut() {
             let ready = preparation.advance(&state.pages, epoch, SNAPSHOT_CHUNK);
@@ -2757,8 +2821,9 @@ fn poll_desktop_mcp_exports(state: &mut State, tx: &mut Tx) -> bool {
                     let (sender, receiver) = mpsc::channel();
                     export.prepare_result = Some(receiver);
                     let wake = state.waker.clone();
+                    let rules = export_extraction_rules.clone();
                     std::thread::spawn(move || {
-                        let bytes = desktop_mcp_inventory_csv(&preparation.pages);
+                        let bytes = desktop_mcp_inventory_csv(&preparation.pages, &rules);
                         let _ = sender.send(Ok(bytes));
                         if let Some(wake) = &wake {
                             wake();
@@ -2793,7 +2858,16 @@ fn poll_desktop_mcp_exports(state: &mut State, tx: &mut Tx) -> bool {
         }
     }
     for (export_id, format, bytes) in ready_dialogs {
-        open_desktop_mcp_save_dialog(state, tx, &export_id, format, bytes);
+        let destination = state
+            .desktop_mcp
+            .exports
+            .get(&export_id)
+            .and_then(|export| export.destination.clone());
+        if let Some(path) = destination {
+            start_desktop_mcp_export_write(state, &export_id, path, bytes);
+        } else {
+            open_desktop_mcp_save_dialog(state, tx, &export_id, format, bytes);
+        }
     }
     if state
         .desktop_mcp
@@ -2806,8 +2880,8 @@ fn poll_desktop_mcp_exports(state: &mut State, tx: &mut Tx) -> bool {
     changed
 }
 
-fn desktop_mcp_inventory_csv(pages: &[Page]) -> Vec<u8> {
-    let headers = [
+fn desktop_mcp_inventory_csv(pages: &[Page], rules: &[ExtractionRule]) -> Vec<u8> {
+    let mut headers: Vec<&str> = vec![
         "URL",
         "Status",
         "Content type",
@@ -2817,10 +2891,13 @@ fn desktop_mcp_inventory_csv(pages: &[Page]) -> Vec<u8> {
         "Canonical",
         "Words",
     ];
+    for rule in rules {
+        headers.push(rule.name.as_str());
+    }
     let rows = pages
         .iter()
         .map(|page| {
-            vec![
+            let mut row = vec![
                 page.url.clone(),
                 page.status.to_string(),
                 page.content_type.clone(),
@@ -2829,7 +2906,17 @@ fn desktop_mcp_inventory_csv(pages: &[Page]) -> Vec<u8> {
                 page.h1(),
                 page.canonical.clone(),
                 page.words.to_string(),
-            ]
+            ];
+            for rule in rules {
+                let values = page
+                    .extraction
+                    .iter()
+                    .find(|outcome| outcome.rule_id == rule.id)
+                    .map(|outcome| outcome.values.join(" | "))
+                    .unwrap_or_default();
+                row.push(values);
+            }
+            row
         })
         .collect::<Vec<_>>();
     calmtoad::export::to_csv(&headers, &rows).into_bytes()
@@ -2842,6 +2929,13 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
             request_key,
             seed_url,
             page_limit,
+            capture,
+            depth,
+            use_sitemaps,
+            check_external_links,
+            check_accessibility,
+            extraction_rules,
+            urls,
         } => {
             let parsed = url::Url::parse(&seed_url);
             let valid = parsed.as_ref().is_ok_and(|url| {
@@ -2850,7 +2944,56 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
                     && url.username().is_empty()
                     && url.password().is_none()
             });
-            if !valid
+            let capture = match capture {
+                Some(mcp::StartCrawlCapture::Browser) => "browser".to_string(),
+                _ => "html".to_string(),
+            };
+            let depth = depth.unwrap_or(MAX_DEPTH);
+            let mut extraction_rules = extraction_rules;
+            for (index, rule) in extraction_rules.iter_mut().enumerate() {
+                if rule.id.trim().is_empty() {
+                    rule.id = format!("rule-{}", index + 1);
+                }
+            }
+            let options = McpCrawlOptions {
+                capture,
+                depth,
+                use_sitemaps: use_sitemaps.unwrap_or(true),
+                check_external_links: check_external_links.unwrap_or(false),
+                check_accessibility: check_accessibility.unwrap_or(false),
+                extraction_rules,
+                urls,
+            };
+            let options_error = if options.depth > 10 {
+                Some("depth must be between 0 and 10.".to_string())
+            } else if options.check_accessibility && options.capture != "browser" {
+                Some("check_accessibility requires capture \"browser\". HTML crawls do not run the accessibility audit.".to_string())
+            } else if options.capture == "browser" && !state.browser.status.is_ready() {
+                Some("Browser capture needs a usable Chrome or Chromium chosen in the desktop app (Choose browser… in the command bar). No crawl was started.".to_string())
+            } else if !options.extraction_rules.is_empty() {
+                match extract::CompiledRules::compile(&options.extraction_rules) {
+                    Ok(_) => None,
+                    Err(errors) => Some(format!(
+                        "extraction_rules are invalid: {}",
+                        errors
+                            .iter()
+                            .take(3)
+                            .map(|error| format!(
+                                "rule {} field {}: {}",
+                                error.index + 1,
+                                error.field,
+                                error.message
+                            ))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )),
+                }
+            } else {
+                None
+            };
+            if let Some(message) = options_error {
+                mcp_error(rpc_id, ErrorCode::InvalidRequest, message)
+            } else if !valid
                 || page_limit == 0
                 || page_limit > 100_000
                 || request_key.is_empty()
@@ -2861,33 +3004,55 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
                     ErrorCode::InvalidRequest,
                     "Use an HTTP or HTTPS URL and a page limit from 1 to 100,000.",
                 )
+            } else if let Some(existing) = mcp_retained_request(state, &request_key) {
+                let site = parsed.as_ref().unwrap().to_string();
+                if existing.site == site
+                    && existing.page_limit == page_limit
+                    && existing.options == options
+                {
+                    mcp_response(
+                        rpc_id,
+                        DesktopPayload::CrawlRequest {
+                            request_id: existing.request_id,
+                            status: existing.status,
+                            replaces_run_id: None,
+                            deduplicated: true,
+                        },
+                    )
+                } else {
+                    mcp_error(
+                        rpc_id,
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "request_key \"{request_key}\" was already used for a different crawl (seed_url {}, page_limit {}). Use a new request_key for a different crawl, or retry with the original seed_url, page_limit, and crawl options to get the existing request back.",
+                            existing.site, existing.page_limit
+                        ),
+                    )
+                }
             } else if let Some(existing) = state
                 .desktop_mcp
                 .crawl
                 .as_ref()
                 .filter(|crawl| crawl.state == CrawlState::Running)
             {
-                if existing.request_key == request_key {
-                    mcp_response(
-                        rpc_id,
-                        DesktopPayload::CrawlRequest {
-                            request_id: existing.request_id.clone(),
-                            status: desktop_mcp_status(existing),
-                            replaces_run_id: None,
-                        },
-                    )
-                } else {
-                    mcp_error(
-                        rpc_id,
-                        ErrorCode::Busy,
-                        "Calm Toad already has an active OpenCode crawl.",
-                    )
-                }
+                let run_id = existing
+                    .run_id
+                    .as_deref()
+                    .map(|run_id| format!(", run_id {run_id}"))
+                    .unwrap_or_default();
+                mcp_error(
+                    rpc_id,
+                    ErrorCode::Busy,
+                    format!(
+                        "Calm Toad is already crawling {} (request_id {}{run_id}). No new crawl was started. Poll it with get_crawl_status and wait_seconds, or stop it with cancel_crawl, before starting another crawl.",
+                        existing.seed_url, existing.request_id
+                    ),
+                )
             } else if state.phase.active() {
                 mcp_error(
                     rpc_id,
                     ErrorCode::Busy,
-                    "Stop the current crawl before asking Calm Toad to start another.",
+                    "Calm Toad is already crawling in the desktop app. Stop the active crawl in the app before asking Calm Toad to start another.",
                 )
             } else {
                 let site = parsed.unwrap().to_string();
@@ -2904,6 +3069,7 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
                     request_key,
                     site,
                     page_limit,
+                    options,
                 );
                 if status.state == CrawlState::Failed {
                     mcp_error(
@@ -2920,6 +3086,7 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
                             request_id,
                             status,
                             replaces_run_id,
+                            deduplicated: false,
                         },
                     )
                 }
@@ -2938,13 +3105,18 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
                         status: desktop_mcp_status(crawl),
                     },
                 ),
-                None => mcp_error(
-                    rpc_id,
-                    ErrorCode::NotFound,
-                    "That crawl request is not in this Calm Toad session.",
-                ),
+                None => {
+                    let error = mcp_request_not_found(&request_id, "get_crawl_status");
+                    mcp_error(rpc_id, error.code, error.message)
+                }
             }
         }
+        DesktopCommand::ListRuns => mcp_response(
+            rpc_id,
+            DesktopPayload::Runs {
+                runs: mcp_retained_runs(state),
+            },
+        ),
         DesktopCommand::CancelCrawl { request_id } => {
             let stop_active = state.desktop_mcp.crawl.as_ref().is_some_and(|crawl| {
                 crawl.request_id == request_id
@@ -2973,11 +3145,8 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
                     },
                 )
             } else {
-                mcp_error(
-                    rpc_id,
-                    ErrorCode::NotFound,
-                    "That crawl request is not in this Calm Toad session.",
-                )
+                let error = mcp_request_not_found(&request_id, "cancel_crawl");
+                mcp_error(rpc_id, error.code, error.message)
             }
         }
         DesktopCommand::GetCrawlSummary { run_id } => match mcp_lookup_run(state, &run_id) {
@@ -3096,10 +3265,27 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
                         },
                     )
                 } else {
+                    let example = match &run {
+                        McpRun::Live(crawl) => crawl.run_id.as_deref().and_then(|live_run_id| {
+                            state.overview_model.review.first().map(|candidate| {
+                                format!("{live_run_id}:{}", mcp_finding_key(candidate.kind))
+                            })
+                        }),
+                        McpRun::Archived(archived) => archived
+                            .findings
+                            .first()
+                            .map(|finding| finding.summary.id.clone()),
+                    };
+                    let example = example
+                        .map(|id| format!(" (for example {id})"))
+                        .unwrap_or_default();
                     mcp_error(
                         rpc_id,
                         ErrorCode::NotFound,
-                        "That finding is not part of this crawl. Use an id from list_findings for the same run.",
+                        format!(
+                            "Finding \"{}\" is not part of run {}. finding_id must be an exact id from list_findings for the same run: a run_id, a colon, then the finding key{}.",
+                            finding_id, run_id, example
+                        ),
                     )
                 }
             }
@@ -3109,7 +3295,73 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
             Ok(report) => mcp_response(rpc_id, DesktopPayload::AuditReport { report }),
             Err(error) => mcp_error(rpc_id, error.code, error.message),
         },
-        DesktopCommand::ExportCrawl { run_id, format } => match mcp_lookup_run(state, &run_id) {
+        DesktopCommand::ListPages { run_id, cursor } => match mcp_pages_for_run(state, &run_id) {
+            Ok(all) => {
+                let offset = mcp_cursor_offset(cursor.as_deref());
+                let items = all
+                    .iter()
+                    .skip(offset)
+                    .take(mcp::MAX_PAGE_SIZE)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let next =
+                    (offset + items.len() < all.len()).then(|| (offset + items.len()).to_string());
+                mcp_response(
+                    rpc_id,
+                    DesktopPayload::Pages {
+                        page: mcp::PagePage {
+                            run_id,
+                            items,
+                            next_cursor: next,
+                        },
+                    },
+                )
+            }
+            Err(error) => mcp_error(rpc_id, error.code, error.message),
+        },
+        DesktopCommand::ListLinks {
+            run_id,
+            cursor,
+            findings_only,
+        } => match mcp_links_for_run(state, &run_id, findings_only) {
+            Ok((all, total)) => {
+                let offset = mcp_cursor_offset(cursor.as_deref());
+                let items = all
+                    .iter()
+                    .skip(offset)
+                    .take(mcp::MAX_PAGE_SIZE)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let next =
+                    (offset + items.len() < all.len()).then(|| (offset + items.len()).to_string());
+                mcp_response(
+                    rpc_id,
+                    DesktopPayload::Links {
+                        page: mcp::LinkPage {
+                            run_id,
+                            findings_only,
+                            total_occurrences: total,
+                            matched: all.len(),
+                            items,
+                            next_cursor: next,
+                        },
+                    },
+                )
+            }
+            Err(error) => mcp_error(rpc_id, error.code, error.message),
+        },
+        DesktopCommand::CompareRuns {
+            baseline_run_id,
+            current_run_id,
+        } => match mcp_compare_runs(state, &baseline_run_id, &current_run_id) {
+            Ok(comparison) => mcp_response(rpc_id, DesktopPayload::Comparison { comparison }),
+            Err(error) => mcp_error(rpc_id, error.code, error.message),
+        },
+        DesktopCommand::ExportCrawl {
+            run_id,
+            format,
+            destination,
+        } => match mcp_lookup_run(state, &run_id) {
             Err(error) => mcp_error(rpc_id, error.code, error.message),
             Ok(McpRun::Archived(_)) => mcp_error(
                 rpc_id,
@@ -3118,7 +3370,9 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
                     "Run {run_id} was replaced and can no longer be exported. Use get_audit_report for inline Markdown, or crawl the site again before exporting."
                 ),
             ),
-            Ok(McpRun::Live(_)) => begin_desktop_mcp_export(state, tx, rpc_id, run_id, format),
+            Ok(McpRun::Live(_)) => {
+                begin_desktop_mcp_export(state, tx, rpc_id, run_id, format, destination)
+            }
         },
         DesktopCommand::GetExportStatus { export_request_id } => {
             match state.desktop_mcp.exports.get(&export_request_id) {
@@ -3131,7 +3385,9 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
                 None => mcp_error(
                     rpc_id,
                     ErrorCode::NotFound,
-                    "That export request is not in this Calm Toad session.",
+                    format!(
+                        "No export request \"{export_request_id}\" is in this Calm Toad session. Pass the request_id returned by export_crawl as export_request_id; if export_crawl failed, start a new export first."
+                    ),
                 ),
             }
         }
@@ -3147,6 +3403,111 @@ fn dispatch_desktop_mcp(state: &mut State, tx: &mut Tx, call: IpcCall) {
 enum McpRun<'a> {
     Live(&'a DesktopMcpCrawl),
     Archived(&'a ArchivedMcpRun),
+}
+
+struct McpRetainedRequest {
+    request_id: String,
+    status: CrawlStatus,
+    site: String,
+    page_limit: usize,
+    options: McpCrawlOptions,
+}
+
+/// A retained crawl request that used `request_key` (the current crawl or a replaced run still
+/// in the archive), so retries can be deduplicated and conflicting reuse can be rejected.
+fn mcp_retained_request(state: &State, request_key: &str) -> Option<McpRetainedRequest> {
+    if let Some(crawl) = state
+        .desktop_mcp
+        .crawl
+        .as_ref()
+        .filter(|crawl| crawl.request_key == request_key)
+    {
+        return Some(McpRetainedRequest {
+            request_id: crawl.request_id.clone(),
+            status: desktop_mcp_status(crawl),
+            site: crawl.seed_url.clone(),
+            page_limit: crawl.page_limit,
+            options: crawl.options.clone(),
+        });
+    }
+    state
+        .desktop_mcp
+        .archived
+        .iter()
+        .rev()
+        .find(|run| run.request_key == request_key)
+        .map(|run| McpRetainedRequest {
+            request_id: run.status.request_id.clone(),
+            status: run.status.clone(),
+            site: run.summary.site.clone(),
+            page_limit: run.summary.page_limit,
+            options: run.options.clone(),
+        })
+}
+
+fn mcp_request_not_found(request_id: &str, tool: &str) -> DesktopError {
+    let message = if request_id.starts_with("run-") {
+        format!(
+            "{request_id} looks like a run_id, but {tool} needs the request_id returned by start_crawl (shaped crawl-…). To read results, call get_crawl_summary with run_id {request_id}, or list_runs to see the retained runs."
+        )
+    } else {
+        format!(
+            "No crawl request \"{request_id}\" is in this Calm Toad session. Only the latest crawl request can be polled or cancelled, and a newer crawl replaces it. Its results remain readable by run_id: call list_runs to find them. Result tools take a run_id (shaped run-…), not a request_id."
+        )
+    };
+    DesktopError {
+        code: ErrorCode::NotFound,
+        message,
+    }
+}
+
+fn mcp_run_info(summary: &CrawlSummary, is_current: bool) -> mcp::RunInfo {
+    let priority_count = |priority: FindingPriority| {
+        summary
+            .findings
+            .iter()
+            .filter(|finding| finding.priority == priority)
+            .count()
+    };
+    mcp::RunInfo {
+        run_id: summary.run_id.clone(),
+        site: summary.site.clone(),
+        outcome: summary.outcome.clone(),
+        page_limit: summary.page_limit,
+        captured_pages: summary.counts.pages,
+        findings_count: summary.findings.len(),
+        affected_urls: summary
+            .findings
+            .iter()
+            .map(|finding| finding.affected_urls)
+            .sum(),
+        fix_first: priority_count(FindingPriority::FixFirst),
+        fix_next: priority_count(FindingPriority::FixNext),
+        polish: priority_count(FindingPriority::Polish),
+        is_current,
+        started_utc: summary.started_utc.clone(),
+        finished_utc: summary.finished_utc.clone(),
+        stop_reason: summary.stop_reason.clone(),
+        capture: summary.capture.clone(),
+        accessibility_checked: summary.accessibility_checked,
+        external_links_checked: summary.external_links_checked,
+    }
+}
+
+/// The retained runs, newest first: the current run followed by the archived replaced runs.
+fn mcp_retained_runs(state: &State) -> Vec<mcp::RunInfo> {
+    let mut runs = Vec::new();
+    if let Some(crawl) = state.desktop_mcp.crawl.as_ref()
+        && crawl.run_epoch == Some(state.pages_epoch)
+        && crawl.run_id.is_some()
+    {
+        let summary = mcp_live_summary(state, crawl);
+        runs.push(mcp_run_info(&summary, true));
+    }
+    for archived in state.desktop_mcp.archived.iter().rev() {
+        runs.push(mcp_run_info(&archived.summary, false));
+    }
+    runs
 }
 
 fn remember_mcp_run_id(state: &mut State, run_id: &str) {
@@ -3180,6 +3541,14 @@ fn mcp_lookup_run<'a>(state: &'a State, run_id: &str) -> Result<McpRun<'a>, Desk
     {
         return Ok(McpRun::Archived(archived));
     }
+    if run_id.starts_with("crawl-") {
+        return Err(DesktopError {
+            code: ErrorCode::NotFound,
+            message: format!(
+                "{run_id} looks like a request_id (returned by start_crawl). Result tools need a run_id (shaped run-…): call get_crawl_status with that request_id to read status.run_id, or call list_runs to see the retained runs."
+            ),
+        });
+    }
     if state
         .desktop_mcp
         .seen_run_ids
@@ -3197,14 +3566,21 @@ fn mcp_lookup_run<'a>(state: &'a State, run_id: &str) -> Result<McpRun<'a>, Desk
         return Err(DesktopError {
             code: ErrorCode::StaleRun,
             message: format!(
-                "Run {run_id} is no longer available; its results were replaced or evicted. Calm Toad keeps the current run and the {MAX_ARCHIVED_MCP_RUNS} most recent replaced runs.{current} Read or export a run's results before starting the next crawl."
+                "Run {run_id} is no longer available; its results were replaced or evicted. Calm Toad keeps the current run and the {MAX_ARCHIVED_MCP_RUNS} most recent replaced runs.{current} Call list_runs to see which runs are still readable, and read or report a run's results before starting the next crawl."
             ),
         });
     }
+    let current = state
+        .desktop_mcp
+        .crawl
+        .as_ref()
+        .and_then(|crawl| crawl.run_id.as_deref())
+        .map(|current| format!(" The current run is {current}."))
+        .unwrap_or_default();
     Err(DesktopError {
         code: ErrorCode::NotFound,
         message: format!(
-            "Run {run_id} is not in this Calm Toad session. Use the run_id returned by start_crawl or get_crawl_status."
+            "Run {run_id} is not in this Calm Toad session.{current} Call list_runs to see the retained runs; result tools take a run_id from start_crawl, get_crawl_status, or list_runs."
         ),
     })
 }
@@ -3212,7 +3588,7 @@ fn mcp_lookup_run<'a>(state: &'a State, run_id: &str) -> Result<McpRun<'a>, Desk
 /// Snapshot the current MCP run before its pages are replaced. Keeps the last
 /// [`MAX_ARCHIVED_MCP_RUNS`] replaced runs readable in memory only.
 fn archive_desktop_mcp_run(state: &mut State) {
-    let Some(crawl) = state.desktop_mcp.crawl.clone() else {
+    let Some(mut crawl) = state.desktop_mcp.crawl.clone() else {
         return;
     };
     let Some(run_id) = crawl.run_id.clone() else {
@@ -3239,10 +3615,13 @@ fn archive_desktop_mcp_run(state: &mut State) {
         crawl.state,
         CrawlState::Running | CrawlState::PendingApproval
     );
+    if !was_running && crawl.finished_utc.is_none() {
+        crawl.finished_utc = Some(inventory::utc_now());
+    }
     let outcome = if was_running {
         "stopped".to_string()
     } else {
-        mcp_state_label(&crawl.state).to_lowercase()
+        mcp_outcome_label(&crawl.state)
     };
     let summary = mcp_summary(state, &crawl, outcome, was_running);
     let findings = state
@@ -3259,15 +3638,521 @@ fn archive_desktop_mcp_run(state: &mut State) {
             }
         })
         .collect::<Vec<_>>();
+    let pages = mcp_page_infos(state);
+    let (links, links_total) = mcp_link_infos(state, MAX_ARCHIVED_MCP_LINKS);
     remember_mcp_run_id(state, &run_id);
-    state
-        .desktop_mcp
-        .archived
-        .push(ArchivedMcpRun { summary, findings });
+    let mut status = desktop_mcp_status(&crawl);
+    if matches!(
+        status.state,
+        CrawlState::Running | CrawlState::PendingApproval
+    ) {
+        status.state = CrawlState::Stopped;
+    }
+    state.desktop_mcp.archived.push(ArchivedMcpRun {
+        summary,
+        findings,
+        request_key: crawl.request_key.clone(),
+        status,
+        options: crawl.options.clone(),
+        pages,
+        links,
+        links_total,
+    });
     if state.desktop_mcp.archived.len() > MAX_ARCHIVED_MCP_RUNS {
         let excess = state.desktop_mcp.archived.len() - MAX_ARCHIVED_MCP_RUNS;
         state.desktop_mcp.archived.drain(0..excess);
     }
+}
+
+/// Compact captured-page inventory for `list_pages`, sorted by URL.
+fn mcp_page_infos(state: &State) -> Vec<mcp::PageInfo> {
+    let rule_names: HashMap<&str, &str> = state
+        .extraction_rules
+        .iter()
+        .map(|rule| (rule.id.as_str(), rule.name.as_str()))
+        .collect();
+    let mut pages: Vec<mcp::PageInfo> = state
+        .pages
+        .iter()
+        .map(|page| {
+            let scan = &page.accessibility.scan;
+            let accessibility_violations: usize = scan
+                .rules
+                .iter()
+                .filter(|rule| rule.kind == calmtoad::accessibility::ResultKind::Violation)
+                .map(|rule| rule.nodes.len())
+                .sum();
+            let accessibility_needs_review: usize = scan
+                .rules
+                .iter()
+                .filter(|rule| rule.kind == calmtoad::accessibility::ResultKind::NeedsReview)
+                .map(|rule| rule.nodes.len())
+                .sum();
+            let extraction = page
+                .extraction
+                .iter()
+                .map(|outcome| mcp::PageExtraction {
+                    name: rule_names
+                        .get(outcome.rule_id.as_str())
+                        .copied()
+                        .unwrap_or(outcome.rule_id.as_str())
+                        .to_string(),
+                    rule_id: outcome.rule_id.clone(),
+                    state: outcome.state.label().to_string(),
+                    values: outcome.values.clone(),
+                    limited: outcome.limited,
+                })
+                .collect();
+            mcp::PageInfo {
+                url: page.url.clone(),
+                status: page.status,
+                content_type: page.content_type.clone(),
+                title: page.title.clone(),
+                meta_description: page.meta_description.clone(),
+                h1s: page.h1s.clone(),
+                h1_count: page.h1s.len(),
+                canonical: page.canonical.clone(),
+                words: page.words,
+                depth: page.depth,
+                indexability: page.indexability.label.text().to_string(),
+                og_title: page.og_title.clone(),
+                og_description: page.og_description.clone(),
+                og_image: page.og_image.clone(),
+                html_lang: page.html_lang.clone(),
+                images: page.images,
+                images_missing_alt: page.images_missing_alt,
+                error: page.error.clone(),
+                in_sitemap: state.sitemap.contains_url(&page.url),
+                extraction,
+                accessibility_state: scan.state.label().to_string(),
+                accessibility_violations,
+                accessibility_needs_review,
+            }
+        })
+        .collect();
+    pages.sort_by(|left, right| left.url.cmp(&right.url));
+    pages
+}
+
+/// Link occurrences for `list_links`, sorted by source URL and document order. Returns the
+/// bounded list and the full occurrence count.
+fn mcp_link_infos(state: &State, limit: usize) -> (Vec<mcp::LinkInfo>, usize) {
+    let mut pages: Vec<&Page> = state.pages.iter().collect();
+    pages.sort_by(|left, right| left.url.cmp(&right.url));
+    let mut total = 0usize;
+    let mut links = Vec::new();
+    for page in pages {
+        total += page.link_evidence.len();
+        for occurrence in page.link_evidence.iter() {
+            if links.len() >= limit {
+                continue;
+            }
+            // Optional check results arrive in LinkCheck events (state.link_checks) rather
+            // than in the streamed page snapshot. Same-host destinations that became crawled
+            // pages are checked against those pages so their status and final URL are known.
+            let mut effective = mcp_effective_link_check(state, occurrence).cloned();
+            if effective.is_none()
+                && let Some(target) = state
+                    .pages
+                    .iter()
+                    .find(|page| page.url == occurrence.key || page.url == occurrence.resolved)
+                && target.status != 0
+            {
+                effective = Some(calmtoad::links::LinkCheckResult::checked(
+                    target.status,
+                    target.url.clone(),
+                    Vec::new(),
+                ));
+            }
+            let state_label = effective
+                .as_ref()
+                .map(|check| check.state.label().to_string())
+                .unwrap_or_else(|| "Not checked".to_string());
+            let status = effective
+                .as_ref()
+                .and_then(|check| (check.status != 0).then_some(check.status));
+            let mut reason = effective
+                .as_ref()
+                .map(|check| check.reason.clone())
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or_default();
+            if reason.is_empty() {
+                reason = match (&effective, status) {
+                    (Some(_), Some(status)) => format!("HTTP {status}"),
+                    (Some(check), None) => check.state.label().to_string(),
+                    (None, _) => occurrence.state_reason().to_string(),
+                };
+            }
+            if reason.is_empty() && state_label == "Not checked" {
+                reason = "No check result recorded".to_string();
+            }
+            let skip_reason = if effective.is_some() {
+                String::new()
+            } else {
+                occurrence.skip_reason.clone()
+            };
+            let final_url = effective
+                .as_ref()
+                .map(|check| {
+                    if !check.final_url.is_empty() {
+                        check.final_url.clone()
+                    } else if check.state == calmtoad::links::LinkCheckState::Checked {
+                        occurrence.resolved.clone()
+                    } else {
+                        String::new()
+                    }
+                })
+                .unwrap_or_default();
+            let redirect_chain = effective
+                .as_ref()
+                .map(|check| check.redirect_chain.clone())
+                .unwrap_or_default();
+            let is_finding = effective.as_ref().is_some_and(|check| check.is_finding());
+            let is_incomplete = effective
+                .as_ref()
+                .is_none_or(|check| check.state.is_incomplete());
+            links.push(mcp::LinkInfo {
+                source_url: occurrence.source.clone(),
+                raw_href: occurrence.raw_href.clone(),
+                resolved_url: occurrence.resolved.clone(),
+                anchor: occurrence.anchor.clone(),
+                fragment: occurrence.fragment.clone(),
+                stage: occurrence.stage.label().to_string(),
+                state: state_label,
+                reason,
+                status,
+                final_url,
+                redirect_chain,
+                skip_reason,
+                is_finding,
+                is_incomplete,
+            });
+        }
+    }
+    (links, total)
+}
+
+fn mcp_pages_for_run(state: &State, run_id: &str) -> Result<Vec<mcp::PageInfo>, DesktopError> {
+    match mcp_lookup_run(state, run_id)? {
+        McpRun::Live(_) => Ok(mcp_page_infos(state)),
+        McpRun::Archived(run) => Ok(run.pages.clone()),
+    }
+}
+
+fn mcp_links_for_run(
+    state: &State,
+    run_id: &str,
+    findings_only: bool,
+) -> Result<(Vec<mcp::LinkInfo>, usize), DesktopError> {
+    let (links, total) = match mcp_lookup_run(state, run_id)? {
+        McpRun::Live(_) => {
+            let (links, total) = mcp_link_infos(state, usize::MAX);
+            (links, total)
+        }
+        McpRun::Archived(run) => (run.links.clone(), run.links_total),
+    };
+    let filtered = if findings_only {
+        links.into_iter().filter(|link| link.is_finding).collect()
+    } else {
+        links
+    };
+    Ok((filtered, total))
+}
+
+struct McpCompareData {
+    site: String,
+    outcome: String,
+    captured_pages: usize,
+    page_limit: usize,
+    coverage_incomplete: bool,
+    coverage_notes: Vec<String>,
+    findings: Vec<mcp::CompareFinding>,
+    urls_by_key: HashMap<String, Vec<String>>,
+    capture: String,
+    depth: u8,
+    use_sitemaps: bool,
+    accessibility_checked: bool,
+    external_links_checked: bool,
+    url_list_mode: bool,
+    submitted_urls: usize,
+    extraction_rules: Vec<String>,
+}
+
+impl McpCompareData {
+    fn options_label(&self) -> String {
+        let mut label = format!(
+            "{} capture, depth {}, sitemaps {}, external links {}, accessibility {}",
+            self.capture,
+            self.depth,
+            if self.use_sitemaps { "on" } else { "off" },
+            if self.external_links_checked {
+                "on"
+            } else {
+                "off"
+            },
+            if self.accessibility_checked {
+                "on"
+            } else {
+                "off"
+            }
+        );
+        if self.url_list_mode {
+            label.push_str(&format!(", URL list ({} submitted)", self.submitted_urls));
+        }
+        if !self.extraction_rules.is_empty() {
+            label.push_str(&format!(
+                ", extraction rules: {}",
+                self.extraction_rules.join(", ")
+            ));
+        }
+        label
+    }
+}
+
+fn mcp_compare_data(state: &State, run_id: &str) -> Result<McpCompareData, DesktopError> {
+    match mcp_lookup_run(state, run_id)? {
+        McpRun::Live(crawl) => {
+            let summary = mcp_live_summary(state, crawl);
+            let findings = summary
+                .findings
+                .iter()
+                .map(|finding| mcp::CompareFinding {
+                    key: finding.key.clone(),
+                    category: finding.category,
+                    title: finding.title.clone(),
+                    priority: finding.priority,
+                    affected: finding.affected,
+                    unit: finding.unit.clone(),
+                    affected_urls: finding.affected_urls,
+                })
+                .collect();
+            let mut urls_by_key = HashMap::new();
+            for candidate in &state.overview_model.review {
+                urls_by_key.insert(
+                    mcp_finding_key(candidate.kind).to_string(),
+                    mcp_candidate_urls(state, candidate),
+                );
+            }
+            Ok(McpCompareData {
+                site: summary.site,
+                outcome: summary.outcome,
+                captured_pages: summary.counts.pages,
+                page_limit: summary.page_limit,
+                coverage_incomplete: summary.coverage.incomplete,
+                coverage_notes: summary.coverage.notes,
+                findings,
+                urls_by_key,
+                capture: summary.capture,
+                depth: summary.depth,
+                use_sitemaps: summary.use_sitemaps,
+                accessibility_checked: summary.accessibility_checked,
+                external_links_checked: summary.external_links_checked,
+                url_list_mode: summary.url_list_mode,
+                submitted_urls: summary.submitted_urls,
+                extraction_rules: summary.extraction_rules,
+            })
+        }
+        McpRun::Archived(run) => {
+            let summary = &run.summary;
+            let findings = summary
+                .findings
+                .iter()
+                .map(|finding| mcp::CompareFinding {
+                    key: finding.key.clone(),
+                    category: finding.category,
+                    title: finding.title.clone(),
+                    priority: finding.priority,
+                    affected: finding.affected,
+                    unit: finding.unit.clone(),
+                    affected_urls: finding.affected_urls,
+                })
+                .collect();
+            let mut urls_by_key = HashMap::new();
+            for finding in &run.findings {
+                let key = finding
+                    .summary
+                    .id
+                    .strip_prefix(&format!("{}:", summary.run_id))
+                    .unwrap_or(finding.summary.id.as_str())
+                    .to_string();
+                let mut urls: Vec<String> = finding
+                    .evidence
+                    .iter()
+                    .map(|item| item.url.clone())
+                    .collect();
+                urls.sort();
+                urls.dedup();
+                urls_by_key.insert(key, urls);
+            }
+            Ok(McpCompareData {
+                site: summary.site.clone(),
+                outcome: summary.outcome.clone(),
+                captured_pages: summary.counts.pages,
+                page_limit: summary.page_limit,
+                coverage_incomplete: summary.coverage.incomplete,
+                coverage_notes: summary.coverage.notes.clone(),
+                findings,
+                urls_by_key,
+                capture: summary.capture.clone(),
+                depth: summary.depth,
+                use_sitemaps: summary.use_sitemaps,
+                accessibility_checked: summary.accessibility_checked,
+                external_links_checked: summary.external_links_checked,
+                url_list_mode: summary.url_list_mode,
+                submitted_urls: summary.submitted_urls,
+                extraction_rules: summary.extraction_rules.clone(),
+            })
+        }
+    }
+}
+
+fn mcp_compare_runs(
+    state: &State,
+    baseline_run_id: &str,
+    current_run_id: &str,
+) -> Result<mcp::RunComparison, DesktopError> {
+    let baseline = mcp_compare_data(state, baseline_run_id)?;
+    let current = mcp_compare_data(state, current_run_id)?;
+    let baseline_by_key: HashMap<&str, &mcp::CompareFinding> = baseline
+        .findings
+        .iter()
+        .map(|finding| (finding.key.as_str(), finding))
+        .collect();
+    let current_by_key: HashMap<&str, &mcp::CompareFinding> = current
+        .findings
+        .iter()
+        .map(|finding| (finding.key.as_str(), finding))
+        .collect();
+    let to_compare = |finding: &mcp::CompareFinding| mcp::CompareFinding {
+        key: finding.key.clone(),
+        category: finding.category,
+        title: finding.title.clone(),
+        priority: finding.priority,
+        affected: finding.affected,
+        unit: finding.unit.clone(),
+        affected_urls: finding.affected_urls,
+    };
+    let mut added: Vec<mcp::CompareFinding> = current
+        .findings
+        .iter()
+        .filter(|finding| !baseline_by_key.contains_key(finding.key.as_str()))
+        .map(to_compare)
+        .collect();
+    let mut removed: Vec<mcp::CompareFinding> = baseline
+        .findings
+        .iter()
+        .filter(|finding| !current_by_key.contains_key(finding.key.as_str()))
+        .map(to_compare)
+        .collect();
+    added.sort_by(|left, right| left.key.cmp(&right.key));
+    removed.sort_by(|left, right| left.key.cmp(&right.key));
+    let mut changed = Vec::new();
+    let mut unchanged = 0usize;
+    for finding in &current.findings {
+        let Some(before) = baseline_by_key.get(finding.key.as_str()) else {
+            continue;
+        };
+        let before_urls: HashSet<&str> = baseline
+            .urls_by_key
+            .get(&finding.key)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let after_urls: HashSet<&str> = current
+            .urls_by_key
+            .get(&finding.key)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let mut added_urls: Vec<String> = after_urls
+            .iter()
+            .filter(|url| !before_urls.contains(**url))
+            .map(|url| (*url).to_string())
+            .collect();
+        let mut removed_urls: Vec<String> = before_urls
+            .iter()
+            .filter(|url| !after_urls.contains(**url))
+            .map(|url| (*url).to_string())
+            .collect();
+        added_urls.sort();
+        removed_urls.sort();
+        let added_urls_total = added_urls.len();
+        let removed_urls_total = removed_urls.len();
+        added_urls.truncate(25);
+        removed_urls.truncate(25);
+        let differs = before.affected != finding.affected
+            || before.affected_urls != finding.affected_urls
+            || added_urls_total > 0
+            || removed_urls_total > 0;
+        if differs {
+            changed.push(mcp::ChangedFinding {
+                key: finding.key.clone(),
+                category: finding.category,
+                title: finding.title.clone(),
+                priority: finding.priority,
+                baseline_affected: before.affected,
+                current_affected: finding.affected,
+                baseline_affected_urls: before.affected_urls,
+                current_affected_urls: finding.affected_urls,
+                added_urls,
+                removed_urls,
+                added_urls_total,
+                removed_urls_total,
+            });
+        } else {
+            unchanged += 1;
+        }
+    }
+    changed.sort_by(|left, right| left.key.cmp(&right.key));
+    let warning = if baseline.site != current.site {
+        Some(format!(
+            "baseline and current are different sites ({} vs {}); added/removed/changed reflect different sites, not site changes.",
+            baseline.site, current.site
+        ))
+    } else if baseline.options_label() != current.options_label() {
+        Some(format!(
+            "crawl options differ (baseline: {}; current: {}); differences can come from the settings rather than site changes.",
+            baseline.options_label(),
+            current.options_label()
+        ))
+    } else if baseline.coverage_incomplete || current.coverage_incomplete {
+        Some(
+            "at least one run has partial coverage (page limit, stopped, or limited checks); differences can come from coverage or page-limit sampling rather than site changes."
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    Ok(mcp::RunComparison {
+        baseline_run_id: baseline_run_id.to_string(),
+        current_run_id: current_run_id.to_string(),
+        baseline_site: baseline.site.clone(),
+        current_site: current.site.clone(),
+        sites_match: baseline.site == current.site,
+        baseline_outcome: baseline.outcome,
+        current_outcome: current.outcome,
+        baseline_captured_pages: baseline.captured_pages,
+        current_captured_pages: current.captured_pages,
+        page_delta: current.captured_pages as i64 - baseline.captured_pages as i64,
+        baseline_findings: baseline.findings.len(),
+        current_findings: current.findings.len(),
+        finding_delta: current.findings.len() as i64 - baseline.findings.len() as i64,
+        coverage: mcp::ComparisonCoverage {
+            baseline_incomplete: baseline.coverage_incomplete,
+            current_incomplete: current.coverage_incomplete,
+            baseline_notes: baseline.coverage_notes,
+            current_notes: current.coverage_notes,
+            baseline_page_limit: baseline.page_limit,
+            current_page_limit: current.page_limit,
+        },
+        warning,
+        added,
+        removed,
+        changed,
+        unchanged,
+    })
 }
 
 fn mcp_live_summary(state: &State, crawl: &DesktopMcpCrawl) -> CrawlSummary {
@@ -3275,12 +4160,7 @@ fn mcp_live_summary(state: &State, crawl: &DesktopMcpCrawl) -> CrawlSummary {
         crawl.state,
         CrawlState::Running | CrawlState::PendingApproval
     );
-    mcp_summary(
-        state,
-        crawl,
-        mcp_state_label(&crawl.state).to_lowercase(),
-        active,
-    )
+    mcp_summary(state, crawl, mcp_outcome_label(&crawl.state), active)
 }
 
 fn mcp_summary(
@@ -3290,50 +4170,197 @@ fn mcp_summary(
     coverage_incomplete: bool,
 ) -> CrawlSummary {
     let review = &state.overview_model.review;
+    let mut notes: Vec<String> = state
+        .overview_model
+        .coverage
+        .iter()
+        .map(|row| row.reason.clone())
+        .collect();
+    let mut list_gap = false;
+    if !crawl.options.urls.is_empty() {
+        let mut total = 0usize;
+        let mut checked = 0usize;
+        let mut failed = 0usize;
+        let mut blocked = 0usize;
+        let mut unchecked = 0usize;
+        let mut out_of_scope = 0usize;
+        let mut invalid = 0usize;
+        let mut duplicate = 0usize;
+        let mut count = |outcome: url_list::Outcome| {
+            total += 1;
+            match outcome {
+                url_list::Outcome::Checked => checked += 1,
+                url_list::Outcome::Failed => failed += 1,
+                url_list::Outcome::Blocked => blocked += 1,
+                url_list::Outcome::Unchecked => unchecked += 1,
+                url_list::Outcome::OutOfScope => out_of_scope += 1,
+                url_list::Outcome::Invalid => invalid += 1,
+                url_list::Outcome::Duplicate => duplicate += 1,
+                url_list::Outcome::Eligible => {}
+            }
+        };
+        if !state.list_coverage.is_empty() {
+            for entry in &state.list_coverage {
+                count(entry.outcome);
+            }
+        } else if let Some(preview) = state.list_preview.as_deref() {
+            for entry in &preview.entries {
+                count(entry.outcome);
+            }
+        }
+        if total > 0 {
+            let mut parts = Vec::new();
+            if checked > 0 {
+                parts.push(format!("{checked} checked"));
+            }
+            if failed > 0 {
+                parts.push(format!("{failed} failed"));
+            }
+            if blocked > 0 {
+                parts.push(format!("{blocked} blocked"));
+            }
+            if unchecked > 0 {
+                parts.push(format!("{unchecked} unchecked"));
+            }
+            if out_of_scope > 0 {
+                parts.push(format!("{out_of_scope} out of scope"));
+            }
+            if invalid > 0 {
+                parts.push(format!("{invalid} invalid"));
+            }
+            if duplicate > 0 {
+                parts.push(format!("{duplicate} duplicate"));
+            }
+            notes.push(format!(
+                "URL list: {total} submitted ({})",
+                parts.join(", ")
+            ));
+            list_gap = unchecked + out_of_scope + invalid + duplicate > 0;
+        }
+    }
+    if !state.sitemap.urls.is_empty() {
+        let not_checked = state
+            .sitemap
+            .urls
+            .iter()
+            .filter(|url| url.state != calmtoad::sitemap::UrlState::Checked)
+            .count();
+        let total = state.sitemap.urls.len();
+        let url_word = if total == 1 { "URL" } else { "URLs" };
+        if not_checked == 0 {
+            notes.push(format!("sitemap lists {total} {url_word}; all checked"));
+        } else {
+            notes.push(format!(
+                "sitemap lists {total} {url_word}; {not_checked} not checked"
+            ));
+        }
+    }
+    notes.truncate(40);
     CrawlSummary {
         run_id: crawl.run_id.clone().unwrap_or_default(),
         site: crawl.seed_url.clone(),
         page_limit: crawl.page_limit,
         outcome,
-        counts: mcp_counts_from_review(review, state.pages.len()),
+        counts: mcp_counts_from_review(state, review, mcp_captured_pages(state)),
         coverage: CoverageSummary {
-            incomplete: !state.overview_model.coverage_complete || coverage_incomplete,
-            notes: state
-                .overview_model
-                .coverage
-                .iter()
-                .take(32)
-                .map(|row| row.reason.clone())
-                .collect(),
+            incomplete: !state.overview_model.coverage_complete || coverage_incomplete || list_gap,
+            notes,
         },
-        findings: review.iter().map(mcp_finding_count).collect(),
+        findings: review
+            .iter()
+            .map(|candidate| mcp_finding_count(state, candidate))
+            .collect(),
+        started_utc: (!crawl.started_utc.is_empty()).then(|| crawl.started_utc.clone()),
+        finished_utc: crawl.finished_utc.clone(),
+        stop_reason: crawl.stop_reason.clone(),
+        capture: crawl.options.capture.clone(),
+        accessibility_checked: crawl.options.check_accessibility,
+        external_links_checked: crawl.options.check_external_links && crawl.options.urls.is_empty(),
+        depth: crawl.options.depth,
+        use_sitemaps: crawl.options.use_sitemaps,
+        url_list_mode: !crawl.options.urls.is_empty(),
+        submitted_urls: crawl.options.urls.len(),
+        extraction_rules: crawl
+            .options
+            .extraction_rules
+            .iter()
+            .map(|rule| rule.name.clone())
+            .collect(),
     }
 }
 
-/// Category totals derived from the same review list as `list_findings`, so the summary always
-/// reconciles with the findings detail.
-fn mcp_counts_from_review(review: &[ReviewCandidate], pages: usize) -> mcp::OverviewCounts {
+fn mcp_category_index(category: FindingCategory) -> usize {
+    match category {
+        FindingCategory::Response => 0,
+        FindingCategory::Indexing => 1,
+        FindingCategory::Titles => 2,
+        FindingCategory::MetaDescriptions => 3,
+        FindingCategory::H1 => 4,
+        FindingCategory::Canonicals => 5,
+        FindingCategory::Images => 6,
+        FindingCategory::Links => 7,
+        FindingCategory::Accessibility => 8,
+        FindingCategory::StructuredData => 9,
+        FindingCategory::Content => 10,
+        FindingCategory::Sitemaps => 11,
+    }
+}
+
+fn mcp_add_category_total(
+    counts: &mut mcp::OverviewCounts,
+    category: FindingCategory,
+    value: usize,
+) {
+    match category {
+        FindingCategory::Response => counts.response += value,
+        FindingCategory::Indexing => counts.indexing += value,
+        FindingCategory::Titles => counts.titles += value,
+        FindingCategory::MetaDescriptions => counts.meta_descriptions += value,
+        FindingCategory::H1 => counts.h1 += value,
+        FindingCategory::Canonicals => counts.canonicals += value,
+        FindingCategory::Images => counts.images += value,
+        FindingCategory::Links => counts.links += value,
+        FindingCategory::Accessibility => counts.accessibility += value,
+        FindingCategory::StructuredData => counts.structured_data += value,
+        FindingCategory::Content => counts.content += value,
+        FindingCategory::Sitemaps => counts.sitemaps += value,
+    }
+}
+
+/// Category URL totals and distinct-URL counts derived from the same review list as
+/// `list_findings`, so the summary always reconciles with the findings detail.
+fn mcp_counts_from_review(
+    state: &State,
+    review: &[ReviewCandidate],
+    captured_pages: usize,
+) -> mcp::OverviewCounts {
     let mut counts = mcp::OverviewCounts {
-        pages,
+        pages: captured_pages,
         ..Default::default()
     };
+    let mut unique: [HashSet<String>; 12] = std::array::from_fn(|_| HashSet::new());
     for candidate in review {
-        let affected = candidate.affected;
-        match mcp_finding_category(candidate.kind) {
-            FindingCategory::Response => counts.response += affected,
-            FindingCategory::Indexing => counts.indexing += affected,
-            FindingCategory::Titles => counts.titles += affected,
-            FindingCategory::MetaDescriptions => counts.meta_descriptions += affected,
-            FindingCategory::H1 => counts.h1 += affected,
-            FindingCategory::Canonicals => counts.canonicals += affected,
-            FindingCategory::Images => counts.images += affected,
-            FindingCategory::Links => counts.links += affected,
-            FindingCategory::Accessibility => counts.accessibility += affected,
-            FindingCategory::StructuredData => counts.structured_data += affected,
-            FindingCategory::Content => counts.content += affected,
-            FindingCategory::Sitemaps => counts.sitemaps += affected,
+        let urls = mcp_candidate_urls(state, candidate);
+        let shipped = mcp_finding_url_count(candidate, &urls);
+        let category = mcp_finding_category(candidate.kind);
+        mcp_add_category_total(&mut counts, category, shipped);
+        let set = &mut unique[mcp_category_index(category)];
+        for url in urls {
+            set.insert(url);
         }
     }
+    counts.response_unique = unique[0].len();
+    counts.indexing_unique = unique[1].len();
+    counts.titles_unique = unique[2].len();
+    counts.meta_descriptions_unique = unique[3].len();
+    counts.h1_unique = unique[4].len();
+    counts.canonicals_unique = unique[5].len();
+    counts.images_unique = unique[6].len();
+    counts.links_unique = unique[7].len();
+    counts.accessibility_unique = unique[8].len();
+    counts.structured_data_unique = unique[9].len();
+    counts.content_unique = unique[10].len();
+    counts.sitemaps_unique = unique[11].len();
     counts
 }
 
@@ -3349,74 +4376,221 @@ fn mcp_finding_fix_steps(kind: overview::ReviewKind) -> Vec<String> {
     kind.fix().iter().map(|step| (*step).to_string()).collect()
 }
 
-fn mcp_finding_count(candidate: &ReviewCandidate) -> FindingCount {
+fn mcp_unit_name(unit: overview::Unit) -> &'static str {
+    match unit {
+        overview::Unit::Pages => "pages",
+        overview::Unit::Files => "files",
+        overview::Unit::Urls => "URLs",
+        overview::Unit::Occurrences => "occurrences",
+        overview::Unit::Bots => "bots",
+    }
+}
+
+fn mcp_finding_url_count(candidate: &ReviewCandidate, urls: &[String]) -> usize {
+    match candidate.unit {
+        // Page and URL tallies can exceed the retained URL sample; the tally itself is the
+        // affected-URL count.
+        overview::Unit::Pages | overview::Unit::Urls => candidate.affected,
+        overview::Unit::Files | overview::Unit::Bots | overview::Unit::Occurrences => urls.len(),
+    }
+}
+
+fn mcp_finding_count(state: &State, candidate: &ReviewCandidate) -> FindingCount {
+    let urls = mcp_candidate_urls(state, candidate);
     FindingCount {
         key: mcp_finding_key(candidate.kind).to_string(),
         category: mcp_finding_category(candidate.kind),
         title: candidate.title.clone(),
-        affected_urls: candidate.affected,
+        affected_urls: mcp_finding_url_count(candidate, &urls),
+        affected: candidate.affected,
+        unit: mcp_unit_name(candidate.unit).to_string(),
         priority: mcp_finding_priority(candidate.kind),
     }
 }
 
-/// URLs for a finding. Duplicate-content findings keep their URLs in the content analysis rather
-/// than the review tally, so resolve those here instead of returning empty evidence.
-fn mcp_candidate_urls(state: &State, candidate: &ReviewCandidate) -> Vec<String> {
-    if !candidate.urls.is_empty() {
-        return candidate.urls.clone();
+fn mcp_push_unique(seen: &mut HashSet<String>, urls: &mut Vec<String>, url: String) {
+    if urls.len() < overview::REVIEW_URL_CAP && seen.insert(url.clone()) {
+        urls.push(url);
     }
-    let Some(analysis) = state.content_analysis.as_deref() else {
-        return Vec::new();
-    };
+}
+
+/// URLs for a finding, sorted for deterministic output. Duplicate-content findings resolve
+/// their URLs from the content analysis; sitemap findings from the sitemap report; link
+/// findings from failing anchor occurrences.
+fn mcp_effective_link_check<'a>(
+    state: &'a State,
+    occurrence: &'a calmtoad::links::LinkOccurrence,
+) -> Option<&'a calmtoad::links::LinkCheckResult> {
+    occurrence
+        .check
+        .as_deref()
+        .or_else(|| state.link_checks.get(&occurrence.key))
+}
+
+fn mcp_candidate_urls(state: &State, candidate: &ReviewCandidate) -> Vec<String> {
+    use overview::ReviewKind::*;
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
     match candidate.kind {
-        overview::ReviewKind::ContentSame => {
-            for group in &analysis.groups {
-                for member in &group.members {
-                    if seen.insert(member.url.clone()) {
-                        urls.push(member.url.clone());
+        SitemapFile => {
+            for file in &state.sitemap.files {
+                if sitemap_file_has_finding(file) {
+                    mcp_push_unique(&mut seen, &mut urls, file.url.clone());
+                }
+            }
+            if urls.is_empty() {
+                for url in &candidate.urls {
+                    mcp_push_unique(&mut seen, &mut urls, url.clone());
+                }
+            }
+        }
+        SitemapLastmodHygiene => {
+            let hygiene = calmtoad::aeo::audit_sitemap_lastmod(
+                state.sitemap.urls.iter().map(|url| url.lastmod.as_deref()),
+            );
+            for entry in &state.sitemap.urls {
+                let affected = match &hygiene {
+                    calmtoad::aeo::LastmodHygiene::MissingAll { .. }
+                    | calmtoad::aeo::LastmodHygiene::MostlyMissing { .. } => {
+                        entry.lastmod.is_none()
                     }
-                    if urls.len() >= overview::REVIEW_URL_CAP {
-                        return urls;
+                    calmtoad::aeo::LastmodHygiene::UniformDate { date, .. } => {
+                        entry
+                            .lastmod
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(|value| value.get(..10).unwrap_or(value))
+                            == Some(date.as_str())
+                    }
+                    calmtoad::aeo::LastmodHygiene::Healthy { .. } => false,
+                };
+                if affected {
+                    mcp_push_unique(&mut seen, &mut urls, entry.url.clone());
+                }
+            }
+            if urls.is_empty() {
+                for url in &candidate.urls {
+                    mcp_push_unique(&mut seen, &mut urls, url.clone());
+                }
+            }
+        }
+        Accessibility => {
+            for page in &state.pages {
+                if page.accessibility.is_finding() {
+                    mcp_push_unique(&mut seen, &mut urls, page.url.clone());
+                }
+            }
+        }
+        Structured => {
+            for page in &state.pages {
+                if page.structured.has_confirmed_finding() {
+                    mcp_push_unique(&mut seen, &mut urls, page.url.clone());
+                }
+            }
+        }
+        LinkFinding => {
+            for page in &state.pages {
+                for occurrence in page.link_evidence.iter() {
+                    if mcp_effective_link_check(state, occurrence)
+                        .is_some_and(|check| check.is_finding())
+                    {
+                        let url = if occurrence.resolved.is_empty() {
+                            occurrence.source.clone()
+                        } else {
+                            occurrence.resolved.clone()
+                        };
+                        if seen.insert(url.clone()) && urls.len() < 500 {
+                            urls.push(url);
+                        }
                     }
                 }
             }
         }
-        overview::ReviewKind::ContentSimilar => {
-            let group_ids: HashSet<&str> = analysis
-                .pairs
-                .iter()
-                .flat_map(|pair| [pair.left_group.as_str(), pair.right_group.as_str()])
-                .collect();
-            for group in analysis
-                .all_groups
-                .iter()
-                .filter(|group| group_ids.contains(group.id.as_str()))
+        ContentSame | ContentSimilar => {
+            if candidate.urls.is_empty() {
+                if let Some(analysis) = state.content_analysis.as_deref() {
+                    match candidate.kind {
+                        ContentSame => {
+                            for group in &analysis.groups {
+                                for member in &group.members {
+                                    mcp_push_unique(&mut seen, &mut urls, member.url.clone());
+                                }
+                            }
+                        }
+                        ContentSimilar => {
+                            let group_ids: HashSet<&str> = analysis
+                                .pairs
+                                .iter()
+                                .flat_map(|pair| {
+                                    [pair.left_group.as_str(), pair.right_group.as_str()]
+                                })
+                                .collect();
+                            for group in analysis
+                                .all_groups
+                                .iter()
+                                .filter(|group| group_ids.contains(group.id.as_str()))
+                            {
+                                for member in &group.members {
+                                    mcp_push_unique(&mut seen, &mut urls, member.url.clone());
+                                }
+                            }
+                            for pair in &analysis.pairs {
+                                for url in [&pair.left, &pair.right] {
+                                    mcp_push_unique(&mut seen, &mut urls, url.clone());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                for url in &candidate.urls {
+                    mcp_push_unique(&mut seen, &mut urls, url.clone());
+                }
+            }
+        }
+        _ => {
+            for url in &candidate.urls {
+                mcp_push_unique(&mut seen, &mut urls, url.clone());
+            }
+            if urls.is_empty()
+                && let Some(sample) = &candidate.sample
             {
-                for member in &group.members {
-                    if seen.insert(member.url.clone()) {
-                        urls.push(member.url.clone());
-                    }
-                    if urls.len() >= overview::REVIEW_URL_CAP {
-                        return urls;
-                    }
-                }
-            }
-            for pair in &analysis.pairs {
-                for url in [&pair.left, &pair.right] {
-                    if seen.insert(url.clone()) {
-                        urls.push(url.clone());
-                    }
-                    if urls.len() >= overview::REVIEW_URL_CAP {
-                        return urls;
-                    }
-                }
+                mcp_push_unique(&mut seen, &mut urls, sample.clone());
             }
         }
-        _ => {}
+    }
+    if candidate.kind == SitemapLastmodHygiene {
+        urls.sort_by_key(|url| {
+            (
+                state
+                    .sitemap
+                    .url(url)
+                    .map(|entry| entry.state != calmtoad::sitemap::UrlState::Checked)
+                    .unwrap_or(true),
+                url.clone(),
+            )
+        });
+    } else {
+        urls.sort();
     }
     urls
+}
+
+fn mcp_finding_evidence_mode(kind: overview::ReviewKind, urls: &[String]) -> EvidenceMode {
+    if matches!(
+        kind,
+        overview::ReviewKind::LlmsTxt
+            | overview::ReviewKind::SitemapFile
+            | overview::ReviewKind::SitemapLastmodHygiene
+            | overview::ReviewKind::LinkFinding
+    ) || !urls.is_empty()
+    {
+        EvidenceMode::Urls
+    } else {
+        EvidenceMode::SummaryOnly
+    }
 }
 
 fn mcp_finding_summary(
@@ -3431,61 +4605,1008 @@ fn mcp_finding_summary(
         .cloned()
         .or_else(|| candidate.sample.clone())
         .unwrap_or_else(|| seed_url.to_string());
-    let evidence_mode = if candidate.kind == overview::ReviewKind::LlmsTxt || !urls.is_empty() {
-        EvidenceMode::Urls
+    let url = if url.starts_with('/')
+        && let Ok(seed) = url::Url::parse(seed_url)
+    {
+        format!("{}{}", seed.origin().ascii_serialization(), url)
     } else {
-        EvidenceMode::SummaryOnly
+        url
     };
+    let evidence_mode = mcp_finding_evidence_mode(candidate.kind, &urls);
     FindingSummary {
         id: format!("{}:{}", run_id, mcp_finding_key(candidate.kind)),
         category: mcp_finding_category(candidate.kind),
         url,
         title: Some(candidate.title.clone()),
         summary: format!("{} ({})", candidate.why, candidate.count_text()),
-        affected_urls: candidate.affected,
+        affected_urls: mcp_finding_url_count(candidate, &urls),
+        affected: candidate.affected,
+        unit: mcp_unit_name(candidate.unit).to_string(),
         priority: mcp_finding_priority(candidate.kind),
         fix_steps: mcp_finding_fix_steps(candidate.kind),
         evidence_mode,
     }
 }
 
+fn mcp_truncate_chars(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        return value.to_string();
+    }
+    let mut out: String = value.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn mcp_fact(label: &str, value: impl Into<String>) -> EvidenceFact {
+    EvidenceFact {
+        label: label.to_string(),
+        value: mcp_truncate_chars(&value.into(), 480),
+    }
+}
+
+fn mcp_push_fact(facts: &mut Vec<EvidenceFact>, label: &str, value: impl Into<String>) {
+    let value = value.into();
+    if !value.is_empty() {
+        facts.push(mcp_fact(label, value));
+    }
+}
+
+fn mcp_norm_value(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn mcp_auditable(page: &Page) -> bool {
+    page.status == 200 && page.content_type.to_ascii_lowercase().contains("html")
+}
+
+/// Facts that prove why this page has the finding, specific to the finding kind.
+fn mcp_finding_facts(
+    state: &State,
+    candidate: &ReviewCandidate,
+    page: &Page,
+    page_by_url: &std::collections::HashMap<&str, &Page>,
+) -> Vec<EvidenceFact> {
+    use overview::ReviewKind::*;
+    let mut facts: Vec<EvidenceFact> = Vec::new();
+    let title_len = page.title.chars().count();
+    let meta_len = page.meta_description.chars().count();
+    match candidate.kind {
+        MissingTitle => {
+            mcp_push_fact(&mut facts, "Title", "(missing)");
+            mcp_push_fact(&mut facts, "Title length", "0 characters (target 30–60)");
+        }
+        TitleTooLong => {
+            mcp_push_fact(&mut facts, "Title", page.title.clone());
+            mcp_push_fact(
+                &mut facts,
+                "Title length",
+                format!(
+                    "{title_len} characters (limit 60, over by {})",
+                    title_len.saturating_sub(60)
+                ),
+            );
+        }
+        TitleTooShort => {
+            mcp_push_fact(&mut facts, "Title", page.title.clone());
+            mcp_push_fact(
+                &mut facts,
+                "Title length",
+                format!(
+                    "{title_len} characters (minimum 30, short by {})",
+                    30usize.saturating_sub(title_len)
+                ),
+            );
+        }
+        DuplicateTitle => {
+            mcp_push_fact(&mut facts, "Title", page.title.clone());
+            let length = if title_len > 60 {
+                format!(
+                    "{title_len} characters (limit 60, over by {})",
+                    title_len - 60
+                )
+            } else if title_len > 0 && title_len < 30 {
+                format!(
+                    "{title_len} characters (minimum 30, short by {})",
+                    30 - title_len
+                )
+            } else {
+                format!("{title_len} characters (within 30–60)")
+            };
+            mcp_push_fact(&mut facts, "Title length", length);
+            let count = state
+                .pages
+                .iter()
+                .filter(|other| mcp_auditable(other))
+                .filter(|other| {
+                    !other.title.is_empty()
+                        && mcp_norm_value(&other.title) == mcp_norm_value(&page.title)
+                })
+                .count();
+            mcp_push_fact(
+                &mut facts,
+                "Pages sharing this title",
+                format!("{count} ({})", mcp_norm_value(&page.title)),
+            );
+        }
+        MissingMeta => {
+            mcp_push_fact(&mut facts, "Meta description", "(missing)");
+            mcp_push_fact(
+                &mut facts,
+                "Meta description length",
+                "0 characters (target 70–160)",
+            );
+        }
+        MetaTooLong => {
+            mcp_push_fact(
+                &mut facts,
+                "Meta description",
+                page.meta_description.clone(),
+            );
+            mcp_push_fact(
+                &mut facts,
+                "Meta description length",
+                format!(
+                    "{meta_len} characters (limit 160, over by {})",
+                    meta_len.saturating_sub(160)
+                ),
+            );
+        }
+        MetaTooShort => {
+            mcp_push_fact(
+                &mut facts,
+                "Meta description",
+                page.meta_description.clone(),
+            );
+            mcp_push_fact(
+                &mut facts,
+                "Meta description length",
+                format!(
+                    "{meta_len} characters (minimum 70, short by {})",
+                    70usize.saturating_sub(meta_len)
+                ),
+            );
+        }
+        DuplicateMeta => {
+            mcp_push_fact(
+                &mut facts,
+                "Meta description",
+                page.meta_description.clone(),
+            );
+            let length = if meta_len > 160 {
+                format!(
+                    "{meta_len} characters (limit 160, over by {})",
+                    meta_len - 160
+                )
+            } else if meta_len > 0 && meta_len < 70 {
+                format!(
+                    "{meta_len} characters (minimum 70, short by {})",
+                    70 - meta_len
+                )
+            } else {
+                format!("{meta_len} characters (within 70–160)")
+            };
+            mcp_push_fact(&mut facts, "Meta description length", length);
+            let count = state
+                .pages
+                .iter()
+                .filter(|other| mcp_auditable(other))
+                .filter(|other| {
+                    !other.meta_description.is_empty()
+                        && mcp_norm_value(&other.meta_description)
+                            == mcp_norm_value(&page.meta_description)
+                })
+                .count();
+            mcp_push_fact(
+                &mut facts,
+                "Pages sharing this description",
+                count.to_string(),
+            );
+        }
+        MissingH1 => {
+            mcp_push_fact(&mut facts, "H1 count", "0 (missing)");
+        }
+        MultipleH1 => {
+            mcp_push_fact(&mut facts, "H1 count", page.h1s.len().to_string());
+            for (index, h1) in page.h1s.iter().take(10).enumerate() {
+                mcp_push_fact(&mut facts, &format!("H1 {}", index + 1), h1.clone());
+            }
+            if page.h1s.len() > 10 {
+                mcp_push_fact(
+                    &mut facts,
+                    "H1s omitted",
+                    format!("{} more H1s not shown", page.h1s.len() - 10),
+                );
+            }
+        }
+        DuplicateH1 => {
+            mcp_push_fact(&mut facts, "H1", page.h1());
+            mcp_push_fact(&mut facts, "H1 count", page.h1s.len().to_string());
+            let count = state
+                .pages
+                .iter()
+                .filter(|other| mcp_auditable(other) && other.h1s.len() == 1)
+                .filter(|other| mcp_norm_value(&other.h1s[0]) == mcp_norm_value(&page.h1()))
+                .count();
+            mcp_push_fact(&mut facts, "Pages sharing this H1", count.to_string());
+        }
+        MissingOpenGraph => {
+            let mut missing = Vec::new();
+            if page.og_title.is_empty() {
+                missing.push("og:title");
+            }
+            if page.og_description.is_empty() {
+                missing.push("og:description");
+            }
+            if page.og_image.is_empty() {
+                missing.push("og:image");
+            }
+            mcp_push_fact(&mut facts, "Missing Open Graph tags", missing.join(", "));
+            mcp_push_fact(
+                &mut facts,
+                "og:title",
+                if page.og_title.is_empty() {
+                    "(missing)"
+                } else {
+                    page.og_title.as_str()
+                },
+            );
+            mcp_push_fact(
+                &mut facts,
+                "og:description",
+                if page.og_description.is_empty() {
+                    "(missing)"
+                } else {
+                    page.og_description.as_str()
+                },
+            );
+            mcp_push_fact(
+                &mut facts,
+                "og:image",
+                if page.og_image.is_empty() {
+                    "(missing)"
+                } else {
+                    page.og_image.as_str()
+                },
+            );
+        }
+        InvalidOpenGraphImage => {
+            mcp_push_fact(&mut facts, "og:image", page.og_image.clone());
+            mcp_push_fact(
+                &mut facts,
+                "Expected",
+                "an absolute http:// or https:// URL",
+            );
+        }
+        MissingAlt => {
+            mcp_push_fact(&mut facts, "Images", page.images.to_string());
+            mcp_push_fact(
+                &mut facts,
+                "Images missing alt text",
+                page.images_missing_alt.to_string(),
+            );
+        }
+        MissingHtmlLang => {
+            mcp_push_fact(&mut facts, "html lang", "(missing)");
+        }
+        InvalidHreflang => {
+            let invalid: Vec<String> = page
+                .hreflangs
+                .iter()
+                .filter(|entry| {
+                    entry.href.trim().is_empty() || !crawl::is_valid_hreflang(&entry.lang)
+                })
+                .map(|entry| format!("lang=\"{}\" href=\"{}\"", entry.lang, entry.href))
+                .collect();
+            mcp_push_fact(
+                &mut facts,
+                "Hreflang entries",
+                page.hreflangs.len().to_string(),
+            );
+            if invalid.is_empty() {
+                mcp_push_fact(&mut facts, "Invalid hreflang", "none retained on the page");
+            } else {
+                mcp_push_fact(&mut facts, "Invalid hreflang entries", invalid.join("; "));
+            }
+        }
+        MissingViewport => {
+            mcp_push_fact(&mut facts, "Viewport meta", "missing");
+        }
+        MixedContent => {
+            mcp_push_fact(
+                &mut facts,
+                "Insecure http:// assets",
+                page.mixed_content.to_string(),
+            );
+        }
+        ThinRawHtmlForAi => {
+            mcp_push_fact(
+                &mut facts,
+                "Readable words in raw HTML",
+                format!("{} (threshold 40)", page.words),
+            );
+            mcp_push_fact(
+                &mut facts,
+                "JS app shell",
+                if page.js_app_shell { "yes" } else { "no" },
+            );
+        }
+        Noindex => {
+            let directives: Vec<String> = page
+                .indexability
+                .evidence
+                .directives
+                .iter()
+                .filter(|directive| directive.noindex)
+                .map(|directive| {
+                    let source = match directive.source {
+                        calmtoad::indexability::EvidenceSource::Meta => "meta robots",
+                        calmtoad::indexability::EvidenceSource::Header => "X-Robots-Tag",
+                    };
+                    match &directive.agent {
+                        Some(agent) => format!("{source} ({agent}): {}", directive.raw),
+                        None => format!("{source}: {}", directive.raw),
+                    }
+                })
+                .collect();
+            if directives.is_empty() {
+                mcp_push_fact(
+                    &mut facts,
+                    "Noindex directive",
+                    "(retained evidence omitted)",
+                );
+            } else {
+                mcp_push_fact(&mut facts, "Noindex directives", directives.join("; "));
+            }
+            mcp_push_fact(&mut facts, "Indexability", page.indexability.label.text());
+            let reasons = page.indexability.reason_text();
+            if !reasons.is_empty() {
+                mcp_push_fact(&mut facts, "Indexability reasons", reasons);
+            }
+        }
+        CanonicalElsewhere | CanonicalReview | CanonicalTargetBroken => {
+            let declared: Vec<String> = page
+                .indexability
+                .evidence
+                .canonicals
+                .iter()
+                .map(|declaration| match &declaration.resolved {
+                    Some(resolved) => format!("{} → {resolved}", declaration.raw),
+                    None => format!("{} ({})", declaration.raw, declaration.state.label()),
+                })
+                .collect();
+            if !declared.is_empty() {
+                mcp_push_fact(&mut facts, "Canonical declarations", declared.join("; "));
+            }
+            mcp_push_fact(
+                &mut facts,
+                "Canonical target",
+                if page.canonical.is_empty() {
+                    "(none)"
+                } else {
+                    page.canonical.as_str()
+                },
+            );
+            let target_status = if page.canonical.is_empty() {
+                "no valid canonical target".to_string()
+            } else if let Some(target) = page_by_url.get(page.canonical.as_str()) {
+                format!(
+                    "HTTP {} ({}){}",
+                    target.status,
+                    target.indexability.label.text(),
+                    target
+                        .redirect_to
+                        .is_empty()
+                        .then(String::new)
+                        .unwrap_or_else(|| format!(", redirects to {}", target.redirect_to))
+                )
+            } else {
+                "target was not fetched in this crawl (unverified)".to_string()
+            };
+            mcp_push_fact(&mut facts, "Canonical target status", target_status);
+            mcp_push_fact(&mut facts, "Indexability", page.indexability.label.text());
+        }
+        Redirect | RedirectChain => {
+            facts.extend(mcp_redirect_facts(candidate.kind, page, page_by_url));
+        }
+        MissingFromSitemap => {
+            mcp_push_fact(
+                &mut facts,
+                "In sitemap",
+                if state.sitemap.contains_url(&page.url) {
+                    "yes"
+                } else {
+                    "no"
+                },
+            );
+            mcp_push_fact(
+                &mut facts,
+                "Sitemap URLs discovered",
+                state.sitemap.urls.len().to_string(),
+            );
+        }
+        OrphanPage | DeepPage => {
+            let inbound = state
+                .pages
+                .iter()
+                .filter(|other| other.links.iter().any(|link| link == &page.url))
+                .count();
+            mcp_push_fact(&mut facts, "Inbound internal links", inbound.to_string());
+            mcp_push_fact(
+                &mut facts,
+                "In sitemap",
+                if state.sitemap.contains_url(&page.url) {
+                    "yes"
+                } else {
+                    "no"
+                },
+            );
+            mcp_push_fact(&mut facts, "Crawl depth", page.depth.to_string());
+        }
+        BrokenLinks => {
+            let broken: Vec<String> = page
+                .links
+                .iter()
+                .filter(|target| {
+                    page_by_url.get(target.as_str()).is_some_and(|target_page| {
+                        target_page.status == 0 || target_page.status >= 400
+                    })
+                })
+                .map(|target| {
+                    let status = page_by_url
+                        .get(target.as_str())
+                        .map_or(0, |target_page| target_page.status);
+                    if status == 0 {
+                        format!("{target} (no response)")
+                    } else {
+                        format!("{target} (HTTP {status})")
+                    }
+                })
+                .collect::<Vec<_>>();
+            mcp_push_fact(
+                &mut facts,
+                "Broken outbound links",
+                broken.len().to_string(),
+            );
+            if !broken.is_empty() {
+                mcp_push_fact(
+                    &mut facts,
+                    "Broken targets",
+                    broken
+                        .iter()
+                        .take(8)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                );
+            }
+        }
+        ContentSame => {
+            if let Some(analysis) = state.content_analysis.as_deref()
+                && let Some(group) = analysis
+                    .all_groups
+                    .iter()
+                    .find(|group| group.members.iter().any(|member| member.url == page.url))
+            {
+                mcp_push_fact(&mut facts, "Same-text group", group.id.clone());
+                mcp_push_fact(
+                    &mut facts,
+                    "URLs in same-text group",
+                    group.members.len().to_string(),
+                );
+                mcp_push_fact(
+                    &mut facts,
+                    "Group members",
+                    group
+                        .members
+                        .iter()
+                        .take(5)
+                        .map(|member| member.url.clone())
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                );
+                mcp_push_fact(
+                    &mut facts,
+                    "Normalized characters",
+                    group.normalized_chars.to_string(),
+                );
+            }
+            if !page.content.excerpt.is_empty() {
+                mcp_push_fact(&mut facts, "Text excerpt", page.content.excerpt.to_string());
+            }
+        }
+        ContentSimilar => {
+            mcp_push_fact(
+                &mut facts,
+                "Normalized token count",
+                page.content.token_count.to_string(),
+            );
+            if let Some(analysis) = state.content_analysis.as_deref() {
+                let page_in_group = |group_id: &str| {
+                    analysis.all_groups.iter().any(|group| {
+                        group.id == group_id
+                            && group.members.iter().any(|member| member.url == page.url)
+                    })
+                };
+                let pairs: Vec<&calmtoad::content::NearPair> = analysis
+                    .pairs
+                    .iter()
+                    .filter(|pair| {
+                        pair.left == page.url
+                            || pair.right == page.url
+                            || page_in_group(&pair.left_group)
+                            || page_in_group(&pair.right_group)
+                    })
+                    .collect();
+                mcp_push_fact(&mut facts, "Near-duplicate pairs", pairs.len().to_string());
+                if let Some(pair) = pairs.first() {
+                    let other = if pair.left == page.url {
+                        pair.right.clone()
+                    } else {
+                        pair.left.clone()
+                    };
+                    mcp_push_fact(&mut facts, "Most similar URL", other);
+                    mcp_push_fact(
+                        &mut facts,
+                        "Similarity score",
+                        format!(
+                            "{:.3} Jaccard (verified threshold 0.80, 5-token shingles)",
+                            pair.score
+                        ),
+                    );
+                }
+            }
+            if !page.content.excerpt.is_empty() {
+                mcp_push_fact(&mut facts, "Text excerpt", page.content.excerpt.to_string());
+            }
+        }
+        Structured => {
+            let report = &page.structured;
+            mcp_push_fact(
+                &mut facts,
+                "JSON-LD blocks retained",
+                report.blocks_retained.to_string(),
+            );
+            mcp_push_fact(
+                &mut facts,
+                "JSON-LD syntax findings",
+                report.observed_syntax_problems().to_string(),
+            );
+            mcp_push_fact(
+                &mut facts,
+                "Duplicate-key blocks",
+                report.duplicate_blocks().to_string(),
+            );
+            for block in report.blocks.iter().take(8) {
+                if let Some(error) = &block.error {
+                    mcp_push_fact(
+                        &mut facts,
+                        &format!("Block {} syntax error", block.ordinal),
+                        format!(
+                            "{} (line {}, column {})",
+                            error.message, error.line, error.column
+                        ),
+                    );
+                } else if block.is_parse_finding() {
+                    mcp_push_fact(
+                        &mut facts,
+                        &format!("Block {} syntax", block.ordinal),
+                        format!("{:?}", block.syntax),
+                    );
+                }
+                if block.has_duplicate_finding()
+                    && let Some(duplicate) = block.duplicates.first()
+                {
+                    mcp_push_fact(
+                        &mut facts,
+                        &format!("Block {} duplicate key", block.ordinal),
+                        format!(
+                            "\"{}\" at {} ({} duplicate {})",
+                            duplicate.key,
+                            duplicate.path,
+                            block.duplicate_count,
+                            if block.duplicate_count == 1 {
+                                "key"
+                            } else {
+                                "keys"
+                            }
+                        ),
+                    );
+                }
+            }
+            let types = report
+                .blocks
+                .iter()
+                .flat_map(|block| block.types.iter().map(|t| t.value.to_string()))
+                .collect::<Vec<_>>();
+            if !types.is_empty() {
+                let mut shown = types;
+                shown.truncate(8);
+                mcp_push_fact(&mut facts, "JSON-LD @type values", shown.join(", "));
+            }
+        }
+        Accessibility => {
+            let scan = &page.accessibility.scan;
+            mcp_push_fact(&mut facts, "Accessibility scan", scan.state.label());
+            let mut violations = 0usize;
+            let mut needs_review = 0usize;
+            for rule in &scan.rules {
+                if rule.nodes.is_empty() {
+                    continue;
+                }
+                let kind = match rule.kind {
+                    calmtoad::accessibility::ResultKind::Violation => {
+                        violations += rule.nodes.len();
+                        "violation"
+                    }
+                    calmtoad::accessibility::ResultKind::NeedsReview => {
+                        needs_review += rule.nodes.len();
+                        "needs review"
+                    }
+                };
+                mcp_push_fact(
+                    &mut facts,
+                    &format!("axe {} ({kind})", rule.rule_id),
+                    format!(
+                        "{} × {} — {}",
+                        rule.impact.label(),
+                        rule.nodes.len(),
+                        rule.title
+                    ),
+                );
+            }
+            mcp_push_fact(&mut facts, "Violation occurrences", violations.to_string());
+            mcp_push_fact(
+                &mut facts,
+                "Needs-review occurrences",
+                needs_review.to_string(),
+            );
+        }
+        LinkFinding => {}
+        HomepageError | ServerError | FetchFailure | ClientError => {
+            if !page.error.is_empty() {
+                mcp_push_fact(&mut facts, "Fetch error", page.error.clone());
+            }
+        }
+        AiSearchBotsBlocked
+        | AiTrainingBotsBlocked
+        | SitemapFile
+        | SitemapLastmodHygiene
+        | LlmsTxt => {}
+    }
+    facts
+}
+
+fn mcp_redirect_facts(
+    kind: overview::ReviewKind,
+    page: &Page,
+    page_by_url: &std::collections::HashMap<&str, &Page>,
+) -> Vec<EvidenceFact> {
+    let mut facts = Vec::new();
+    if kind == overview::ReviewKind::RedirectChain
+        && let Some((hops, is_loop)) = overview::trace_redirect_chain(page, page_by_url)
+    {
+        let hop_count = hops
+            .len()
+            .saturating_sub(1)
+            .saturating_sub(usize::from(is_loop));
+        mcp_push_fact(&mut facts, "Redirect chain", hops.join(" → "));
+        mcp_push_fact(&mut facts, "Hop count", hop_count.to_string());
+        mcp_push_fact(&mut facts, "Loop", if is_loop { "yes" } else { "no" });
+        let final_url = hops.last().copied().unwrap_or(page.url.as_str());
+        mcp_push_fact(&mut facts, "Final URL", final_url);
+        let final_status = page_by_url
+            .get(final_url)
+            .map(|final_page| {
+                if final_page.status == 0 {
+                    "no response".to_string()
+                } else {
+                    format!("HTTP {}", final_page.status)
+                }
+            })
+            .unwrap_or_else(|| "not fetched in this crawl (unverified)".to_string());
+        mcp_push_fact(&mut facts, "Final status", final_status);
+        return facts;
+    }
+    let target = page.redirect_to.as_str();
+    mcp_push_fact(
+        &mut facts,
+        "Redirects to",
+        if target.is_empty() {
+            "(no Location resolved)"
+        } else {
+            target
+        },
+    );
+    mcp_push_fact(&mut facts, "Hop count", "1");
+    mcp_push_fact(
+        &mut facts,
+        "Final URL",
+        if target.is_empty() {
+            "(unknown)"
+        } else {
+            target
+        },
+    );
+    let final_status = if target.is_empty() {
+        "unknown".to_string()
+    } else if let Some(final_page) = page_by_url.get(target) {
+        if final_page.status == 0 {
+            "no response".to_string()
+        } else {
+            format!("HTTP {}", final_page.status)
+        }
+    } else {
+        "not fetched in this crawl (unverified)".to_string()
+    };
+    mcp_push_fact(&mut facts, "Final status", final_status);
+    mcp_push_fact(&mut facts, "Loop", "no");
+    facts
+}
+
+fn mcp_robots_excerpt(robots_txt: &str, blocked_names: &[String]) -> String {
+    let blocked: Vec<String> = blocked_names
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let mut groups: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let mut agents: Vec<String> = Vec::new();
+    let mut rules: Vec<String> = Vec::new();
+    fn flush(
+        agents: &mut Vec<String>,
+        rules: &mut Vec<String>,
+        groups: &mut Vec<(Vec<String>, Vec<String>)>,
+    ) {
+        if !agents.is_empty() {
+            groups.push((std::mem::take(agents), std::mem::take(rules)));
+        }
+    }
+    for raw in robots_txt.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let Some((field, value)) = line.split_once(':') else {
+            continue;
+        };
+        let field_lower = field.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match field_lower.as_str() {
+            "user-agent" => {
+                if !rules.is_empty() {
+                    flush(&mut agents, &mut rules, &mut groups);
+                }
+                agents.push(value.to_string());
+            }
+            "disallow" | "allow" if !agents.is_empty() && !value.is_empty() => {
+                rules.push(format!("{field_lower}: {value}"));
+            }
+            _ => {}
+        }
+    }
+    flush(&mut agents, &mut rules, &mut groups);
+    let mut lines = Vec::new();
+    for (group_agents, group_rules) in groups {
+        let matched = group_agents.iter().any(|agent| {
+            let agent = agent.to_ascii_lowercase();
+            agent == "*" || blocked.contains(&agent)
+        });
+        if !matched {
+            continue;
+        }
+        for agent in &group_agents {
+            lines.push(format!("User-agent: {agent}"));
+        }
+        lines.extend(group_rules);
+        if lines.len() >= 20 {
+            break;
+        }
+    }
+    lines.truncate(24);
+    lines.join(" | ")
+}
+
 fn mcp_evidence_for_candidate(
     state: &State,
     candidate: &ReviewCandidate,
 ) -> (Vec<UrlEvidence>, EvidenceMode) {
-    if candidate.kind == overview::ReviewKind::LlmsTxt {
-        let url = candidate
-            .urls
-            .first()
-            .cloned()
-            .or_else(|| candidate.sample.clone())
-            .unwrap_or_else(|| "/llms.txt".to_string());
-        let result = match state.llms_txt.as_ref() {
-            Some(calmtoad::aeo::LlmsTxtStatus::Present { bytes }) => {
-                format!("Present ({bytes} bytes)")
+    use overview::ReviewKind::*;
+    let page_by_url: std::collections::HashMap<&str, &Page> = state
+        .pages
+        .iter()
+        .map(|page| (page.url.as_str(), page))
+        .collect();
+    match candidate.kind {
+        LlmsTxt => {
+            let url = candidate
+                .urls
+                .first()
+                .cloned()
+                .or_else(|| candidate.sample.clone())
+                .unwrap_or_else(|| "/llms.txt".to_string());
+            let result = match state.llms_txt.as_ref() {
+                Some(calmtoad::aeo::LlmsTxtStatus::Present { bytes }) => {
+                    format!("Present ({bytes} bytes)")
+                }
+                Some(calmtoad::aeo::LlmsTxtStatus::Missing) => {
+                    "Not found (404/410 or HTML fallback)".to_string()
+                }
+                Some(calmtoad::aeo::LlmsTxtStatus::Error { status }) => format!("HTTP {status}"),
+                None => "Checked; no /llms.txt found".to_string(),
+            };
+            return (
+                vec![UrlEvidence {
+                    url: url.clone(),
+                    facts: vec![mcp_fact("Checked URL", url), mcp_fact("Result", result)],
+                }],
+                EvidenceMode::Urls,
+            );
+        }
+        AiSearchBotsBlocked | AiTrainingBotsBlocked => {
+            let url = candidate
+                .urls
+                .first()
+                .cloned()
+                .or_else(|| candidate.sample.clone())
+                .unwrap_or_else(|| "/robots.txt".to_string());
+            let mut facts = Vec::new();
+            let wanted_search = candidate.kind == AiSearchBotsBlocked;
+            if let Some(robots_txt) = state.robots_txt.as_deref() {
+                let report = overview::audit_robots_for_state(state, robots_txt);
+                let bots: Vec<_> = report
+                    .results
+                    .iter()
+                    .filter(|result| {
+                        !result.blocked_paths.is_empty()
+                            && (result.category == calmtoad::aeo::BotCategory::Search)
+                                == wanted_search
+                    })
+                    .collect();
+                mcp_push_fact(
+                    &mut facts,
+                    "Blocked bots",
+                    bots.iter()
+                        .map(|bot| format!("{} ({})", bot.agent, bot.vendor))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+                for bot in bots.iter().take(8) {
+                    mcp_push_fact(
+                        &mut facts,
+                        &format!("{} ({})", bot.agent, bot.vendor),
+                        format!("disallowed: {}", bot.blocked_paths.join(", ")),
+                    );
+                }
+                let names: Vec<String> = bots.iter().map(|bot| bot.agent.clone()).collect();
+                let excerpt = mcp_robots_excerpt(robots_txt, &names);
+                if !excerpt.is_empty() {
+                    mcp_push_fact(&mut facts, "robots.txt matching lines", excerpt);
+                }
             }
-            Some(calmtoad::aeo::LlmsTxtStatus::Missing) => {
-                "Not found (404/410 or HTML fallback)".to_string()
+            facts.truncate(32);
+            return (
+                vec![UrlEvidence {
+                    url: url.clone(),
+                    facts,
+                }],
+                EvidenceMode::Urls,
+            );
+        }
+        SitemapFile => {
+            let items: Vec<UrlEvidence> = state
+                .sitemap
+                .files
+                .iter()
+                .filter(|file| sitemap_file_has_finding(file))
+                .map(|file| UrlEvidence {
+                    url: file.url.clone(),
+                    facts: {
+                        let mut facts = vec![
+                            mcp_fact("State", file.state.label()),
+                            mcp_fact("Sitemap type", format!("{:?}", file.kind)),
+                        ];
+                        if file.status != 0 {
+                            mcp_push_fact(&mut facts, "HTTP status", file.status.to_string());
+                        }
+                        mcp_push_fact(&mut facts, "Issue", file.issue.clone());
+                        mcp_push_fact(&mut facts, "Entries", file.entries.to_string());
+                        mcp_push_fact(&mut facts, "Valid URLs", file.urls.to_string());
+                        facts
+                    },
+                })
+                .collect();
+            return (items, EvidenceMode::Urls);
+        }
+        SitemapLastmodHygiene => {
+            let urls = mcp_candidate_urls(state, candidate);
+            let items: Vec<UrlEvidence> = urls
+                .into_iter()
+                .map(|url| {
+                    let entry = state.sitemap.url(&url);
+                    let mut facts = Vec::new();
+                    match entry {
+                        Some(entry) => {
+                            mcp_push_fact(
+                                &mut facts,
+                                "lastmod",
+                                entry
+                                    .lastmod
+                                    .clone()
+                                    .unwrap_or_else(|| "(missing)".to_string()),
+                            );
+                            mcp_push_fact(&mut facts, "Sitemap source", entry.sources.join(", "));
+                            mcp_push_fact(&mut facts, "Sitemap state", entry.state.label());
+                        }
+                        None => {
+                            mcp_push_fact(&mut facts, "lastmod", "(not listed in sitemap)");
+                        }
+                    }
+                    UrlEvidence { url, facts }
+                })
+                .collect();
+            return (items, EvidenceMode::Urls);
+        }
+        LinkFinding => {
+            let mut items = Vec::new();
+            'outer: for page in &state.pages {
+                for occurrence in page.link_evidence.iter() {
+                    let effective = mcp_effective_link_check(state, occurrence);
+                    if !effective.is_some_and(|check| check.is_finding()) {
+                        continue;
+                    }
+                    let url = if occurrence.resolved.is_empty() {
+                        occurrence.source.clone()
+                    } else {
+                        occurrence.resolved.clone()
+                    };
+                    let check = effective.expect("finding check exists");
+                    let mut facts = vec![
+                        mcp_fact("Source page", occurrence.source.clone()),
+                        mcp_fact(
+                            "Anchor text",
+                            if occurrence.anchor.is_empty() {
+                                "(no text)".to_string()
+                            } else {
+                                occurrence.anchor.clone()
+                            },
+                        ),
+                        mcp_fact("Href", occurrence.raw_href.clone()),
+                        mcp_fact("Destination", occurrence.resolved.clone()),
+                        mcp_fact("Check state", check.state.label()),
+                    ];
+                    if check.status != 0 {
+                        mcp_push_fact(&mut facts, "HTTP status", check.status.to_string());
+                    }
+                    let final_url = if check.final_url.is_empty() {
+                        occurrence.resolved.as_str()
+                    } else {
+                        check.final_url.as_str()
+                    };
+                    if final_url != occurrence.resolved {
+                        mcp_push_fact(&mut facts, "Final URL", final_url);
+                    }
+                    if !check.redirect_chain.is_empty() {
+                        mcp_push_fact(
+                            &mut facts,
+                            "Redirect chain",
+                            check.redirect_chain.join(" → "),
+                        );
+                    }
+                    let reason = if check.reason.is_empty() {
+                        occurrence.state_reason()
+                    } else {
+                        check.reason.as_str()
+                    };
+                    mcp_push_fact(&mut facts, "Reason", reason);
+                    items.push(UrlEvidence { url, facts });
+                    if items.len() >= 500 {
+                        break 'outer;
+                    }
+                }
             }
-            Some(calmtoad::aeo::LlmsTxtStatus::Error { status }) => format!("HTTP {status}"),
-            None => "Checked; no /llms.txt found".to_string(),
-        };
-        return (
-            vec![UrlEvidence {
-                url: url.clone(),
-                facts: vec![
-                    EvidenceFact {
-                        label: "Checked URL".into(),
-                        value: url,
-                    },
-                    EvidenceFact {
-                        label: "Result".into(),
-                        value: result,
-                    },
-                ],
-            }],
-            EvidenceMode::Urls,
-        );
+            return (items, EvidenceMode::Urls);
+        }
+        _ => {}
     }
     let urls = mcp_candidate_urls(state, candidate);
     if urls.is_empty() {
@@ -3494,22 +5615,22 @@ fn mcp_evidence_for_candidate(
     let items = urls
         .into_iter()
         .map(|url| {
-            let mut facts = state
-                .pages
-                .iter()
-                .find(|page| page.url == url)
-                .map(mcp_page_facts)
-                .unwrap_or_default();
-            if facts.is_empty() {
-                facts.push(EvidenceFact {
-                    label: "Finding".into(),
-                    value: candidate.title.clone(),
-                });
-                facts.push(EvidenceFact {
-                    label: "Detail".into(),
-                    value: candidate.why.to_string(),
-                });
+            let mut facts = Vec::new();
+            if let Some(page) = page_by_url.get(url.as_str()).copied() {
+                facts.extend(mcp_finding_facts(state, candidate, page, &page_by_url));
+                for fact in mcp_page_facts(page) {
+                    if facts.len() >= 32 {
+                        break;
+                    }
+                    if !facts.iter().any(|existing| existing.label == fact.label) {
+                        facts.push(fact);
+                    }
+                }
+            } else {
+                facts.push(mcp_fact("Finding", candidate.title.clone()));
+                facts.push(mcp_fact("Detail", candidate.why.to_string()));
             }
+            facts.truncate(32);
             UrlEvidence { url, facts }
         })
         .collect();
@@ -3549,46 +5670,167 @@ fn mcp_audit_report(state: &State, run_id: &str) -> Result<AuditReport, DesktopE
     })
 }
 
+fn mcp_markdown_text(value: &str) -> String {
+    // Escape angle brackets in generated Markdown so tag-like prose such as `<h1>` or
+    // `<lastmod>` is shown to readers instead of being swallowed by Markdown renderers.
+    value.replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn mcp_unit_phrase(unit: &str, count: usize) -> String {
+    if count == 1 {
+        match unit {
+            "pages" => "page".to_string(),
+            "files" => "file".to_string(),
+            "bots" => "bot".to_string(),
+            "occurrences" => "occurrence".to_string(),
+            "URLs" => "URL".to_string(),
+            other => other.to_string(),
+        }
+    } else if unit.is_empty() {
+        "affected URL(s)".to_string()
+    } else {
+        unit.to_string()
+    }
+}
+
 fn mcp_report_markdown(summary: &CrawlSummary, findings: &[ArchivedMcpFinding]) -> (String, bool) {
     let mut out = String::new();
     out.push_str(&format!("# SEO audit report — {}\n\n", summary.site));
     out.push_str(&format!("- **Run:** `{}`\n", summary.run_id));
     out.push_str(&format!("- **Outcome:** {}\n", summary.outcome));
+    if let Some(started) = summary.started_utc.as_deref() {
+        out.push_str(&format!("- **Started (UTC):** {started}\n"));
+    }
+    if let Some(finished) = summary.finished_utc.as_deref() {
+        out.push_str(&format!("- **Finished (UTC):** {finished}\n"));
+    }
     out.push_str(&format!(
         "- **Pages captured:** {} (page limit {})\n",
         summary.counts.pages, summary.page_limit
     ));
+    if !summary.capture.is_empty() {
+        let mut capture = summary.capture.clone();
+        capture.push_str(&format!(
+            ", depth {}, sitemaps {}",
+            summary.depth,
+            if summary.use_sitemaps { "on" } else { "off" }
+        ));
+        if summary.accessibility_checked {
+            capture.push_str(", accessibility audit on");
+        }
+        if summary.external_links_checked {
+            capture.push_str(", external link checks on");
+        }
+        if summary.url_list_mode {
+            capture.push_str(&format!(
+                ", URL list ({} submitted)",
+                summary.submitted_urls
+            ));
+        }
+        if !summary.extraction_rules.is_empty() {
+            capture.push_str(&format!(
+                ", extraction rules: {}",
+                summary.extraction_rules.join(", ")
+            ));
+        }
+        out.push_str(&format!("- **Capture:** {capture}\n"));
+    }
     if summary.coverage.incomplete {
         let notes = if summary.coverage.notes.is_empty() {
             "coverage is incomplete".to_string()
         } else {
             summary.coverage.notes.join("; ")
         };
-        out.push_str(&format!("- **Coverage:** incomplete ({notes})\n"));
+        out.push_str(&format!(
+            "- **Coverage:** partial — incomplete ({notes}); results describe only what the crawl reached and assessed.\n"
+        ));
+        if summary
+            .coverage
+            .notes
+            .iter()
+            .any(|note| note.to_ascii_lowercase().contains("page limit"))
+        {
+            out.push_str(
+                "- **Page limit:** the crawl stopped at the page limit; URLs beyond the captured pages were not checked.\n",
+            );
+        }
     } else {
         out.push_str("- **Coverage:** complete\n");
     }
+    if let Some(reason) = summary.stop_reason.as_deref() {
+        out.push_str(&format!(
+            "- **Stop reason:** {}\n",
+            mcp_markdown_text(reason)
+        ));
+    }
+    let fix_first = findings
+        .iter()
+        .filter(|finding| finding.summary.priority == FindingPriority::FixFirst)
+        .count();
+    let fix_next = findings
+        .iter()
+        .filter(|finding| finding.summary.priority == FindingPriority::FixNext)
+        .count();
+    let polish = findings
+        .iter()
+        .filter(|finding| finding.summary.priority == FindingPriority::Polish)
+        .count();
+    out.push_str(&format!(
+        "- **Findings:** {} total (fix_first {}, fix_next {}, polish {})\n",
+        findings.len(),
+        fix_first,
+        fix_next,
+        polish
+    ));
     out.push_str("\n## Counts by category\n\n");
     let counts = &summary.counts;
-    for (label, count) in [
-        ("Response", counts.response),
-        ("Indexing", counts.indexing),
-        ("Titles", counts.titles),
-        ("Meta descriptions", counts.meta_descriptions),
-        ("H1", counts.h1),
-        ("Canonicals", counts.canonicals),
-        ("Images", counts.images),
-        ("Links", counts.links),
-        ("Sitemaps", counts.sitemaps),
-        ("Accessibility", counts.accessibility),
-        ("Structured data", counts.structured_data),
-        ("Content", counts.content),
+    let mut any_count = false;
+    for (label, total, unique) in [
+        ("Response", counts.response, counts.response_unique),
+        ("Indexing", counts.indexing, counts.indexing_unique),
+        ("Titles", counts.titles, counts.titles_unique),
+        (
+            "Meta descriptions",
+            counts.meta_descriptions,
+            counts.meta_descriptions_unique,
+        ),
+        ("H1", counts.h1, counts.h1_unique),
+        ("Canonicals", counts.canonicals, counts.canonicals_unique),
+        ("Images", counts.images, counts.images_unique),
+        ("Links", counts.links, counts.links_unique),
+        ("Sitemaps", counts.sitemaps, counts.sitemaps_unique),
+        (
+            "Accessibility",
+            counts.accessibility,
+            counts.accessibility_unique,
+        ),
+        (
+            "Structured data",
+            counts.structured_data,
+            counts.structured_data_unique,
+        ),
+        ("Content", counts.content, counts.content_unique),
     ] {
-        out.push_str(&format!("- {label}: {count} affected URL(s)\n"));
+        if total > 0 {
+            let url_word = if unique == 1 { "URL" } else { "URLs" };
+            let mention_word = if total == 1 { "mention" } else { "mentions" };
+            out.push_str(&format!(
+                "- {label}: {unique} distinct affected {url_word} ({total} URL {mention_word} across findings)\n"
+            ));
+            any_count = true;
+        }
     }
+    if !any_count {
+        out.push_str("- No category recorded affected URLs.\n");
+    }
+    out.push_str(
+        "\n_Distinct counts count each URL once per category; URL mentions sum each finding's affected URLs, so overlapping findings increase mentions but not distinct URLs._\n",
+    );
     out.push_str("\n## Findings\n\n");
     if findings.is_empty() {
-        out.push_str("No findings were observed within the crawled scope.\n");
+        out.push_str(
+            "No findings were observed within the crawled scope. Checks that were not run or pages not reached are outside this result.\n",
+        );
     }
     for (priority, heading) in [
         (FindingPriority::FixFirst, "Fix first"),
@@ -3605,32 +5847,56 @@ fn mcp_report_markdown(summary: &CrawlSummary, findings: &[ArchivedMcpFinding]) 
         out.push_str(&format!("### {heading}\n\n"));
         for finding in group {
             let finding_summary = &finding.summary;
-            let category = serde_json::to_value(&finding_summary.category)
+            let category = serde_json::to_value(finding_summary.category)
                 .ok()
                 .and_then(|value| value.as_str().map(str::to_string))
                 .unwrap_or_default();
+            let unit = mcp_unit_phrase(&finding_summary.unit, finding_summary.affected);
             out.push_str(&format!(
-                "#### {} ({}, {} affected URL(s))\n\n",
-                finding_summary.title.as_deref().unwrap_or("Finding"),
+                "#### {} ({}, {} {})\n\n",
+                mcp_markdown_text(finding_summary.title.as_deref().unwrap_or("Finding")),
                 category,
-                finding_summary.affected_urls
+                finding_summary.affected,
+                unit
             ));
-            out.push_str(&format!("{}\n\n", finding_summary.summary));
+            out.push_str(&format!("- **Finding ID:** `{}`\n\n", finding_summary.id));
+            out.push_str(&format!(
+                "{}\n\n",
+                mcp_markdown_text(&finding_summary.summary)
+            ));
             if !finding_summary.fix_steps.is_empty() {
                 out.push_str("How to fix:\n\n");
                 for (index, step) in finding_summary.fix_steps.iter().enumerate() {
-                    out.push_str(&format!("{}. {step}\n", index + 1));
+                    out.push_str(&format!("{}. {}\n", index + 1, mcp_markdown_text(step)));
                 }
                 out.push('\n');
             }
             if finding.evidence.is_empty() {
                 out.push_str("Evidence: summary-only finding (no URL-level evidence).\n\n");
             } else {
-                out.push_str("Example evidence:\n\n");
+                let shown = finding.evidence.len().min(3);
+                let url_word = if finding_summary.affected_urls == 1 {
+                    "URL"
+                } else {
+                    "URLs"
+                };
+                let more = if finding.evidence.len() > shown {
+                    "call get_finding_evidence with this finding ID for more"
+                } else {
+                    "all retained evidence items shown"
+                };
+                out.push_str(&format!(
+                    "Example evidence ({shown} of {} {} shown; {} {url_word}; {more}):\n\n",
+                    finding_summary.affected, unit, finding_summary.affected_urls
+                ));
                 for item in finding.evidence.iter().take(3) {
                     out.push_str(&format!("- {}\n", item.url));
-                    for fact in item.facts.iter().take(6) {
-                        out.push_str(&format!("  - {}: {}\n", fact.label, fact.value));
+                    for fact in item.facts.iter().take(8) {
+                        out.push_str(&format!(
+                            "  - {}: {}\n",
+                            mcp_markdown_text(&fact.label),
+                            mcp_markdown_text(&fact.value)
+                        ));
                     }
                 }
                 out.push('\n');
@@ -3798,7 +6064,30 @@ fn begin_desktop_mcp_export(
     rpc_id: String,
     run_id: String,
     format: ExportFormat,
+    destination: Option<String>,
 ) -> IpcResponse {
+    let destination_path = match destination {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            let path = PathBuf::from(trimmed);
+            if trimmed.is_empty() || !path.is_absolute() {
+                return mcp_error(
+                    rpc_id,
+                    ErrorCode::InvalidRequest,
+                    "export_crawl destination must be an absolute file path (for example /tmp/calmtoad-report.html). Omit destination to use the desktop save dialog.",
+                );
+            }
+            if path.is_dir() {
+                return mcp_error(
+                    rpc_id,
+                    ErrorCode::InvalidRequest,
+                    "export_crawl destination is a directory; pass a file path such as /tmp/calmtoad-report.html.",
+                );
+            }
+            Some(path)
+        }
+        None => None,
+    };
     let request_id = format!("export-{}", uuid::Uuid::new_v4().simple());
     if state.desktop_mcp.exports.len() >= 64 {
         state.desktop_mcp.exports.retain(|_, export| {
@@ -3822,6 +6111,8 @@ fn begin_desktop_mcp_export(
         format: format.clone(),
         state: if csv {
             ExportState::Preparing
+        } else if destination_path.is_some() {
+            ExportState::Writing
         } else {
             ExportState::AwaitingDestination
         },
@@ -3831,6 +6122,7 @@ fn begin_desktop_mcp_export(
         request_id.clone(),
         DesktopMcpExport {
             status: status.clone(),
+            destination: destination_path.clone(),
             preparation: csv.then(|| McpExportPreparation {
                 next_page: 0,
                 page_count: state.pages.len(),
@@ -3849,8 +6141,65 @@ fn begin_desktop_mcp_export(
         &httpdate::fmt_http_date(std::time::SystemTime::now()),
     )
     .into_bytes();
-    open_desktop_mcp_save_dialog(state, tx, &request_id, format, bytes);
-    mcp_response(rpc_id, DesktopPayload::ExportStatus { status })
+    if let Some(path) = destination_path {
+        start_desktop_mcp_export_write(state, &request_id, path, bytes);
+        let status = state
+            .desktop_mcp
+            .exports
+            .get(&request_id)
+            .map(|export| export.status.clone())
+            .unwrap_or(status);
+        mcp_response(rpc_id, DesktopPayload::ExportStatus { status })
+    } else {
+        open_desktop_mcp_save_dialog(state, tx, &request_id, format, bytes);
+        mcp_response(rpc_id, DesktopPayload::ExportStatus { status })
+    }
+}
+
+fn mcp_normalized_export_path(mut path: PathBuf, format: &ExportFormat) -> PathBuf {
+    let extension = match format {
+        ExportFormat::Csv => "csv",
+        ExportFormat::Html => "html",
+    };
+    if !path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+    {
+        path.set_extension(extension);
+    }
+    path
+}
+
+/// Write an export snapshot directly to a destination chosen by the agent (`destination`
+/// parameter) without opening a save dialog. The file is written off the UI thread.
+fn start_desktop_mcp_export_write(
+    state: &mut State,
+    export_id: &str,
+    path: PathBuf,
+    bytes: Vec<u8>,
+) {
+    let Some(export) = state.desktop_mcp.exports.get_mut(export_id) else {
+        return;
+    };
+    let path = mcp_normalized_export_path(path, &export.status.format);
+    export.status.state = ExportState::Writing;
+    export.status.message = Some(format!("Writing to {}", path.display()));
+    export.destination = Some(path.clone());
+    let (sender, receiver) = mpsc::channel();
+    export.result = Some(receiver);
+    let waker = state.waker.clone();
+    std::thread::spawn(move || {
+        let result = match write_inventory_file(&bytes, &path, &AtomicBool::new(false)) {
+            InventoryWriteOutcome::Complete(_) => Ok(()),
+            InventoryWriteOutcome::Cancelled => Err("Export cancelled.".into()),
+            InventoryWriteOutcome::Failed(message) => Err(message),
+        };
+        let _ = sender.send(result);
+        if let Some(wake) = &waker {
+            wake();
+        }
+    });
 }
 
 fn open_desktop_mcp_save_dialog(
@@ -3899,6 +6248,7 @@ fn open_desktop_mcp_save_dialog(
                 {
                     path.set_extension(extension);
                 }
+                export.destination = Some(path.clone());
                 export.status.state = ExportState::Writing;
                 let (sender, receiver) = mpsc::channel();
                 export.result = Some(receiver);
@@ -3935,11 +6285,13 @@ fn start_desktop_mcp_crawl(
     request_key: String,
     seed_url: String,
     page_limit: usize,
+    options: McpCrawlOptions,
 ) -> CrawlStatus {
     // Keep the previous run readable before its pages are replaced.
     archive_desktop_mcp_run(state);
     let run_id = format!("run-{}", uuid::Uuid::new_v4().simple());
     remember_mcp_run_id(state, &run_id);
+    let started_utc = inventory::utc_now();
     state.desktop_mcp.crawl = Some(DesktopMcpCrawl {
         request_id,
         request_key,
@@ -3950,32 +6302,72 @@ fn start_desktop_mcp_crawl(
         run_epoch: None,
         captured_pages: 0,
         stop_reason: None,
+        options: options.clone(),
+        started_utc: started_utc.clone(),
+        finished_utc: None,
     });
     state.url.replace_text(&seed_url);
     state.pages_limit.replace_text(page_limit.to_string());
-    if !state
-        .depth_limit
-        .text
-        .trim()
-        .parse::<u8>()
-        .is_ok_and(|depth| depth <= 10)
-    {
-        state.depth_limit.replace_text(MAX_DEPTH.to_string());
-    }
-    state.rendering = RenderMode::Html;
-    state.list_mode = false;
+    state.depth_limit.replace_text(options.depth.to_string());
+    state.rendering = if options.capture == "browser" {
+        RenderMode::Browser
+    } else {
+        RenderMode::Html
+    };
+    state.accessibility_checked = options.check_accessibility;
+    state.check_links = options.check_external_links;
+    state.use_sitemaps = options.use_sitemaps;
+    state.extraction_rules = options.extraction_rules.clone();
+    state.extraction_drafts = options
+        .extraction_rules
+        .iter()
+        .map(ExtractionDraft::from_rule)
+        .collect();
+    state.extraction_errors.clear();
     state.redirect_mode = false;
+    state.list_mode = !options.urls.is_empty();
+    if state.list_mode {
+        let preview = url_list::Scope::from_seed(&seed_url)
+            .ok()
+            .and_then(|scope| url_list::parse_paste(&options.urls.join("\n"), &scope).ok());
+        match preview {
+            Some(preview) if preview.has_eligible() => {
+                state.list_input.replace_text(options.urls.join("\n"));
+                state.list_preview = Some(Arc::new(preview));
+                state.list_preview_scope = state.url.text.trim().to_string();
+                state.list_preview_dirty = false;
+                state.list_preview_error = None;
+            }
+            _ => {
+                state.list_mode = false;
+                state.list_preview = None;
+            }
+        }
+    } else {
+        state.list_preview = None;
+    }
     start_crawl(state);
     if state.phase.active() {
         if let Some(crawl) = state.desktop_mcp.crawl.as_mut() {
             crawl.run_epoch = Some(state.pages_epoch);
+            crawl.started_utc = state
+                .run
+                .as_ref()
+                .map(|run| run.started_utc.clone())
+                .unwrap_or(started_utc);
         }
-        state.desktop_mcp.notice = Some(
-            "OpenCode crawl started with the current depth and crawl options. Stop it with the main Stop button any time.".into(),
-        );
+        let capture = if options.capture == "browser" {
+            "Browser"
+        } else {
+            "HTML"
+        };
+        state.desktop_mcp.notice = Some(format!(
+            "OpenCode crawl started in {capture} mode with the requested options. Stop it with the main Stop button any time."
+        ));
     } else if let Some(crawl) = state.desktop_mcp.crawl.as_mut() {
         crawl.state = CrawlState::Failed;
         crawl.stop_reason = Some(state.message.clone());
+        crawl.finished_utc = Some(inventory::utc_now());
     }
     state
         .desktop_mcp
@@ -24430,6 +26822,9 @@ mod tests {
             run_epoch: Some(state.pages_epoch),
             captured_pages: 0,
             stop_reason: None,
+            options: McpCrawlOptions::default(),
+            started_utc: String::new(),
+            finished_utc: None,
         });
 
         let mut runtime = test_runtime(state);
@@ -24442,7 +26837,7 @@ mod tests {
     #[test]
     fn desktop_mcp_csv_projects_the_captured_page_inventory() {
         let pages = crawl::sample_pages();
-        let csv = String::from_utf8(desktop_mcp_inventory_csv(&pages)).expect("UTF-8 CSV");
+        let csv = String::from_utf8(desktop_mcp_inventory_csv(&pages, &[])).expect("UTF-8 CSV");
         let rows = csv.lines().collect::<Vec<_>>();
 
         assert_eq!(rows.len(), pages.len() + 1);
@@ -24486,6 +26881,9 @@ mod tests {
             run_epoch: Some(epoch),
             captured_pages: 0,
             stop_reason: None,
+            options: McpCrawlOptions::default(),
+            started_utc: String::new(),
+            finished_utc: None,
         }
     }
 
@@ -24505,23 +26903,29 @@ mod tests {
             pages: state.pages.len(),
             ..Default::default()
         };
+        let mut unique: [HashSet<String>; 12] = std::array::from_fn(|_| HashSet::new());
         for candidate in &state.overview_model.review {
-            let affected = candidate.affected;
-            match mcp_finding_category(candidate.kind) {
-                FindingCategory::Response => expected.response += affected,
-                FindingCategory::Indexing => expected.indexing += affected,
-                FindingCategory::Titles => expected.titles += affected,
-                FindingCategory::MetaDescriptions => expected.meta_descriptions += affected,
-                FindingCategory::H1 => expected.h1 += affected,
-                FindingCategory::Canonicals => expected.canonicals += affected,
-                FindingCategory::Images => expected.images += affected,
-                FindingCategory::Links => expected.links += affected,
-                FindingCategory::Accessibility => expected.accessibility += affected,
-                FindingCategory::StructuredData => expected.structured_data += affected,
-                FindingCategory::Content => expected.content += affected,
-                FindingCategory::Sitemaps => expected.sitemaps += affected,
+            let urls = mcp_candidate_urls(&state, candidate);
+            let shipped = mcp_finding_url_count(candidate, &urls);
+            let category = mcp_finding_category(candidate.kind);
+            mcp_add_category_total(&mut expected, category, shipped);
+            let set = &mut unique[mcp_category_index(category)];
+            for url in urls {
+                set.insert(url);
             }
         }
+        expected.response_unique = unique[0].len();
+        expected.indexing_unique = unique[1].len();
+        expected.titles_unique = unique[2].len();
+        expected.meta_descriptions_unique = unique[3].len();
+        expected.h1_unique = unique[4].len();
+        expected.canonicals_unique = unique[5].len();
+        expected.images_unique = unique[6].len();
+        expected.links_unique = unique[7].len();
+        expected.accessibility_unique = unique[8].len();
+        expected.structured_data_unique = unique[9].len();
+        expected.content_unique = unique[10].len();
+        expected.sitemaps_unique = unique[11].len();
         assert_eq!(summary.counts, expected);
         for count in &summary.findings {
             assert!(count.affected_urls > 0, "{count:?}");
@@ -24590,6 +26994,204 @@ mod tests {
             mcp_lookup_run(&state, "run-1"),
             Ok(McpRun::Archived(_))
         ));
+    }
+
+    #[test]
+    fn mcp_retained_request_supports_idempotent_replay_and_lists_runs() {
+        let mut state = init();
+        load_sample(&mut state);
+        refresh_counts(&mut state, true);
+        let old = DesktopMcpCrawl {
+            request_id: "crawl-old".into(),
+            request_key: "old-key".into(),
+            ..test_mcp_crawl("run-old", state.pages_epoch)
+        };
+        state.desktop_mcp.crawl = Some(old);
+        remember_mcp_run_id(&mut state, "run-old");
+        archive_desktop_mcp_run(&mut state);
+        let current = test_mcp_crawl("run-current", state.pages_epoch);
+        state.desktop_mcp.crawl = Some(current.clone());
+        remember_mcp_run_id(&mut state, "run-current");
+
+        let current_request =
+            mcp_retained_request(&state, &current.request_key).expect("current request retained");
+        assert_eq!(current_request.request_id, "crawl-run-current");
+        assert_eq!(current_request.site, "https://example.com/");
+        assert_eq!(current_request.page_limit, 40);
+        let archived_request =
+            mcp_retained_request(&state, "old-key").expect("archived request retained");
+        assert_eq!(archived_request.request_id, "crawl-old");
+        assert_eq!(archived_request.status.run_id.as_deref(), Some("run-old"));
+
+        let runs = mcp_retained_runs(&state);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].run_id, "run-current");
+        assert!(runs[0].is_current);
+        assert_eq!(runs[1].run_id, "run-old");
+        assert!(!runs[1].is_current);
+    }
+
+    #[test]
+    fn redirect_evidence_distinguishes_single_hop_from_chains() {
+        let mut state = init();
+        load_sample(&mut state);
+        let base = state.pages[0].clone();
+        let mut single = base.clone();
+        single.url = "https://example.com/old".into();
+        single.status = 301;
+        single.redirect_to = "https://example.com/new".into();
+        let mut destination = base.clone();
+        destination.url = "https://example.com/new".into();
+        destination.status = 200;
+        destination.redirect_to.clear();
+
+        let mut chain_start = base.clone();
+        chain_start.url = "https://example.com/chain-a".into();
+        chain_start.status = 301;
+        chain_start.redirect_to = "https://example.com/chain-b".into();
+        let mut chain_middle = base.clone();
+        chain_middle.url = "https://example.com/chain-b".into();
+        chain_middle.status = 301;
+        chain_middle.redirect_to = "https://example.com/chain-c".into();
+        let mut chain_final = base.clone();
+        chain_final.url = "https://example.com/chain-c".into();
+        chain_final.status = 200;
+        chain_final.redirect_to.clear();
+
+        let mut page_by_url: std::collections::HashMap<&str, &Page> =
+            std::collections::HashMap::new();
+        for page in [
+            &single,
+            &destination,
+            &chain_start,
+            &chain_middle,
+            &chain_final,
+        ] {
+            page_by_url.insert(page.url.as_str(), page);
+        }
+
+        assert!(
+            overview::trace_redirect_chain(&single, &page_by_url).is_none(),
+            "a single redirect to a 200 page is not a chain"
+        );
+        let facts = mcp_redirect_facts(overview::ReviewKind::Redirect, &single, &page_by_url);
+        let value = |label: &str| {
+            facts
+                .iter()
+                .find(|fact| fact.label == label)
+                .map(|fact| fact.value.clone())
+        };
+        assert_eq!(
+            value("Redirects to").as_deref(),
+            Some("https://example.com/new")
+        );
+        assert_eq!(value("Hop count").as_deref(), Some("1"));
+        assert_eq!(value("Final status").as_deref(), Some("HTTP 200"));
+        assert_eq!(value("Loop").as_deref(), Some("no"));
+
+        let facts = mcp_redirect_facts(
+            overview::ReviewKind::RedirectChain,
+            &chain_start,
+            &page_by_url,
+        );
+        let value = |label: &str| {
+            facts
+                .iter()
+                .find(|fact| fact.label == label)
+                .map(|fact| fact.value.clone())
+        };
+        assert_eq!(
+            value("Redirect chain").as_deref(),
+            Some(
+                "https://example.com/chain-a → https://example.com/chain-b → https://example.com/chain-c"
+            )
+        );
+        assert_eq!(value("Hop count").as_deref(), Some("2"));
+        assert_eq!(
+            value("Final URL").as_deref(),
+            Some("https://example.com/chain-c")
+        );
+        assert_eq!(value("Final status").as_deref(), Some("HTTP 200"));
+        assert_eq!(value("Loop").as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn mcp_report_escapes_tag_prose_and_labels_ids_and_coverage() {
+        let summary = CrawlSummary {
+            run_id: "run-1".into(),
+            site: "https://example.com/".into(),
+            page_limit: 25,
+            outcome: "completed".into(),
+            counts: mcp::OverviewCounts {
+                pages: 25,
+                titles: 1,
+                titles_unique: 1,
+                ..Default::default()
+            },
+            coverage: CoverageSummary {
+                incomplete: true,
+                notes: vec!["page limit".into()],
+            },
+            findings: vec![FindingCount {
+                key: "sitemap_lastmod_hygiene".into(),
+                category: FindingCategory::Sitemaps,
+                title: "Sitemap <lastmod> repeats".into(),
+                affected_urls: 1,
+                affected: 1,
+                unit: "URLs".into(),
+                priority: FindingPriority::Polish,
+            }],
+            started_utc: None,
+            finished_utc: None,
+            stop_reason: None,
+            capture: "html".into(),
+            accessibility_checked: false,
+            external_links_checked: false,
+            depth: 3,
+            use_sitemaps: true,
+            url_list_mode: false,
+            submitted_urls: 0,
+            extraction_rules: Vec::new(),
+        };
+        let finding = ArchivedMcpFinding {
+            summary: FindingSummary {
+                id: "run-1:sitemap_lastmod_hygiene".into(),
+                category: FindingCategory::Sitemaps,
+                url: "https://example.com/sitemap.xml".into(),
+                title: Some("Sitemap <lastmod> repeats".into()),
+                summary: "Use one <h1> and populate <lastmod> on each <url> entry.".into(),
+                affected_urls: 1,
+                affected: 1,
+                unit: "URLs".into(),
+                priority: FindingPriority::Polish,
+                fix_steps: vec!["Add <lastmod> to <url> entries.".into()],
+                evidence_mode: EvidenceMode::Urls,
+            },
+            evidence: vec![UrlEvidence {
+                url: "https://example.com/sitemap.xml".into(),
+                facts: vec![EvidenceFact {
+                    label: "Detail".into(),
+                    value: "<lastmod> is uniform".into(),
+                }],
+            }],
+            evidence_mode: EvidenceMode::Urls,
+        };
+        let (markdown, truncated) = mcp_report_markdown(&summary, &[finding]);
+        assert!(!truncated);
+        assert!(markdown.contains("Sitemap &lt;lastmod&gt; repeats"));
+        assert!(markdown.contains("Use one &lt;h1&gt;"));
+        assert!(markdown.contains("&lt;lastmod&gt; is uniform"));
+        assert!(markdown.contains("- **Coverage:** partial"));
+        assert!(markdown.contains("- **Page limit:**"));
+        assert!(markdown.contains("- **Finding ID:** `run-1:sitemap_lastmod_hygiene`"));
+        assert!(markdown.contains(
+            "Example evidence (1 of 1 URL shown; 1 URL; all retained evidence items shown)"
+        ));
+        assert!(
+            markdown.contains("- Titles: 1 distinct affected URL (1 URL mention across findings)")
+        );
+        assert!(!markdown.contains("- Response:"));
+        assert!(!markdown.contains("<lastmod>"));
     }
 
     #[test]

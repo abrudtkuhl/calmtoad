@@ -663,7 +663,7 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
                 "name": MCP_SERVER_NAME,
                 "version": MCP_SERVER_VERSION,
             },
-            "instructions": "For technical SEO and AEO workflows, call get_seo_skill to discover and load Calm Toad's bundled guides, or browse the server's Markdown resources. Start with start_crawl, long-poll get_crawl_status with wait_seconds, then read get_crawl_summary, list_findings, get_finding_evidence, and get_audit_report. Tools return structuredContent matching each tool's outputSchema; argument errors are tool errors with error.field so you can fix and retry. The desktop app owns pairing, crawl execution, evidence, and file export.",
+            "instructions": "Calm Toad audits one website (or a submitted URL list) per crawl through the open desktop app. Call get_seo_skill to discover and load bundled SEO/AEO guides, or call list_runs to rediscover the current run and the three most recently replaced runs when you do not have a run_id. Crawl flow: start_crawl (seed_url, optional page_limit, request_key, and optional capture/depth/use_sitemaps/check_external_links/check_accessibility/extraction_rules/urls) -> get_crawl_status with request_id and wait_seconds (long-poll up to 30 s) -> get_crawl_summary, list_findings, get_finding_evidence, get_audit_report, list_pages, list_links, or compare_runs with the run_id. Browser capture requires a Chrome/Chromium already chosen in the desktop app; check_accessibility requires captured browser. A new crawl replaces the current run, so read any prior run before starting the next. Tool failures are marked as tool errors with structuredContent {ok:false,error:{code,message,field?}}; some hosts surface them as thrown errors whose message contains the error JSON. Tag-like text in results (for example <h1> or <lastmod>) is HTML-escaped as &lt;h1&gt; in data and reports so Markdown renderers do not swallow it.",
         }))
     }
 
@@ -697,18 +697,22 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
         match name {
             "start_crawl" => self.start_crawl(args),
             "get_crawl_status" => self.get_crawl_status(args),
+            "list_runs" => self.list_runs(args),
             "cancel_crawl" => self.cancel_crawl(args),
             "get_crawl_summary" => self.get_crawl_summary(args),
             "list_findings" => self.list_findings(args),
             "get_finding_evidence" => self.get_finding_evidence(args),
             "get_audit_report" => self.get_audit_report(args),
+            "list_pages" => self.list_pages(args),
+            "list_links" => self.list_links(args),
+            "compare_runs" => self.compare_runs(args),
             "export_crawl" => self.export_crawl(args),
             "get_export_status" => self.get_export_status(args),
             "get_seo_skill" => seo_skills::get_skill(args),
             _ => Err(ToolFailure::Input {
                 field: Some("name".into()),
                 message: format!(
-                    "unknown tool: {}. Available tools: start_crawl, get_crawl_status, cancel_crawl, get_crawl_summary, list_findings, get_finding_evidence, get_audit_report, export_crawl, get_export_status, get_seo_skill",
+                    "unknown tool: {}. Available tools: start_crawl, get_crawl_status, list_runs, cancel_crawl, get_crawl_summary, list_findings, get_finding_evidence, get_audit_report, list_pages, list_links, compare_runs, export_crawl, get_export_status, get_seo_skill",
                     safe_text(name, 64)
                 ),
             }),
@@ -716,28 +720,106 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
     }
 
     fn start_crawl(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
-        let args = Args::new(args, &["seed_url", "page_limit", "request_key"])?;
+        let args = Args::new(
+            args,
+            &[
+                "seed_url",
+                "page_limit",
+                "request_key",
+                "capture",
+                "depth",
+                "use_sitemaps",
+                "check_external_links",
+                "check_accessibility",
+                "extraction_rules",
+                "urls",
+            ],
+        )?;
         let seed_url = args.required_url("seed_url")?;
         let page_limit = args
             .optional_usize("page_limit", 1, MAX_PAGE_LIMIT)?
             .unwrap_or(DEFAULT_START_PAGE_LIMIT);
         let request_key = args.required_key("request_key")?;
+        let capture = match args.optional_str("capture", 16)?.as_deref() {
+            None => None,
+            Some("html") => Some(crate::desktop_mcp::StartCrawlCapture::Html),
+            Some("browser") => Some(crate::desktop_mcp::StartCrawlCapture::Browser),
+            Some(_) => {
+                return Err(ToolFailure::input(
+                    "capture",
+                    "capture must be one of: html, browser",
+                ));
+            }
+        };
+        let depth = args
+            .optional_usize("depth", 0, 10)?
+            .map(|value| value as u8);
+        let use_sitemaps = args.optional_bool("use_sitemaps")?;
+        let check_external_links = args.optional_bool("check_external_links")?;
+        let check_accessibility = args.optional_bool("check_accessibility")?;
+        if check_accessibility == Some(true)
+            && capture != Some(crate::desktop_mcp::StartCrawlCapture::Browser)
+        {
+            return Err(ToolFailure::input(
+                "check_accessibility",
+                "check_accessibility requires capture \"browser\" (HTML crawls do not run the accessibility audit)",
+            ));
+        }
+        let extraction_rules = args.optional_extraction_rules()?;
+        let urls = args.optional_urls()?;
 
         let payload = self.forward(DesktopCommand::StartCrawl {
             request_key,
             seed_url,
             page_limit,
+            capture,
+            depth,
+            use_sitemaps,
+            check_external_links,
+            check_accessibility,
+            extraction_rules,
+            urls,
         })?;
         match payload {
             DesktopPayload::CrawlRequest {
                 request_id,
                 status,
                 replaces_run_id,
-            } => Ok(json!({
-                "request_id": safe_id(&request_id),
-                "status": crawl_status_json(&status),
-                "replaces_run_id": replaces_run_id.as_deref().map(safe_id),
-            })),
+                deduplicated,
+            } => {
+                let status_json = crawl_status_json(&status);
+                let run_id_text = status.run_id.clone().unwrap_or_default();
+                let run_id = status_json.get("run_id").cloned().unwrap_or(Value::Null);
+                let active = matches!(
+                    status.state,
+                    crate::desktop_mcp::CrawlState::Running
+                        | crate::desktop_mcp::CrawlState::PendingApproval
+                );
+                let next_status = if active {
+                    format!(
+                        "Call get_crawl_status with request_id \"{}\" and wait_seconds (up to 30) until done is true.",
+                        safe_id(&request_id)
+                    )
+                } else if deduplicated {
+                    format!(
+                        "No new crawl was started. Read the retained run with get_crawl_summary, list_findings, get_finding_evidence, or get_audit_report using run_id \"{}\".",
+                        safe_id(&run_id_text)
+                    )
+                } else {
+                    "This crawl is not active; read its results by run_id, or call list_runs to see retained runs.".to_string()
+                };
+                Ok(json!({
+                    "request_id": safe_id(&request_id),
+                    "run_id": run_id,
+                    "status": status_json,
+                    "replaces_run_id": replaces_run_id.as_deref().map(safe_id),
+                    "deduplicated": deduplicated,
+                    "next": {
+                        "status": next_status,
+                        "results": "Call get_crawl_summary, list_findings, get_finding_evidence, get_audit_report, list_pages, or compare_runs with the run_id. Call list_runs any time to rediscover retained runs.",
+                    },
+                }))
+            }
             other => Err(payload_mismatch("start_crawl", &other)),
         }
     }
@@ -771,10 +853,63 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
             }
             std::thread::sleep(STATUS_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
         };
+        let done = !matches!(
+            status.state,
+            crate::desktop_mcp::CrawlState::Running
+                | crate::desktop_mcp::CrawlState::PendingApproval
+        );
         Ok(json!({
             "status": crawl_status_json(&status),
+            "done": done,
             "timed_out": timed_out,
         }))
+    }
+
+    fn list_runs(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
+        Args::new(args, &[])?;
+        let payload = self.forward(DesktopCommand::ListRuns)?;
+        match payload {
+            DesktopPayload::Runs { runs } => {
+                let current_run_id = runs
+                    .iter()
+                    .find(|run| run.is_current)
+                    .map(|run| safe_id(&run.run_id))
+                    .map_or(Value::Null, Value::String);
+                let next = if runs.is_empty() {
+                    "No runs are retained in this session yet. Call start_crawl to create one."
+                } else {
+                    "current_run_id is the newest, current run. Pass any run_id from runs to get_crawl_summary, list_findings, get_finding_evidence, or get_audit_report. Start a new crawl with start_crawl when the user wants fresh results."
+                };
+                Ok(json!({
+                    "current_run_id": current_run_id,
+                    "runs": runs
+                        .iter()
+                        .map(|run| json!({
+                            "run_id": safe_id(&run.run_id),
+                            "site": safe_url_or_text(&run.site),
+                            "outcome": plain_text(&run.outcome, MAX_MESSAGE_CHARS),
+                            "page_limit": run.page_limit,
+                            "captured_pages": run.captured_pages,
+                            "findings_count": run.findings_count,
+                            "affected_urls": run.affected_urls,
+                            "fix_first": run.fix_first,
+                            "fix_next": run.fix_next,
+                            "polish": run.polish,
+                            "is_current": run.is_current,
+                            "started_utc": run.started_utc.as_deref().map(|value| plain_text(value, 64)),
+                            "finished_utc": run.finished_utc.as_deref().map(|value| plain_text(value, 64)),
+                            "stop_reason": run.stop_reason.as_deref().map(|value| plain_text(value, MAX_MESSAGE_CHARS)),
+                            "capture": plain_text(&run.capture, 16),
+                            "accessibility_checked": run.accessibility_checked,
+                            "external_links_checked": run.external_links_checked,
+                        }))
+                        .collect::<Vec<_>>(),
+                    "counts_note": "affected_urls sums each finding's affected_urls across the run's findings, so a URL can be counted more than once; captured_pages is the number of captured pages.",
+                    "next": next,
+                }))
+            }
+            other => Err(payload_mismatch("list_runs", &other)),
+        }
     }
 
     fn cancel_crawl(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
@@ -802,15 +937,33 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
     }
 
     fn list_findings(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
-        let args = Args::new(args, &["run_id", "filter", "cursor", "limit"])?;
+        let args = Args::new(args, &["run_id", "filter", "category", "cursor", "limit"])?;
         let run_id = args.required_id("run_id")?;
-        let filter = args.optional_filter("filter")?;
+        let filter = match (
+            args.optional_filter("filter")?,
+            args.optional_filter("category")?,
+        ) {
+            (Some(_), Some(_)) => {
+                return Err(ToolFailure::input(
+                    "category",
+                    "pass either filter or category (alias), not both",
+                ));
+            }
+            (Some(filter), None) | (None, Some(filter)) => Some(filter),
+            (None, None) => None,
+        };
         let cursor_raw = args.optional_cursor("cursor")?;
         let limit_arg = args.optional_usize("limit", 1, MAX_PAGE_ITEMS)?;
-        let (limit, skip, desktop_cursor) = decode_page_request(cursor_raw, limit_arg, "findings")?;
+        let filter_scope = filter
+            .as_ref()
+            .and_then(|filter| serde_json::to_value(filter).ok())
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "all".to_string());
+        let (limit, skip, desktop_cursor) =
+            decode_page_request(cursor_raw, limit_arg, "findings", &run_id, &filter_scope)?;
 
         let payload = self.forward(DesktopCommand::ListFindings {
-            run_id,
+            run_id: run_id.clone(),
             filter,
             cursor: desktop_cursor.clone(),
         })?;
@@ -826,6 +979,7 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
             .take(limit)
             .map(finding_json)
             .collect();
+        let returned = items.len();
         let plan = PagePlan {
             kind: "findings",
             limit,
@@ -833,10 +987,16 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
             page_cursor: desktop_cursor,
             desktop_next: page.next_cursor,
             available,
+            run_id: run_id.clone(),
+            scope: filter_scope.clone(),
         };
         let data = json!({
             "run_id": safe_id(&page.run_id),
+            "filter": filter_scope,
             "items": items,
+            "limit": limit,
+            "returned": returned,
+            "has_more": false,
             "next_cursor": Value::Null,
         });
         bounded_page_result("list_findings", data, plan)
@@ -848,11 +1008,12 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
         let finding_id = args.required_id("finding_id")?;
         let cursor_raw = args.optional_cursor("cursor")?;
         let limit_arg = args.optional_usize("limit", 1, MAX_PAGE_ITEMS)?;
-        let (limit, skip, desktop_cursor) = decode_page_request(cursor_raw, limit_arg, "evidence")?;
+        let (limit, skip, desktop_cursor) =
+            decode_page_request(cursor_raw, limit_arg, "evidence", &run_id, &finding_id)?;
 
         let payload = self.forward(DesktopCommand::GetFindingEvidence {
-            run_id,
-            finding_id,
+            run_id: run_id.clone(),
+            finding_id: finding_id.clone(),
             cursor: desktop_cursor.clone(),
         })?;
         let DesktopPayload::FindingEvidence { page } = payload else {
@@ -867,6 +1028,7 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
             .take(limit)
             .map(evidence_json)
             .collect();
+        let returned = items.len();
         let plan = PagePlan {
             kind: "evidence",
             limit,
@@ -874,12 +1036,17 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
             page_cursor: desktop_cursor,
             desktop_next: page.next_cursor,
             available,
+            run_id: run_id.clone(),
+            scope: finding_id,
         };
         let data = json!({
             "run_id": safe_id(&page.run_id),
             "finding_id": safe_id(&page.finding_id),
             "evidence_mode": enum_json(&page.evidence_mode),
             "items": items,
+            "limit": limit,
+            "returned": returned,
+            "has_more": false,
             "next_cursor": Value::Null,
         });
         bounded_page_result("get_finding_evidence", data, plan)
@@ -899,18 +1066,161 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
         }
     }
 
+    fn list_pages(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
+        let args = Args::new(args, &["run_id", "cursor", "limit"])?;
+        let run_id = args.required_id("run_id")?;
+        let cursor_raw = args.optional_cursor("cursor")?;
+        let limit_arg = args.optional_usize("limit", 1, MAX_PAGE_ITEMS)?;
+        let (limit, skip, desktop_cursor) =
+            decode_page_request(cursor_raw, limit_arg, "pages", &run_id, "pages")?;
+        let payload = self.forward(DesktopCommand::ListPages {
+            run_id: run_id.clone(),
+            cursor: desktop_cursor.clone(),
+        })?;
+        let DesktopPayload::Pages { page } = payload else {
+            return Err(payload_mismatch("list_pages", &payload));
+        };
+        let available = page.items.len();
+        let items: Vec<Value> = page
+            .items
+            .iter()
+            .skip(skip)
+            .take(limit)
+            .map(page_info_json)
+            .collect();
+        let returned = items.len();
+        let plan = PagePlan {
+            kind: "pages",
+            limit,
+            skip,
+            page_cursor: desktop_cursor,
+            desktop_next: page.next_cursor,
+            available,
+            run_id: run_id.clone(),
+            scope: "pages".to_string(),
+        };
+        let data = json!({
+            "run_id": safe_id(&page.run_id),
+            "items": items,
+            "limit": limit,
+            "returned": returned,
+            "has_more": false,
+            "next_cursor": Value::Null,
+        });
+        bounded_page_result("list_pages", data, plan)
+    }
+
+    fn list_links(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
+        let args = Args::new(args, &["run_id", "cursor", "findings_only", "limit"])?;
+        let run_id = args.required_id("run_id")?;
+        let cursor_raw = args.optional_cursor("cursor")?;
+        let limit_arg = args.optional_usize("limit", 1, MAX_PAGE_ITEMS)?;
+        let findings_only = args.optional_bool("findings_only")?.unwrap_or(false);
+        let scope = if findings_only { "findings" } else { "all" };
+        let (limit, skip, desktop_cursor) =
+            decode_page_request(cursor_raw, limit_arg, "links", &run_id, scope)?;
+        let payload = self.forward(DesktopCommand::ListLinks {
+            run_id: run_id.clone(),
+            cursor: desktop_cursor.clone(),
+            findings_only,
+        })?;
+        let DesktopPayload::Links { page } = payload else {
+            return Err(payload_mismatch("list_links", &payload));
+        };
+        let available = page.items.len();
+        let items: Vec<Value> = page
+            .items
+            .iter()
+            .skip(skip)
+            .take(limit)
+            .map(link_info_json)
+            .collect();
+        let returned = items.len();
+        let plan = PagePlan {
+            kind: "links",
+            limit,
+            skip,
+            page_cursor: desktop_cursor,
+            desktop_next: page.next_cursor,
+            available,
+            run_id: run_id.clone(),
+            scope: scope.to_string(),
+        };
+        let data = json!({
+            "run_id": safe_id(&page.run_id),
+            "findings_only": page.findings_only,
+            "total_occurrences": page.total_occurrences,
+            "matched": page.matched,
+            "items": items,
+            "limit": limit,
+            "returned": returned,
+            "has_more": false,
+            "next_cursor": Value::Null,
+        });
+        bounded_page_result("list_links", data, plan)
+    }
+
+    fn compare_runs(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
+        let args = Args::new(args, &["baseline_run_id", "current_run_id"])?;
+        let baseline_run_id = args.required_id("baseline_run_id")?;
+        let current_run_id = args.required_id("current_run_id")?;
+        let payload = self.forward(DesktopCommand::CompareRuns {
+            baseline_run_id,
+            current_run_id,
+        })?;
+        let DesktopPayload::Comparison { comparison } = payload else {
+            return Err(payload_mismatch("compare_runs", &payload));
+        };
+        Ok(comparison_json(&comparison))
+    }
+
     fn export_crawl(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
-        let args = Args::new(args, &["run_id", "format"])?;
+        let args = Args::new(args, &["run_id", "format", "destination"])?;
         let run_id = args.required_id("run_id")?;
         let format = args.required_export_format("format")?;
-        let payload = self.forward(DesktopCommand::ExportCrawl { run_id, format })?;
-        match payload {
-            DesktopPayload::ExportRequest { request_id, status } => Ok(json!({
-                "request_id": safe_id(&request_id),
-                "status": export_status_json(&status),
-            })),
-            other => Err(payload_mismatch("export_crawl", &other)),
+        let destination = args
+            .optional_str("destination", 1024)?
+            .map(|value| value.trim().to_string());
+        if let Some(value) = &destination
+            && (value.is_empty() || !std::path::Path::new(value).is_absolute())
+        {
+            return Err(ToolFailure::input(
+                "destination",
+                "destination must be an absolute file path (for example /tmp/calmtoad-report.html), or omit it to use the desktop save dialog",
+            ));
         }
+        let payload = self.forward(DesktopCommand::ExportCrawl {
+            run_id,
+            format,
+            destination,
+        })?;
+        let status = match payload {
+            DesktopPayload::ExportRequest { status, .. } => status,
+            DesktopPayload::ExportStatus { status } => status,
+            other => return Err(payload_mismatch("export_crawl", &other)),
+        };
+        let request_id = safe_id(&status.request_id);
+        let state_label = serde_json::to_value(&status.state)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "preparing".to_string());
+        let next = if matches!(
+            status.state,
+            crate::desktop_mcp::ExportState::Completed | crate::desktop_mcp::ExportState::Failed
+        ) {
+            "The export already finished; read its status (state/message) for the outcome."
+                .to_string()
+        } else {
+            format!(
+                "Poll get_export_status with export_request_id \"{request_id}\" and report the actual outcome to the user. Without destination, awaiting_destination means the user must choose a save location in the desktop save dialog."
+            )
+        };
+        Ok(json!({
+            "request_id": request_id,
+            "state": state_label,
+            "status": export_status_json(&status),
+            "next": next,
+        }))
     }
 
     fn get_export_status(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
@@ -1067,6 +1377,10 @@ fn payload_kind(payload: &DesktopPayload) -> &'static str {
         DesktopPayload::Pairing { .. } => "a pairing payload",
         DesktopPayload::CrawlRequest { .. } => "a crawl request payload",
         DesktopPayload::CrawlStatus { .. } => "a crawl status payload",
+        DesktopPayload::Runs { .. } => "a runs payload",
+        DesktopPayload::Pages { .. } => "a pages payload",
+        DesktopPayload::Links { .. } => "a links payload",
+        DesktopPayload::Comparison { .. } => "a comparison payload",
         DesktopPayload::Cancellation { .. } => "a cancellation payload",
         DesktopPayload::CrawlSummary { .. } => "a crawl summary payload",
         DesktopPayload::Findings { .. } => "a findings payload",
@@ -1124,16 +1438,16 @@ impl<'a> Args<'a> {
 
     fn required_url(&self, key: &str) -> Result<String, ToolFailure> {
         let value = self.required_str(key, MAX_URL_CHARS)?;
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
+        if value.trim().is_empty() {
             return Err(ToolFailure::input(key, format!("{key} must not be empty")));
         }
-        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(ToolFailure::input(
                 key,
                 format!("{key} must not contain whitespace or control characters"),
             ));
         }
+        let trimmed = value.as_str();
         let parsed = Url::parse(trimmed)
             .map_err(|_| ToolFailure::input(key, format!("{key} must be an absolute URL")))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -1167,14 +1481,20 @@ impl<'a> Args<'a> {
             None | Some(Value::Null) => Ok(None),
             Some(value) => {
                 let number = value.as_u64().ok_or_else(|| {
-                    ToolFailure::input(key, format!("{key} must be a non-negative integer"))
+                    ToolFailure::input(
+                        key,
+                        format!(
+                            "{key} must be an integer between {min} and {max} (got {})",
+                            json_kind(value)
+                        ),
+                    )
                 })?;
                 let number = usize::try_from(number)
                     .map_err(|_| ToolFailure::input(key, format!("{key} is too large")))?;
                 if number < min || number > max {
                     return Err(ToolFailure::input(
                         key,
-                        format!("{key} must be between {min} and {max}"),
+                        format!("{key} must be between {min} and {max} (got {number})"),
                     ));
                 }
                 Ok(Some(number))
@@ -1243,6 +1563,107 @@ impl<'a> Args<'a> {
         }
     }
 
+    fn optional_bool(&self, key: &str) -> Result<Option<bool>, ToolFailure> {
+        match self.map.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(value)) => Ok(Some(*value)),
+            Some(_) => Err(ToolFailure::input(key, format!("{key} must be a boolean"))),
+        }
+    }
+
+    fn optional_urls(&self) -> Result<Vec<String>, ToolFailure> {
+        let Some(value) = self.map.get("urls") else {
+            return Ok(Vec::new());
+        };
+        if value.is_null() {
+            return Ok(Vec::new());
+        }
+        let Some(array) = value.as_array() else {
+            return Err(ToolFailure::input(
+                "urls",
+                "urls must be an array of absolute http or https URL strings",
+            ));
+        };
+        if array.len() > 5_000 {
+            return Err(ToolFailure::input(
+                "urls",
+                format!("urls supports at most 5000 URLs (got {})", array.len()),
+            ));
+        }
+        let mut urls = Vec::with_capacity(array.len());
+        for (index, item) in array.iter().enumerate() {
+            let Some(text) = item.as_str() else {
+                return Err(ToolFailure::input(
+                    "urls",
+                    format!("urls[{index}] must be a string"),
+                ));
+            };
+            if text.chars().count() > MAX_URL_CHARS {
+                return Err(ToolFailure::input(
+                    "urls",
+                    format!("urls[{index}] must be at most {MAX_URL_CHARS} characters"),
+                ));
+            }
+            urls.push(text.to_string());
+        }
+        Ok(urls)
+    }
+
+    fn optional_extraction_rules(
+        &self,
+    ) -> Result<Vec<crate::extract::ExtractionRule>, ToolFailure> {
+        let Some(value) = self.map.get("extraction_rules") else {
+            return Ok(Vec::new());
+        };
+        if value.is_null() {
+            return Ok(Vec::new());
+        }
+        let mut rules: Vec<crate::extract::ExtractionRule> = serde_json::from_value(value.clone())
+            .map_err(|error| {
+                ToolFailure::input(
+                    "extraction_rules",
+                    format!(
+                        "extraction_rules must be an array of rules with name, selector, output (text or attribute), optional attribute, and mode (first or all): {error}"
+                    ),
+                )
+            })?;
+        for (index, rule) in rules.iter_mut().enumerate() {
+            if rule.id.trim().is_empty() {
+                rule.id = format!("rule-{}", index + 1);
+            }
+        }
+        if rules.len() > crate::extract::MAX_RULES {
+            return Err(ToolFailure::input(
+                "extraction_rules",
+                format!(
+                    "extraction_rules supports at most {} rules (got {})",
+                    crate::extract::MAX_RULES,
+                    rules.len()
+                ),
+            ));
+        }
+        if let Err(errors) = crate::extract::CompiledRules::compile(&rules) {
+            let message = errors
+                .iter()
+                .take(3)
+                .map(|error| {
+                    format!(
+                        "rule {} field {}: {}",
+                        error.index + 1,
+                        error.field,
+                        error.message
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ToolFailure::input(
+                "extraction_rules",
+                format!("extraction_rules are invalid: {message}"),
+            ));
+        }
+        Ok(rules)
+    }
+
     fn required_str(&self, key: &str, max_chars: usize) -> Result<String, ToolFailure> {
         let value = self
             .map
@@ -1277,6 +1698,17 @@ impl<'a> Args<'a> {
     }
 }
 
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "non-integer number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct CursorState {
     v: u8,
@@ -1284,32 +1716,59 @@ struct CursorState {
     l: usize,
     s: usize,
     c: Option<String>,
+    /// Run id the cursor belongs to; a cursor is rejected with any other `run_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r: Option<String>,
+    /// Filter (for `list_findings`) or finding id (for `get_finding_evidence`) the cursor
+    /// belongs to; a cursor is rejected with any other query scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    f: Option<String>,
 }
 
 fn decode_page_request(
     cursor: Option<String>,
     limit: Option<usize>,
     kind: &str,
+    run_id: &str,
+    scope: &str,
 ) -> Result<(usize, usize, Option<String>), ToolFailure> {
+    let invalid = || ToolFailure::input("cursor", "cursor is invalid or expired");
     let Some(cursor) = cursor else {
         return Ok((limit.unwrap_or(DEFAULT_PAGE_ITEMS), 0, None));
     };
     let bytes = URL_SAFE_NO_PAD
         .decode(cursor.as_bytes())
-        .map_err(|_| ToolFailure::input("cursor", "cursor is invalid or expired"))?;
-    let state: CursorState = serde_json::from_slice(&bytes)
-        .map_err(|_| ToolFailure::input("cursor", "cursor is invalid or expired"))?;
+        .map_err(|_| invalid())?;
+    let state: CursorState = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     if state.v != CURSOR_VERSION || state.k != kind {
-        return Err(ToolFailure::input("cursor", "cursor is invalid or expired"));
+        return Err(invalid());
     }
     if state.l == 0 || state.l > MAX_PAGE_ITEMS || state.s > MAX_CURSOR_SKIP {
-        return Err(ToolFailure::input("cursor", "cursor is invalid or expired"));
+        return Err(invalid());
     }
     if let Some(desktop_cursor) = &state.c
         && (desktop_cursor.chars().count() > MAX_CURSOR_CHARS
             || desktop_cursor.chars().any(char::is_control))
     {
-        return Err(ToolFailure::input("cursor", "cursor is invalid or expired"));
+        return Err(invalid());
+    }
+    if state.r.as_deref() != Some(run_id) || state.f.as_deref() != Some(scope) {
+        let scope_hint = match kind {
+            "findings" => Some("the filter"),
+            "evidence" => Some("the finding_id"),
+            "links" => Some("findings_only"),
+            _ => None,
+        };
+        let message = match scope_hint {
+            Some(hint) => format!(
+                "cursor does not belong to this run_id or {hint}; omit cursor to restart from the first page"
+            ),
+            None => {
+                "cursor does not belong to this run_id; omit cursor to restart from the first page"
+                    .to_string()
+            }
+        };
+        return Err(ToolFailure::input("cursor", message));
     }
     Ok((limit.unwrap_or(state.l), state.s, state.c))
 }
@@ -1326,6 +1785,8 @@ struct PagePlan {
     page_cursor: Option<String>,
     desktop_next: Option<String>,
     available: usize,
+    run_id: String,
+    scope: String,
 }
 
 impl PagePlan {
@@ -1344,6 +1805,8 @@ impl PagePlan {
             l: self.limit,
             s: skip,
             c: desktop_cursor,
+            r: Some(self.run_id.clone()),
+            f: Some(self.scope.clone()),
         })
     }
 }
@@ -1354,10 +1817,13 @@ fn bounded_page_result(tool: &str, mut data: Value, plan: PagePlan) -> Result<Va
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     loop {
+        let next = plan.cursor_after(kept);
         if let Some(object) = data.as_object_mut() {
+            object.insert("returned".into(), Value::from(kept));
+            object.insert("has_more".into(), Value::Bool(next.is_some()));
             object.insert(
                 "next_cursor".into(),
-                plan.cursor_after(kept).map_or(Value::Null, Value::String),
+                next.map_or(Value::Null, Value::String),
             );
         }
         let result = tool_success(tool, data.clone());
@@ -1446,7 +1912,7 @@ fn crawl_status_json(status: &CrawlStatus) -> Value {
         "site": safe_url_or_text(&status.site),
         "page_limit": status.page_limit,
         "captured_pages": status.captured_pages,
-        "stop_reason": status.stop_reason.as_deref().map(|value| safe_text(value, MAX_MESSAGE_CHARS)),
+        "stop_reason": status.stop_reason.as_deref().map(|value| plain_text(value, MAX_MESSAGE_CHARS)),
     })
 }
 
@@ -1455,16 +1921,20 @@ fn crawl_summary_json(summary: &CrawlSummary) -> Value {
         "run_id": safe_id(&summary.run_id),
         "site": safe_url_or_text(&summary.site),
         "page_limit": summary.page_limit,
-        "outcome": safe_text(&summary.outcome, MAX_MESSAGE_CHARS),
+        "captured_pages": summary.counts.pages,
+        "outcome": plain_text(&summary.outcome, MAX_MESSAGE_CHARS),
         "counts": counts_json(&summary.counts),
+        "unique_counts": unique_counts_json(&summary.counts),
+        "counts_note": "counts sums each finding's affected_urls per category (an aggregate or bot finding counts the URLs it implicates once, not its bot/file tally); unique_counts is the distinct affected URL count per category (overlapping findings counted once). captured_pages is the number of pages that returned an HTTP response. See each finding's affected/unit for its own count.",
         "coverage": {
             "incomplete": summary.coverage.incomplete,
+            "status": if summary.coverage.incomplete { "partial" } else { "complete" },
             "notes": summary
                 .coverage
                 .notes
                 .iter()
                 .take(MAX_COVERAGE_NOTES)
-                .map(|note| safe_text(note, MAX_MESSAGE_CHARS))
+                .map(|note| plain_text(note, MAX_MESSAGE_CHARS))
                 .collect::<Vec<_>>(),
         },
         "findings": summary
@@ -1472,19 +1942,32 @@ fn crawl_summary_json(summary: &CrawlSummary) -> Value {
             .iter()
             .take(64)
             .map(|finding| json!({
+                "id": safe_id(&format!("{}:{}", summary.run_id, finding.key)),
                 "key": safe_id(&finding.key),
                 "category": enum_json(&finding.category),
-                "title": safe_text(&finding.title, MAX_TITLE_CHARS),
+                "title": plain_text(&finding.title, MAX_TITLE_CHARS),
+                "affected": finding.affected,
+                "unit": plain_text(&finding.unit, 32),
                 "affected_urls": finding.affected_urls,
                 "priority": enum_json(&finding.priority),
             }))
             .collect::<Vec<_>>(),
+        "started_utc": summary.started_utc.as_deref().map(|value| plain_text(value, 64)),
+        "finished_utc": summary.finished_utc.as_deref().map(|value| plain_text(value, 64)),
+        "stop_reason": summary.stop_reason.as_deref().map(|value| plain_text(value, MAX_MESSAGE_CHARS)),
+        "capture": plain_text(&summary.capture, 16),
+        "accessibility_checked": summary.accessibility_checked,
+        "external_links_checked": summary.external_links_checked,
+        "depth": summary.depth,
+        "use_sitemaps": summary.use_sitemaps,
+        "url_list_mode": summary.url_list_mode,
+        "submitted_urls": summary.submitted_urls,
+        "extraction_rules": summary.extraction_rules.iter().take(20).map(|name| plain_text(name, 80)).collect::<Vec<_>>(),
     })
 }
 
 fn counts_json(counts: &OverviewCounts) -> Value {
     json!({
-        "pages": counts.pages,
         "response": counts.response,
         "indexing": counts.indexing,
         "titles": counts.titles,
@@ -1500,20 +1983,39 @@ fn counts_json(counts: &OverviewCounts) -> Value {
     })
 }
 
+fn unique_counts_json(counts: &OverviewCounts) -> Value {
+    json!({
+        "response": counts.response_unique,
+        "indexing": counts.indexing_unique,
+        "titles": counts.titles_unique,
+        "meta_descriptions": counts.meta_descriptions_unique,
+        "h1": counts.h1_unique,
+        "canonicals": counts.canonicals_unique,
+        "images": counts.images_unique,
+        "links": counts.links_unique,
+        "sitemaps": counts.sitemaps_unique,
+        "accessibility": counts.accessibility_unique,
+        "structured_data": counts.structured_data_unique,
+        "content": counts.content_unique,
+    })
+}
+
 fn finding_json(finding: &FindingSummary) -> Value {
     json!({
         "id": safe_id(&finding.id),
         "category": enum_json(&finding.category),
         "url": safe_url(&finding.url),
-        "title": finding.title.as_deref().map(|title| safe_text(title, MAX_TITLE_CHARS)),
-        "summary": safe_text(&finding.summary, MAX_SUMMARY_CHARS),
+        "title": finding.title.as_deref().map(|title| plain_text(title, MAX_TITLE_CHARS)),
+        "summary": plain_text(&finding.summary, MAX_SUMMARY_CHARS),
+        "affected": finding.affected,
+        "unit": plain_text(&finding.unit, 32),
         "affected_urls": finding.affected_urls,
         "priority": enum_json(&finding.priority),
         "fix_steps": finding
             .fix_steps
             .iter()
             .take(8)
-            .map(|step| safe_text(step, MAX_FACT_VALUE_CHARS))
+            .map(|step| plain_text(step, MAX_FACT_VALUE_CHARS))
             .collect::<Vec<_>>(),
         "evidence_mode": enum_json(&finding.evidence_mode),
     })
@@ -1532,13 +2034,127 @@ fn evidence_json(evidence: &UrlEvidence) -> Value {
 }
 
 fn fact_json(fact: &EvidenceFact) -> Value {
-    let label = safe_text(&fact.label, MAX_FACT_LABEL_CHARS);
+    let label = plain_text(&fact.label, MAX_FACT_LABEL_CHARS);
     let value = if label_is_sensitive(&fact.label) {
         "[redacted: credential]".to_string()
     } else {
-        safe_text(&fact.value, MAX_FACT_VALUE_CHARS)
+        plain_text(&fact.value, MAX_FACT_VALUE_CHARS)
     };
     json!({ "label": label, "value": value })
+}
+
+fn page_extraction_json(extraction: &crate::desktop_mcp::PageExtraction) -> Value {
+    json!({
+        "rule_id": safe_id(&extraction.rule_id),
+        "name": plain_text(&extraction.name, MAX_FACT_LABEL_CHARS),
+        "state": plain_text(&extraction.state, 64),
+        "values": extraction.values.iter().take(100).map(|value| plain_text(value, MAX_FACT_VALUE_CHARS)).collect::<Vec<_>>(),
+        "limited": extraction.limited,
+    })
+}
+
+fn page_info_json(page: &crate::desktop_mcp::PageInfo) -> Value {
+    json!({
+        "url": safe_url(&page.url),
+        "status": page.status,
+        "content_type": plain_text(&page.content_type, 128),
+        "title": plain_text(&page.title, MAX_TITLE_CHARS),
+        "meta_description": plain_text(&page.meta_description, MAX_SUMMARY_CHARS),
+        "h1s": page.h1s.iter().take(32).map(|h1| plain_text(h1, MAX_FACT_VALUE_CHARS)).collect::<Vec<_>>(),
+        "h1_count": page.h1_count,
+        "canonical": safe_url(&page.canonical),
+        "words": page.words,
+        "depth": page.depth,
+        "indexability": plain_text(&page.indexability, 64),
+        "og_title": plain_text(&page.og_title, MAX_TITLE_CHARS),
+        "og_description": plain_text(&page.og_description, MAX_SUMMARY_CHARS),
+        "og_image": safe_url(&page.og_image),
+        "html_lang": plain_text(&page.html_lang, 64),
+        "images": page.images,
+        "images_missing_alt": page.images_missing_alt,
+        "error": plain_text(&page.error, MAX_MESSAGE_CHARS),
+        "in_sitemap": page.in_sitemap,
+        "extraction": page.extraction.iter().take(20).map(page_extraction_json).collect::<Vec<_>>(),
+        "accessibility_state": plain_text(&page.accessibility_state, 64),
+        "accessibility_violations": page.accessibility_violations,
+        "accessibility_needs_review": page.accessibility_needs_review,
+    })
+}
+
+fn link_info_json(link: &crate::desktop_mcp::LinkInfo) -> Value {
+    json!({
+        "source_url": safe_url(&link.source_url),
+        "raw_href": plain_text(&link.raw_href, MAX_URL_CHARS),
+        "resolved_url": safe_url(&link.resolved_url),
+        "anchor": plain_text(&link.anchor, MAX_TITLE_CHARS),
+        "fragment": plain_text(&link.fragment, MAX_ID_CHARS),
+        "stage": plain_text(&link.stage, 32),
+        "state": plain_text(&link.state, 32),
+        "reason": plain_text(&link.reason, MAX_MESSAGE_CHARS),
+        "status": link.status,
+        "final_url": safe_url(&link.final_url),
+        "redirect_chain": link.redirect_chain.iter().take(10).map(|url| safe_url(url)).collect::<Vec<_>>(),
+        "skip_reason": plain_text(&link.skip_reason, MAX_MESSAGE_CHARS),
+        "is_finding": link.is_finding,
+        "is_incomplete": link.is_incomplete,
+    })
+}
+
+fn compare_finding_json(finding: &crate::desktop_mcp::CompareFinding) -> Value {
+    json!({
+        "key": safe_id(&finding.key),
+        "category": enum_json(&finding.category),
+        "title": plain_text(&finding.title, MAX_TITLE_CHARS),
+        "priority": enum_json(&finding.priority),
+        "affected": finding.affected,
+        "unit": plain_text(&finding.unit, 32),
+        "affected_urls": finding.affected_urls,
+    })
+}
+
+fn comparison_json(comparison: &crate::desktop_mcp::RunComparison) -> Value {
+    json!({
+        "baseline_run_id": safe_id(&comparison.baseline_run_id),
+        "current_run_id": safe_id(&comparison.current_run_id),
+        "baseline_site": safe_url_or_text(&comparison.baseline_site),
+        "current_site": safe_url_or_text(&comparison.current_site),
+        "sites_match": comparison.sites_match,
+        "baseline_outcome": plain_text(&comparison.baseline_outcome, MAX_MESSAGE_CHARS),
+        "current_outcome": plain_text(&comparison.current_outcome, MAX_MESSAGE_CHARS),
+        "baseline_captured_pages": comparison.baseline_captured_pages,
+        "current_captured_pages": comparison.current_captured_pages,
+        "page_delta": comparison.page_delta,
+        "baseline_findings": comparison.baseline_findings,
+        "current_findings": comparison.current_findings,
+        "finding_delta": comparison.finding_delta,
+        "coverage": {
+            "baseline_incomplete": comparison.coverage.baseline_incomplete,
+            "current_incomplete": comparison.coverage.current_incomplete,
+            "baseline_notes": comparison.coverage.baseline_notes.iter().take(MAX_COVERAGE_NOTES).map(|note| plain_text(note, MAX_MESSAGE_CHARS)).collect::<Vec<_>>(),
+            "current_notes": comparison.coverage.current_notes.iter().take(MAX_COVERAGE_NOTES).map(|note| plain_text(note, MAX_MESSAGE_CHARS)).collect::<Vec<_>>(),
+            "baseline_page_limit": comparison.coverage.baseline_page_limit,
+            "current_page_limit": comparison.coverage.current_page_limit,
+        },
+        "added": comparison.added.iter().map(compare_finding_json).collect::<Vec<_>>(),
+        "removed": comparison.removed.iter().map(compare_finding_json).collect::<Vec<_>>(),
+        "changed": comparison.changed.iter().map(|finding| json!({
+            "key": safe_id(&finding.key),
+            "category": enum_json(&finding.category),
+            "title": plain_text(&finding.title, MAX_TITLE_CHARS),
+            "priority": enum_json(&finding.priority),
+            "baseline_affected": finding.baseline_affected,
+            "current_affected": finding.current_affected,
+            "baseline_affected_urls": finding.baseline_affected_urls,
+            "current_affected_urls": finding.current_affected_urls,
+            "added_urls": finding.added_urls.iter().map(|url| safe_url(url)).collect::<Vec<_>>(),
+            "removed_urls": finding.removed_urls.iter().map(|url| safe_url(url)).collect::<Vec<_>>(),
+            "added_urls_total": finding.added_urls_total,
+            "removed_urls_total": finding.removed_urls_total,
+        })).collect::<Vec<_>>(),
+        "unchanged": comparison.unchanged,
+        "warning": comparison.warning.as_deref().map(|value| plain_text(value, MAX_MESSAGE_CHARS)),
+        "next": "Use unaffected findings as unchanged; added_urls/removed_urls list up to 25 each (see *_total for full counts) and are URL-set differences between the retained evidence for each finding key. Check warning and coverage: different sites, different options, or partial coverage can change findings without a site change.",
+    })
 }
 
 fn export_status_json(status: &ExportStatus) -> Value {
@@ -1547,7 +2163,7 @@ fn export_status_json(status: &ExportStatus) -> Value {
         "run_id": safe_id(&status.run_id),
         "format": enum_json(&status.format),
         "state": enum_json(&status.state),
-        "message": status.message.as_deref().map(|message| safe_text(message, MAX_MESSAGE_CHARS)),
+        "message": status.message.as_deref().map(|message| plain_text(message, MAX_MESSAGE_CHARS)),
     })
 }
 
@@ -1556,14 +2172,14 @@ fn enum_json<T: Serialize>(value: &T) -> Value {
 }
 
 fn safe_id(value: &str) -> String {
-    safe_text(value, MAX_ID_CHARS)
+    plain_text(value, MAX_ID_CHARS)
 }
 
 fn safe_url_or_text(value: &str) -> String {
     if value.contains("://") {
         safe_url(value)
     } else {
-        safe_text(value, MAX_URL_CHARS)
+        plain_text(value, MAX_URL_CHARS)
     }
 }
 
@@ -1657,7 +2273,15 @@ fn label_is_sensitive(label: &str) -> bool {
         "credential",
         "password",
         "secret",
-        "token",
+        "access token",
+        "refresh token",
+        "auth token",
+        "session token",
+        "api token",
+        "bearer token",
+        "csrf token",
+        "id token",
+        "token=",
         "api key",
         "apikey",
         "private key",
@@ -1716,6 +2340,31 @@ fn safe_text(value: &str, max_chars: usize) -> String {
     }
     if looks_like_credential(value) {
         return "[redacted: credential]".into();
+    }
+    clean_text(value, max_chars)
+}
+
+fn escape_html_markup(value: &str) -> String {
+    let mut output = String::with_capacity(value.len() + 16);
+    for character in value.chars() {
+        match character {
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            other => output.push(other),
+        }
+    }
+    output
+}
+
+/// Plain text for structured tool data. Credentials are still redacted, but tag-like prose
+/// such as `<h1>` or `<lastmod>` is escaped instead of replacing the whole string with
+/// `[redacted: html]`, so advice, findings, and evidence stay readable to agents.
+fn plain_text(value: &str, max_chars: usize) -> String {
+    if looks_like_credential(value) {
+        return "[redacted: credential]".into();
+    }
+    if contains_html_markup(value) {
+        return clean_text(&escape_html_markup(value), max_chars);
     }
     clean_text(value, max_chars)
 }
@@ -1868,19 +2517,365 @@ fn trim_line_ending(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-/// Output schema shared by every tool. Every result carries `structuredContent` matching this
-/// envelope: `{ ok: true, data: {...} }` on success, or `{ ok: false, error: {...} }` with
-/// `isError: true` on failure.
-pub(crate) fn tool_output_schema() -> Value {
+fn schema_str() -> Value {
+    json!({ "type": "string" })
+}
+
+fn schema_nullable_str() -> Value {
+    json!({ "type": ["string", "null"] })
+}
+
+fn schema_uint() -> Value {
+    json!({ "type": "integer", "minimum": 0 })
+}
+
+fn schema_bool() -> Value {
+    json!({ "type": "boolean" })
+}
+
+fn schema_object(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+    })
+}
+
+fn schema_array(items: Value) -> Value {
+    json!({ "type": "array", "items": items })
+}
+
+fn schema_finding_count() -> Value {
+    schema_object(
+        json!({
+            "id": schema_str(),
+            "key": schema_str(),
+            "category": schema_str(),
+            "title": schema_str(),
+            "affected": schema_uint(),
+            "unit": schema_str(),
+            "affected_urls": schema_uint(),
+            "priority": { "type": "string", "enum": ["fix_first", "fix_next", "polish"] },
+        }),
+        &[
+            "id",
+            "key",
+            "category",
+            "title",
+            "affected",
+            "unit",
+            "affected_urls",
+            "priority",
+        ],
+    )
+}
+
+fn schema_finding() -> Value {
+    schema_object(
+        json!({
+            "id": schema_str(),
+            "category": schema_str(),
+            "url": schema_str(),
+            "title": schema_nullable_str(),
+            "summary": schema_str(),
+            "affected": schema_uint(),
+            "unit": schema_str(),
+            "affected_urls": schema_uint(),
+            "priority": { "type": "string", "enum": ["fix_first", "fix_next", "polish"] },
+            "fix_steps": schema_array(schema_str()),
+            "evidence_mode": { "type": "string", "enum": ["urls", "summary_only"] },
+        }),
+        &[
+            "id",
+            "category",
+            "url",
+            "summary",
+            "affected",
+            "unit",
+            "affected_urls",
+            "priority",
+            "fix_steps",
+            "evidence_mode",
+        ],
+    )
+}
+
+fn schema_fact() -> Value {
+    schema_object(
+        json!({ "label": schema_str(), "value": schema_str() }),
+        &["label", "value"],
+    )
+}
+
+fn schema_evidence_item() -> Value {
+    schema_object(
+        json!({ "url": schema_str(), "facts": schema_array(schema_fact()) }),
+        &["url", "facts"],
+    )
+}
+
+fn schema_status() -> Value {
+    schema_object(
+        json!({
+            "request_id": schema_str(),
+            "state": { "type": "string", "enum": ["pending_approval", "declined", "expired", "running", "completed", "stopped", "failed"] },
+            "run_id": schema_nullable_str(),
+            "site": schema_str(),
+            "page_limit": schema_uint(),
+            "captured_pages": schema_uint(),
+            "stop_reason": schema_nullable_str(),
+        }),
+        &[
+            "request_id",
+            "state",
+            "site",
+            "page_limit",
+            "captured_pages",
+        ],
+    )
+}
+
+fn schema_run_info() -> Value {
+    schema_object(
+        json!({
+            "run_id": schema_str(),
+            "site": schema_str(),
+            "outcome": schema_str(),
+            "page_limit": schema_uint(),
+            "captured_pages": schema_uint(),
+            "findings_count": schema_uint(),
+            "affected_urls": schema_uint(),
+            "fix_first": schema_uint(),
+            "fix_next": schema_uint(),
+            "polish": schema_uint(),
+            "is_current": schema_bool(),
+            "started_utc": schema_nullable_str(),
+            "finished_utc": schema_nullable_str(),
+            "stop_reason": schema_nullable_str(),
+            "capture": schema_str(),
+            "accessibility_checked": schema_bool(),
+            "external_links_checked": schema_bool(),
+        }),
+        &[
+            "run_id",
+            "site",
+            "outcome",
+            "page_limit",
+            "captured_pages",
+            "findings_count",
+            "is_current",
+        ],
+    )
+}
+
+fn schema_export_status() -> Value {
+    schema_object(
+        json!({
+            "request_id": schema_str(),
+            "run_id": schema_str(),
+            "format": { "type": "string", "enum": ["csv", "html"] },
+            "state": { "type": "string", "enum": ["preparing", "awaiting_destination", "writing", "completed", "cancelled", "failed"] },
+            "message": schema_nullable_str(),
+        }),
+        &["request_id", "run_id", "format", "state"],
+    )
+}
+
+fn schema_page_info() -> Value {
+    schema_object(
+        json!({
+            "url": schema_str(),
+            "status": schema_uint(),
+            "content_type": schema_str(),
+            "title": schema_str(),
+            "meta_description": schema_str(),
+            "h1s": schema_array(schema_str()),
+            "h1_count": schema_uint(),
+            "canonical": schema_str(),
+            "words": schema_uint(),
+            "depth": schema_uint(),
+            "indexability": schema_str(),
+            "og_title": schema_str(),
+            "og_description": schema_str(),
+            "og_image": schema_str(),
+            "html_lang": schema_str(),
+            "images": schema_uint(),
+            "images_missing_alt": schema_uint(),
+            "error": schema_str(),
+            "in_sitemap": schema_bool(),
+            "extraction": schema_array(schema_object(
+                json!({
+                    "rule_id": schema_str(),
+                    "name": schema_str(),
+                    "state": schema_str(),
+                    "values": schema_array(schema_str()),
+                    "limited": schema_bool(),
+                }),
+                &["rule_id", "state", "values"],
+            )),
+            "accessibility_state": schema_str(),
+            "accessibility_violations": schema_uint(),
+            "accessibility_needs_review": schema_uint(),
+        }),
+        &[
+            "url",
+            "status",
+            "content_type",
+            "title",
+            "canonical",
+            "words",
+            "depth",
+            "indexability",
+        ],
+    )
+}
+
+fn schema_link_info() -> Value {
+    schema_object(
+        json!({
+            "source_url": schema_str(),
+            "raw_href": schema_str(),
+            "resolved_url": schema_str(),
+            "anchor": schema_str(),
+            "fragment": schema_str(),
+            "stage": schema_str(),
+            "state": schema_str(),
+            "reason": schema_str(),
+            "status": { "type": ["integer", "null"] },
+            "final_url": schema_str(),
+            "redirect_chain": schema_array(schema_str()),
+            "skip_reason": schema_str(),
+            "is_finding": schema_bool(),
+            "is_incomplete": schema_bool(),
+        }),
+        &[
+            "source_url",
+            "raw_href",
+            "resolved_url",
+            "anchor",
+            "state",
+            "is_finding",
+            "is_incomplete",
+        ],
+    )
+}
+
+fn schema_compare_finding() -> Value {
+    schema_object(
+        json!({
+            "key": schema_str(),
+            "category": schema_str(),
+            "title": schema_str(),
+            "priority": schema_str(),
+            "affected": schema_uint(),
+            "unit": schema_str(),
+            "affected_urls": schema_uint(),
+        }),
+        &[
+            "key",
+            "category",
+            "title",
+            "priority",
+            "affected",
+            "unit",
+            "affected_urls",
+        ],
+    )
+}
+
+fn schema_comparison() -> Value {
+    schema_object(
+        json!({
+            "baseline_run_id": schema_str(),
+            "current_run_id": schema_str(),
+            "baseline_site": schema_str(),
+            "current_site": schema_str(),
+            "sites_match": schema_bool(),
+            "baseline_outcome": schema_str(),
+            "current_outcome": schema_str(),
+            "baseline_captured_pages": schema_uint(),
+            "current_captured_pages": schema_uint(),
+            "page_delta": { "type": "integer" },
+            "baseline_findings": schema_uint(),
+            "current_findings": schema_uint(),
+            "finding_delta": { "type": "integer" },
+            "coverage": schema_object(
+                json!({
+                    "baseline_incomplete": schema_bool(),
+                    "current_incomplete": schema_bool(),
+                    "baseline_notes": schema_array(schema_str()),
+                    "current_notes": schema_array(schema_str()),
+                    "baseline_page_limit": schema_uint(),
+                    "current_page_limit": schema_uint(),
+                }),
+                &["baseline_incomplete", "current_incomplete"],
+            ),
+            "added": schema_array(schema_compare_finding()),
+            "removed": schema_array(schema_compare_finding()),
+            "changed": schema_array(schema_object(
+                json!({
+                    "key": schema_str(),
+                    "category": schema_str(),
+                    "title": schema_str(),
+                    "priority": schema_str(),
+                    "baseline_affected": schema_uint(),
+                    "current_affected": schema_uint(),
+                    "baseline_affected_urls": schema_uint(),
+                    "current_affected_urls": schema_uint(),
+                    "added_urls": schema_array(schema_str()),
+                    "removed_urls": schema_array(schema_str()),
+                    "added_urls_total": schema_uint(),
+                    "removed_urls_total": schema_uint(),
+                }),
+                &["key", "baseline_affected", "current_affected", "added_urls_total", "removed_urls_total"],
+            )),
+            "unchanged": schema_uint(),
+            "warning": schema_nullable_str(),
+            "next": schema_str(),
+        }),
+        &[
+            "baseline_run_id",
+            "current_run_id",
+            "sites_match",
+            "page_delta",
+            "finding_delta",
+            "added",
+            "removed",
+            "changed",
+            "unchanged",
+        ],
+    )
+}
+
+pub(super) fn tool_output_schema_for(data: Value) -> Value {
     json!({
         "type": "object",
         "properties": {
             "ok": { "type": "boolean" },
-            "data": { "type": "object" },
+            "data": data,
             "error": {
                 "type": "object",
                 "properties": {
-                    "code": { "type": "string" },
+                    "code": {
+                        "type": "string",
+                        "enum": [
+                            "invalid_params",
+                            "invalid_request",
+                            "unsupported_version",
+                            "unauthenticated",
+                            "disconnected",
+                            "app_unavailable",
+                            "app_not_running",
+                            "mcp_disabled",
+                            "busy",
+                            "declined",
+                            "expired",
+                            "stale_run",
+                            "not_found",
+                            "unsupported",
+                            "internal",
+                        ],
+                    },
                     "message": { "type": "string" },
                     "field": { "type": "string" },
                 },
@@ -1893,12 +2888,146 @@ pub(crate) fn tool_output_schema() -> Value {
 }
 
 fn tool_definitions() -> Vec<Value> {
-    let output_schema = tool_output_schema();
+    let summary_data = schema_object(
+        json!({
+            "summary": schema_object(
+                json!({
+                    "run_id": schema_str(),
+                    "site": schema_str(),
+                    "page_limit": schema_uint(),
+                    "captured_pages": schema_uint(),
+                    "outcome": schema_str(),
+                    "counts": schema_object(
+                        json!({
+                            "response": schema_uint(), "indexing": schema_uint(), "titles": schema_uint(),
+                            "meta_descriptions": schema_uint(), "h1": schema_uint(), "canonicals": schema_uint(),
+                            "images": schema_uint(), "links": schema_uint(), "sitemaps": schema_uint(),
+                            "accessibility": schema_uint(), "structured_data": schema_uint(), "content": schema_uint(),
+                        }),
+                        &[],
+                    ),
+                    "unique_counts": schema_object(
+                        json!({
+                            "response": schema_uint(), "indexing": schema_uint(), "titles": schema_uint(),
+                            "meta_descriptions": schema_uint(), "h1": schema_uint(), "canonicals": schema_uint(),
+                            "images": schema_uint(), "links": schema_uint(), "sitemaps": schema_uint(),
+                            "accessibility": schema_uint(), "structured_data": schema_uint(), "content": schema_uint(),
+                        }),
+                        &[],
+                    ),
+                    "counts_note": schema_str(),
+                    "coverage": schema_object(
+                        json!({
+                            "incomplete": schema_bool(),
+                            "status": { "type": "string", "enum": ["complete", "partial"] },
+                            "notes": schema_array(schema_str()),
+                        }),
+                        &["incomplete", "status", "notes"],
+                    ),
+                    "findings": schema_array(schema_finding_count()),
+                    "started_utc": schema_nullable_str(),
+                    "finished_utc": schema_nullable_str(),
+                    "stop_reason": schema_nullable_str(),
+                    "capture": schema_str(),
+                    "accessibility_checked": schema_bool(),
+                    "external_links_checked": schema_bool(),
+                    "depth": schema_uint(),
+                    "use_sitemaps": schema_bool(),
+                    "url_list_mode": schema_bool(),
+                    "submitted_urls": schema_uint(),
+                    "extraction_rules": schema_array(schema_str()),
+                }),
+                &["run_id", "site", "page_limit", "captured_pages", "outcome", "counts", "unique_counts", "coverage", "findings"],
+            ),
+        }),
+        &["summary"],
+    );
+    let listing_data = |extra: Value, required: &[&str]| {
+        let mut properties = json!({
+            "run_id": schema_str(),
+            "items": schema_array(schema_finding()),
+            "limit": schema_uint(),
+            "returned": schema_uint(),
+            "has_more": schema_bool(),
+            "next_cursor": schema_nullable_str(),
+        });
+        if let (Some(object), Some(add)) = (properties.as_object_mut(), extra.as_object()) {
+            for (key, value) in add {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+        schema_object(properties, required)
+    };
+    let evidence_data = schema_object(
+        json!({
+            "run_id": schema_str(),
+            "finding_id": schema_str(),
+            "evidence_mode": { "type": "string", "enum": ["urls", "summary_only"] },
+            "items": schema_array(schema_evidence_item()),
+            "limit": schema_uint(),
+            "returned": schema_uint(),
+            "has_more": schema_bool(),
+            "next_cursor": schema_nullable_str(),
+        }),
+        &[
+            "run_id",
+            "finding_id",
+            "evidence_mode",
+            "items",
+            "limit",
+            "returned",
+            "has_more",
+            "next_cursor",
+        ],
+    );
+    let pages_data = schema_object(
+        json!({
+            "run_id": schema_str(),
+            "items": schema_array(schema_page_info()),
+            "limit": schema_uint(),
+            "returned": schema_uint(),
+            "has_more": schema_bool(),
+            "next_cursor": schema_nullable_str(),
+        }),
+        &[
+            "run_id",
+            "items",
+            "limit",
+            "returned",
+            "has_more",
+            "next_cursor",
+        ],
+    );
+    let links_data = schema_object(
+        json!({
+            "run_id": schema_str(),
+            "findings_only": schema_bool(),
+            "total_occurrences": schema_uint(),
+            "matched": schema_uint(),
+            "items": schema_array(schema_link_info()),
+            "limit": schema_uint(),
+            "returned": schema_uint(),
+            "has_more": schema_bool(),
+            "next_cursor": schema_nullable_str(),
+        }),
+        &[
+            "run_id",
+            "findings_only",
+            "total_occurrences",
+            "matched",
+            "items",
+            "limit",
+            "returned",
+            "has_more",
+            "next_cursor",
+        ],
+    );
+    let run_id_description = "Run id from start_crawl, get_crawl_status, or list_runs.";
     vec![
         json!({
             "name": "start_crawl",
             "title": "Start crawl",
-            "description": "Start an HTML crawl of one host in Calm Toad. Reusing request_key for the same crawl lets the desktop deduplicate retries. A new crawl replaces the current run; the response reports replaces_run_id, and Calm Toad keeps the current run plus the three most recent replaced runs readable by run_id. Read any prior run before starting the next crawl.",
+            "description": "Start a crawl of one host in the open Calm Toad desktop app. Defaults to HTML capture with depth 3, sitemap URLs on, external link checks off, accessibility off, and no extraction rules. Optional fields override those per run: capture (\"html\" or \"browser\"), depth (0-10), use_sitemaps, check_external_links, check_accessibility (requires capture \"browser\"; runs the axe WCAG audit after each Browser render), and extraction_rules (up to 20 CSS extraction rules), or urls (audit a submitted URL list inside the seed host scope instead of following links). Browser capture needs a Chrome or Chromium already chosen in the desktop app. Reusing request_key with the same seed_url, page_limit, and options returns the original crawl request (deduplicated: true) while its run is retained; reusing it with different parameters is an error. Use a fresh request_key for a new crawl. A new crawl replaces the current run: replaces_run_id names the run that just became archived, and Calm Toad keeps the current run plus the three most recent replaced runs readable by run_id (see list_runs). Read any prior run's results before starting the next crawl. A seed fetch can fail; inspect status, summary, and coverage before treating a run as an audit.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1908,7 +3037,7 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "format": "uri",
                         "maxLength": MAX_URL_CHARS,
-                        "description": "Absolute http or https URL to crawl.",
+                        "description": "Absolute http or https URL to crawl. No surrounding whitespace.",
                     },
                     "page_limit": {
                         "type": "integer",
@@ -1921,11 +3050,73 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_ID_CHARS,
-                        "description": "Client-generated idempotency key for this crawl request.",
+                        "description": "Client-generated idempotency key for this crawl (for example a UUID or short label). Retrying with the same key, seed_url, page_limit, and options returns the original request while its run is retained; different parameters with the same key are an error.",
+                    },
+                    "capture": {
+                        "type": "string",
+                        "enum": ["html", "browser"],
+                        "default": "html",
+                        "description": "Capture mode. \"html\" reads the server response. \"browser\" renders each page in the locally chosen Chrome/Chromium first and can run the accessibility audit.",
+                    },
+                    "depth": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10,
+                        "default": 3,
+                        "description": "Maximum link depth from the seed URL (0 crawls only the seed). Defaults to 3.",
+                    },
+                    "use_sitemaps": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Schedule URLs from the site's sitemaps as entry points. Defaults to true.",
+                    },
+                    "check_external_links": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "After the page crawl, check observed external anchors and document downloads (bounded). Defaults to false.",
+                    },
+                    "check_accessibility": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Run the bundled axe WCAG audit after each Browser capture. Requires capture \"browser\"; defaults to false.",
+                    },
+                    "urls": {
+                        "type": "array",
+                        "maxItems": 5000,
+                        "items": { "type": "string", "maxLength": MAX_URL_CHARS },
+                        "description": "Audit this submitted URL list instead of discovering links: each URL must stay inside the seed_url host/scheme/port scope. URLs are checked in order under page_limit; blocked, invalid, duplicate, and unchecked rows are reported by the desktop Coverage tab, while checked rows produce the usual pages, findings, evidence, and reports.",
+                    },
+                    "extraction_rules": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "description": "Custom CSS extraction rules evaluated on each captured page. Each rule has name, selector, output (\"text\" or \"attribute\"), optional attribute, and mode (\"first\" or \"all\"). Names must be unique and must not collide with reserved CSV column names (case-insensitive), including URL, Status, Error, Content type, Capture, Title, Meta description, H1, H1s, Words, Depth, Inbound, Outbound, Canonical, Html lang, OG title/description/image, Indexability, Reasons, finding columns, EXTRACT, and RUN.",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["name", "selector", "output", "mode"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "name": { "type": "string" },
+                                "selector": { "type": "string" },
+                                "output": { "type": "string", "enum": ["text", "attribute"] },
+                                "attribute": { "type": "string" },
+                                "mode": { "type": "string", "enum": ["first", "all"] },
+                            },
+                        },
                     },
                 },
             },
-            "outputSchema": output_schema.clone(),
+            "outputSchema": tool_output_schema_for(schema_object(
+                json!({
+                    "request_id": schema_str(),
+                    "run_id": schema_nullable_str(),
+                    "status": schema_status(),
+                    "replaces_run_id": schema_nullable_str(),
+                    "deduplicated": schema_bool(),
+                    "next": schema_object(json!({ "status": schema_str(), "results": schema_str() }), &["status", "results"]),
+                }),
+                &["request_id", "run_id", "status", "replaces_run_id", "deduplicated", "next"],
+            )),
             "annotations": {
                 "readOnlyHint": false,
                 "openWorldHint": true,
@@ -1935,7 +3126,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_crawl_status",
             "title": "Get crawl status",
-            "description": "Read the current state of a crawl request. Set wait_seconds above 0 to long-poll for up to 30 seconds until the crawl finishes instead of sleeping between calls.",
+            "description": "Read the state of a crawl request. Takes the request_id returned by start_crawl; only the latest crawl request can be polled or cancelled. States: pending_approval, declined, expired, running, completed, stopped, failed. Set wait_seconds above 0 (max 30) to long-poll; it returns as soon as the crawl is terminal. Branch on status.state or done; timed_out is true only when wait_seconds elapsed while the crawl was still running. Use status.run_id with the result tools.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1952,19 +3143,51 @@ fn tool_definitions() -> Vec<Value> {
                         "minimum": 0,
                         "maximum": MAX_STATUS_WAIT_SECONDS,
                         "default": 0,
-                        "description": "Long-poll for up to this many seconds while the crawl is running or waiting for approval.",
+                        "description": "Long-poll for up to this many seconds while the crawl is running or waiting for approval. Returns early when the crawl becomes terminal.",
                     },
                 },
             },
-            "outputSchema": output_schema.clone(),
+            "outputSchema": tool_output_schema_for(schema_object(
+                json!({
+                    "status": schema_status(),
+                    "done": schema_bool(),
+                    "timed_out": schema_bool(),
+                }),
+                &["status", "done", "timed_out"],
+            )),
             "annotations": {
                 "readOnlyHint": true,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "list_runs",
+            "title": "List runs",
+            "description": "List the crawl runs this Calm Toad session still holds, newest first: the current run plus up to three most recent replaced runs. Use it to rediscover the current run_id in a new agent session, or to pick an older retained run to read or compare. Each run reports outcome (completed, stopped, failed, running), captured_pages, finding counts, affected_urls (sum of per-finding affected URLs, so a URL can be counted more than once; see counts_note), timestamps, stop_reason, and the capture options used. Every result tool (get_crawl_summary, list_findings, get_finding_evidence, get_audit_report, list_pages, list_links, compare_runs) takes a run_id from here; export_crawl takes the current run_id only.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [],
+                "properties": {},
+            },
+            "outputSchema": tool_output_schema_for(schema_object(
+                json!({
+                    "current_run_id": schema_nullable_str(),
+                    "runs": schema_array(schema_run_info()),
+                    "counts_note": schema_str(),
+                    "next": schema_str(),
+                }),
+                &["current_run_id", "runs", "counts_note", "next"],
+            )),
+            "annotations": {
+                "readOnlyHint": true,
+                "openWorldHint": false,
             },
         }),
         json!({
             "name": "cancel_crawl",
             "title": "Cancel crawl",
-            "description": "Ask the desktop app to stop a running crawl.",
+            "description": "Request that Calm Toad stop a running crawl. Returns immediately with the request status; the crawl then settles to state stopped, so poll get_crawl_status until done. Takes the request_id from start_crawl. Calling it on a completed, stopped, or failed request is a no-op.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1978,15 +3201,16 @@ fn tool_definitions() -> Vec<Value> {
                     },
                 },
             },
-            "outputSchema": output_schema.clone(),
+            "outputSchema": tool_output_schema_for(schema_object(json!({ "status": schema_status() }), &["status"])),
             "annotations": {
                 "readOnlyHint": false,
+                "openWorldHint": false,
             },
         }),
         json!({
             "name": "get_crawl_summary",
             "title": "Get crawl summary",
-            "description": "Read the crawl summary: affected-URL totals per category, a per-finding breakdown, and coverage notes. Counts are derived from the same findings as list_findings, so they reconcile. Works for the current run and the three most recent replaced runs.",
+            "description": "Read the crawl summary for a run: outcome (CrawlState name: completed, stopped, failed, or running), captured_pages, counts, unique_counts, a per-finding breakdown with finding ids and affected/unit counts, coverage, timestamps, stop_reason, and the capture options used. counts sums each finding's affected_urls per category (an aggregate or bot finding counts the URLs it implicates, not its bot or file tally); unique_counts is the distinct affected URL count per category. coverage.status is partial when coverage.incomplete is true, for example when the page limit was reached or content checks were limited. Works for the current run and the most recent replaced runs; call list_runs if you do not have a run_id.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1996,19 +3220,20 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_ID_CHARS,
-                        "description": "Run id from a crawl status or summary.",
+                        "description": run_id_description,
                     },
                 },
             },
-            "outputSchema": output_schema.clone(),
+            "outputSchema": tool_output_schema_for(summary_data),
             "annotations": {
                 "readOnlyHint": true,
+                "openWorldHint": false,
             },
         }),
         json!({
             "name": "list_findings",
             "title": "List findings",
-            "description": "List issue findings for a crawl run, one bounded page at a time. Each finding carries its priority group (fix_first, fix_next, polish), concrete fix_steps, and evidence_mode (urls or summary_only) so you know before fetching evidence.",
+            "description": "List issue findings for a crawl run, one bounded page at a time. Each finding carries its id, title, representative url (one URL, not every affected URL), affected count and unit (pages, files, URLs, bots, occurrences), affected_urls (URLs implicated), priority group (fix_first, fix_next, polish), concrete fix_steps, and evidence_mode (urls or summary_only) so you know before fetching evidence. Pass cursor back with the same run_id and filter: cursors are bound to both and another query is rejected. Responses echo filter and include limit, returned, has_more, and next_cursor. Tag-like text (for example <h1>) is HTML-escaped (&lt;h1&gt;) in returned strings.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -2018,7 +3243,7 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_ID_CHARS,
-                        "description": "Run id from a crawl status or summary.",
+                        "description": run_id_description,
                     },
                     "filter": {
                         "type": "string",
@@ -2037,31 +3262,54 @@ fn tool_definitions() -> Vec<Value> {
                             "content",
                             "sitemaps",
                         ],
-                        "description": "Optional finding category filter.",
+                        "description": "Optional finding category filter (category names only, not priorities). Defaults to all.",
+                    },
+                    "category": {
+                        "type": "string",
+                        "enum": [
+                            "all",
+                            "response",
+                            "indexing",
+                            "titles",
+                            "meta_descriptions",
+                            "h1",
+                            "canonicals",
+                            "images",
+                            "links",
+                            "accessibility",
+                            "structured_data",
+                            "content",
+                            "sitemaps",
+                        ],
+                        "description": "Alias for filter. Pass only one of filter or category.",
                     },
                     "cursor": {
                         "type": "string",
                         "maxLength": MAX_CURSOR_CHARS,
-                        "description": "Opaque cursor from a previous page.",
+                        "description": "Opaque cursor from a previous page for the same run_id and filter. Omit it to start from the first page.",
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_PAGE_ITEMS,
                         "default": DEFAULT_PAGE_ITEMS,
-                        "description": "Page size. The adapter also enforces a byte limit.",
+                        "description": "Page size (1-50). The adapter also enforces a byte limit, so returned can be smaller than limit while has_more stays true.",
                     },
                 },
             },
-            "outputSchema": output_schema.clone(),
+            "outputSchema": tool_output_schema_for(listing_data(
+                json!({ "filter": schema_str() }),
+                &["run_id", "filter", "items", "limit", "returned", "has_more", "next_cursor"],
+            )),
             "annotations": {
                 "readOnlyHint": true,
+                "openWorldHint": false,
             },
         }),
         json!({
             "name": "get_finding_evidence",
             "title": "Get finding evidence",
-            "description": "Read the URL evidence for one finding, one bounded page at a time. evidence_mode is urls when items carry URL-level facts, or summary_only when the finding is a total without per-URL evidence.",
+            "description": "Read URL evidence for one finding, one bounded page at a time. Pass the finding id from list_findings as finding_id. evidence_mode is urls when items carry URL-level facts, or summary_only when the finding is a total without per-URL evidence. Facts are finding-specific where available: title/meta lengths and limits, every retained H1, tag-by-tag Open Graph presence, canonical declarations and target status, redirect chain/hop/final URL/final status/loop, sitemap lastmod values, content-similarity score and excerpt, JSON-LD block diagnostics, axe rules, blocked bot paths and robots.txt lines, broken link targets, and link-check anchor evidence. Affected counts can exceed returned items (some findings are aggregate or sampled); pass next_cursor back with the same run_id and finding_id because cursors are bound to both. Responses include limit, returned, and has_more.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -2071,37 +3319,38 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_ID_CHARS,
-                        "description": "Run id from a crawl status or summary.",
+                        "description": run_id_description,
                     },
                     "finding_id": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_ID_CHARS,
-                        "description": "Finding id from list_findings.",
+                        "description": "Finding id from list_findings for the same run (a run_id, a colon, then the finding key).",
                     },
                     "cursor": {
                         "type": "string",
                         "maxLength": MAX_CURSOR_CHARS,
-                        "description": "Opaque cursor from a previous page.",
+                        "description": "Opaque cursor from a previous page for the same run_id and finding_id. Omit it to start from the first page.",
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_PAGE_ITEMS,
                         "default": DEFAULT_PAGE_ITEMS,
-                        "description": "Page size. The adapter also enforces a byte limit.",
+                        "description": "Page size (1-50). The adapter also enforces a byte limit, so returned can be smaller than limit while has_more stays true.",
                     },
                 },
             },
-            "outputSchema": output_schema.clone(),
+            "outputSchema": tool_output_schema_for(evidence_data),
             "annotations": {
                 "readOnlyHint": true,
+                "openWorldHint": false,
             },
         }),
         json!({
             "name": "get_audit_report",
             "title": "Get audit report",
-            "description": "Return a ready-to-share Markdown audit report for a run: scope and coverage, category counts, and findings grouped by priority with why it matters, concrete fix steps, and example URLs. Works for the current run and the three most recent replaced runs. Content is returned inline without a save dialog; use export_crawl only when the user asks for a saved CSV or HTML file.",
+            "description": "Return a ready-to-share Markdown audit report for a run: scope, timestamps, stop reason and coverage, distinct and summed category counts, and findings grouped by priority with why it matters, finding IDs, affected counts in each finding's unit, concrete fix steps, and up to three example evidence items per finding. Tag-like text is escaped (&lt;h1&gt;) so Markdown renders it. Content is returned inline without a save dialog; use export_crawl only when the user asks for a saved CSV or HTML file. truncated: true means the size limit cut the report; use list_findings and get_finding_evidence for the omitted detail. Works for the current run and the most recent replaced runs.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -2111,19 +3360,127 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_ID_CHARS,
-                        "description": "Run id from a crawl status or summary.",
+                        "description": run_id_description,
                     },
                 },
             },
-            "outputSchema": output_schema.clone(),
+            "outputSchema": tool_output_schema_for(schema_object(
+                json!({ "run_id": schema_str(), "markdown": schema_str(), "truncated": schema_bool() }),
+                &["run_id", "markdown", "truncated"],
+            )),
             "annotations": {
                 "readOnlyHint": true,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "list_pages",
+            "title": "List pages",
+            "description": "List the captured pages of a run, sorted by URL, one bounded page at a time: HTTP status, content type, title, meta description, H1s and count, canonical, word count, depth, indexability label, Open Graph tags, html lang, image counts, fetch error, sitemap membership, custom extraction outcomes, and accessibility summary. Works for the current run and the most recent replaced runs. Responses include limit, returned, has_more, and next_cursor; cursors are bound to run_id. Use this to inspect clean pages, confirm what was crawled, or verify a finding disappeared.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_ID_CHARS,
+                        "description": run_id_description,
+                    },
+                    "cursor": {
+                        "type": "string",
+                        "maxLength": MAX_CURSOR_CHARS,
+                        "description": "Opaque cursor from a previous page for the same run_id. Omit it to start from the first page.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_PAGE_ITEMS,
+                        "default": DEFAULT_PAGE_ITEMS,
+                        "description": "Page size (1-50). The adapter also enforces a byte limit, so returned can be smaller than limit while has_more stays true.",
+                    },
+                },
+            },
+            "outputSchema": tool_output_schema_for(pages_data),
+            "annotations": {
+                "readOnlyHint": true,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "list_links",
+            "title": "List links",
+            "description": "List observed anchor occurrences for a run, sorted by source URL and document order: source URL, raw href, resolved URL, anchor text, fragment, capture stage, check state, reason, HTTP status, final URL, redirect chain, skip reason, and finding/incomplete flags. Set findings_only true to see only occurrences that returned a link-check finding. Live runs list every retained occurrence (up to the run cap); replaced runs keep a bounded snapshot (up to 5000 occurrences; total_occurrences reports the full original count). Responses include limit, returned, has_more, and next_cursor; cursors are bound to run_id and findings_only.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_ID_CHARS,
+                        "description": run_id_description,
+                    },
+                    "findings_only": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Only return occurrences whose optional link check found a problem. Defaults to false.",
+                    },
+                    "cursor": {
+                        "type": "string",
+                        "maxLength": MAX_CURSOR_CHARS,
+                        "description": "Opaque cursor from a previous page for the same run_id and findings_only value. Omit it to start from the first page.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_PAGE_ITEMS,
+                        "default": DEFAULT_PAGE_ITEMS,
+                        "description": "Page size (1-50). The adapter also enforces a byte limit, so returned can be smaller than limit while has_more stays true.",
+                    },
+                },
+            },
+            "outputSchema": tool_output_schema_for(links_data),
+            "annotations": {
+                "readOnlyHint": true,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "compare_runs",
+            "title": "Compare runs",
+            "description": "Compare two retained runs of this session (baseline and current): captured-page and finding deltas, coverage differences, findings added or removed by key, and changed findings with affected counts and URL-set differences (added_urls/removed_urls, up to 25 each with *_total counts). Finding keys (the part after <run_id>: in finding ids) are stable across crawls while finding ids embed the run id. Use it to verify fixes or compare re-crawls; coverage differences (page limit, stopped runs, crawl options) can change findings without a site change.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["baseline_run_id", "current_run_id"],
+                "properties": {
+                    "baseline_run_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_ID_CHARS,
+                        "description": "Earlier run_id (the baseline), from start_crawl, get_crawl_status, or list_runs.",
+                    },
+                    "current_run_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_ID_CHARS,
+                        "description": "Later run_id (the current run) to compare against the baseline.",
+                    },
+                },
+            },
+            "outputSchema": tool_output_schema_for(schema_comparison()),
+            "annotations": {
+                "readOnlyHint": true,
+                "openWorldHint": false,
             },
         }),
         json!({
             "name": "export_crawl",
             "title": "Export crawl",
-            "description": "Ask the desktop app to write a CSV or HTML report for the current run. The app owns the save dialog and file destination. For inline Markdown without a dialog, use get_audit_report.",
+            "description": "Start an asynchronous export for the current run: csv writes the captured page inventory and html writes the shareable audit report. Returns request_id, state, status, and next immediately. Pass destination (an absolute file path) to write directly without a save dialog (HTML starts as writing; CSV starts as preparing and then writes); omit it to use the desktop save dialog (HTML opens it right away as awaiting_destination; CSV prepares in the background first as preparing). Poll get_export_status with export_request_id (the returned request_id) and report the actual outcome: preparing, awaiting_destination, writing, completed, cancelled, or failed. Only the current run can be exported; use get_audit_report for inline Markdown of any retained run.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -2133,24 +3490,38 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_ID_CHARS,
-                        "description": "Run id from a crawl status or summary.",
+                        "description": "Run id of the current run from start_crawl, get_crawl_status, or list_runs. Replaced runs cannot be exported.",
                     },
                     "format": {
                         "type": "string",
                         "enum": ["csv", "html"],
-                        "description": "Report format. HTML is the self-contained shareable report.",
+                        "description": "Report format. csv is the captured page inventory; html is the self-contained shareable report.",
+                    },
+                    "destination": {
+                        "type": "string",
+                        "maxLength": 1024,
+                        "description": "Optional absolute file path to write without a desktop save dialog (for example /tmp/calmtoad-report.html). The format's extension is appended when missing. Omit to let the desktop app open its save dialog.",
                     },
                 },
             },
-            "outputSchema": output_schema.clone(),
+            "outputSchema": tool_output_schema_for(schema_object(
+                json!({
+                    "request_id": schema_str(),
+                    "state": schema_str(),
+                    "status": schema_export_status(),
+                    "next": schema_str(),
+                }),
+                &["request_id", "state", "status", "next"],
+            )),
             "annotations": {
                 "readOnlyHint": false,
+                "openWorldHint": false,
             },
         }),
         json!({
             "name": "get_export_status",
             "title": "Get export status",
-            "description": "Read the state of an export request.",
+            "description": "Read the state of an export request: preparing, awaiting_destination (the save dialog is open and the user must choose a location), writing, completed, cancelled, or failed (see message, which includes the file path once saved). Takes export_request_id, the request_id returned by export_crawl.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -2164,9 +3535,10 @@ fn tool_definitions() -> Vec<Value> {
                     },
                 },
             },
-            "outputSchema": output_schema.clone(),
+            "outputSchema": tool_output_schema_for(schema_object(json!({ "status": schema_export_status() }), &["status"])),
             "annotations": {
                 "readOnlyHint": true,
+                "openWorldHint": false,
             },
         }),
         seo_skills::tool_definition(),

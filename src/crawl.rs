@@ -4505,10 +4505,9 @@ fn resolve(page: &Url, href: &str) -> Option<Url> {
 
 pub(crate) fn url_key(mut url: Url) -> String {
     url.set_fragment(None);
-    if url.path() != "/" && url.path().ends_with('/') {
-        let path = url.path().trim_end_matches('/').to_string();
-        url.set_path(&path);
-    }
+    // Keep trailing slashes: `/about` and `/about/` are distinct HTTP resources, and
+    // collapsing them made a trailing-slash 301 look like a redirect to itself (a loop) and
+    // prevented the destination page from ever being crawled.
     // `Url` keeps its serialization as a string, so copying that is cheaper than going
     // through the `Display` machinery.
     url.as_str().to_owned()

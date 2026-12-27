@@ -309,10 +309,26 @@ pub enum DesktopCommand {
         request_key: String,
         seed_url: String,
         page_limit: usize,
+        #[serde(default)]
+        capture: Option<StartCrawlCapture>,
+        #[serde(default)]
+        depth: Option<u8>,
+        #[serde(default)]
+        use_sitemaps: Option<bool>,
+        #[serde(default)]
+        check_external_links: Option<bool>,
+        #[serde(default)]
+        check_accessibility: Option<bool>,
+        #[serde(default)]
+        extraction_rules: Vec<crate::extract::ExtractionRule>,
+        /// Submitted URLs for a URL-list run instead of link discovery. Empty means a site crawl.
+        #[serde(default)]
+        urls: Vec<String>,
     },
     GetCrawlStatus {
         request_id: String,
     },
+    ListRuns,
     CancelCrawl {
         request_id: String,
     },
@@ -332,9 +348,24 @@ pub enum DesktopCommand {
     GetAuditReport {
         run_id: String,
     },
+    ListPages {
+        run_id: String,
+        cursor: Option<String>,
+    },
+    ListLinks {
+        run_id: String,
+        cursor: Option<String>,
+        findings_only: bool,
+    },
+    CompareRuns {
+        baseline_run_id: String,
+        current_run_id: String,
+    },
     ExportCrawl {
         run_id: String,
         format: ExportFormat,
+        #[serde(default)]
+        destination: Option<String>,
     },
     GetExportStatus {
         export_request_id: String,
@@ -367,9 +398,25 @@ pub enum DesktopPayload {
         status: CrawlStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replaces_run_id: Option<String>,
+        /// True when the request was an idempotent retry of a retained crawl made with the
+        /// same `request_key`, `seed_url`, and `page_limit`.
+        #[serde(default)]
+        deduplicated: bool,
     },
     CrawlStatus {
         status: CrawlStatus,
+    },
+    Runs {
+        runs: Vec<RunInfo>,
+    },
+    Pages {
+        page: PagePage,
+    },
+    Links {
+        page: LinkPage,
+    },
+    Comparison {
+        comparison: RunComparison,
     },
     Cancellation {
         status: CrawlStatus,
@@ -420,6 +467,13 @@ pub struct DesktopError {
     pub message: String,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StartCrawlCapture {
+    Html,
+    Browser,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CrawlState {
@@ -443,20 +497,71 @@ pub struct CrawlStatus {
     pub stop_reason: Option<String>,
 }
 
+/// One retained crawl run, newest first in `list_runs`. The current run plus the three most
+/// recent replaced runs stay readable by `run_id`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RunInfo {
+    pub run_id: String,
+    pub site: String,
+    pub outcome: String,
+    pub page_limit: usize,
+    pub captured_pages: usize,
+    pub findings_count: usize,
+    pub affected_urls: usize,
+    pub fix_first: usize,
+    pub fix_next: usize,
+    pub polish: usize,
+    pub is_current: bool,
+    #[serde(default)]
+    pub started_utc: Option<String>,
+    #[serde(default)]
+    pub finished_utc: Option<String>,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub capture: String,
+    #[serde(default)]
+    pub accessibility_checked: bool,
+    #[serde(default)]
+    pub external_links_checked: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CrawlSummary {
     pub run_id: String,
     pub site: String,
     pub page_limit: usize,
     pub outcome: String,
-    /// Affected-URL totals per finding category, derived from the same findings as
-    /// `list_findings` so the summary reconciles with the detail tool.
+    /// Per-category URL counts derived from the same findings as `list_findings`.
     pub counts: OverviewCounts,
     pub coverage: CoverageSummary,
     /// One entry per finding with its affected count and priority, derived from the same
     /// review list as `list_findings`.
     #[serde(default)]
     pub findings: Vec<FindingCount>,
+    #[serde(default)]
+    pub started_utc: Option<String>,
+    #[serde(default)]
+    pub finished_utc: Option<String>,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub capture: String,
+    #[serde(default)]
+    pub accessibility_checked: bool,
+    #[serde(default)]
+    pub external_links_checked: bool,
+    #[serde(default)]
+    pub depth: u8,
+    #[serde(default)]
+    pub use_sitemaps: bool,
+    #[serde(default)]
+    pub url_list_mode: bool,
+    #[serde(default)]
+    pub submitted_urls: usize,
+    /// Names of the custom extraction rules frozen into this run.
+    #[serde(default)]
+    pub extraction_rules: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -474,6 +579,31 @@ pub struct OverviewCounts {
     pub accessibility: usize,
     pub structured_data: usize,
     pub content: usize,
+    /// Distinct affected URLs per category (overlapping findings counted once).
+    #[serde(default)]
+    pub response_unique: usize,
+    #[serde(default)]
+    pub indexing_unique: usize,
+    #[serde(default)]
+    pub titles_unique: usize,
+    #[serde(default)]
+    pub meta_descriptions_unique: usize,
+    #[serde(default)]
+    pub h1_unique: usize,
+    #[serde(default)]
+    pub canonicals_unique: usize,
+    #[serde(default)]
+    pub images_unique: usize,
+    #[serde(default)]
+    pub links_unique: usize,
+    #[serde(default)]
+    pub sitemaps_unique: usize,
+    #[serde(default)]
+    pub accessibility_unique: usize,
+    #[serde(default)]
+    pub structured_data_unique: usize,
+    #[serde(default)]
+    pub content_unique: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -481,7 +611,13 @@ pub struct FindingCount {
     pub key: String,
     pub category: FindingCategory,
     pub title: String,
+    /// Distinct URL evidence count implicated by this finding.
     pub affected_urls: usize,
+    /// Count in the finding's own unit (pages, files, URLs, bots, occurrences).
+    #[serde(default)]
+    pub affected: usize,
+    #[serde(default)]
+    pub unit: String,
     pub priority: FindingPriority,
 }
 
@@ -509,7 +645,7 @@ pub enum FindingFilter {
     Sitemaps,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingCategory {
     Response,
@@ -557,7 +693,13 @@ pub struct FindingSummary {
     pub url: String,
     pub title: Option<String>,
     pub summary: String,
+    /// Distinct URL evidence count implicated by this finding.
     pub affected_urls: usize,
+    /// Count in the finding's own unit (pages, files, URLs, bots, occurrences).
+    #[serde(default)]
+    pub affected: usize,
+    #[serde(default)]
+    pub unit: String,
     pub priority: FindingPriority,
     pub fix_steps: Vec<String>,
     pub evidence_mode: EvidenceMode,
@@ -589,6 +731,146 @@ pub struct UrlEvidence {
 pub struct EvidenceFact {
     pub label: String,
     pub value: String,
+}
+
+/// One captured page's compact inventory and diagnostics for `list_pages`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PageInfo {
+    pub url: String,
+    pub status: u16,
+    pub content_type: String,
+    pub title: String,
+    pub meta_description: String,
+    pub h1s: Vec<String>,
+    pub h1_count: usize,
+    pub canonical: String,
+    pub words: usize,
+    pub depth: u8,
+    pub indexability: String,
+    pub og_title: String,
+    pub og_description: String,
+    pub og_image: String,
+    pub html_lang: String,
+    pub images: usize,
+    pub images_missing_alt: usize,
+    pub error: String,
+    pub in_sitemap: bool,
+    #[serde(default)]
+    pub extraction: Vec<PageExtraction>,
+    #[serde(default)]
+    pub accessibility_state: String,
+    #[serde(default)]
+    pub accessibility_violations: usize,
+    #[serde(default)]
+    pub accessibility_needs_review: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PageExtraction {
+    pub rule_id: String,
+    pub name: String,
+    pub state: String,
+    pub values: Vec<String>,
+    pub limited: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PagePage {
+    pub run_id: String,
+    pub items: Vec<PageInfo>,
+    pub next_cursor: Option<String>,
+}
+
+/// One observed anchor occurrence for `list_links`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LinkInfo {
+    pub source_url: String,
+    pub raw_href: String,
+    pub resolved_url: String,
+    pub anchor: String,
+    pub fragment: String,
+    pub stage: String,
+    pub state: String,
+    pub reason: String,
+    pub status: Option<u16>,
+    pub final_url: String,
+    pub redirect_chain: Vec<String>,
+    pub skip_reason: String,
+    pub is_finding: bool,
+    pub is_incomplete: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LinkPage {
+    pub run_id: String,
+    pub findings_only: bool,
+    pub total_occurrences: usize,
+    pub matched: usize,
+    pub items: Vec<LinkInfo>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ComparisonCoverage {
+    pub baseline_incomplete: bool,
+    pub current_incomplete: bool,
+    pub baseline_notes: Vec<String>,
+    pub current_notes: Vec<String>,
+    pub baseline_page_limit: usize,
+    pub current_page_limit: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CompareFinding {
+    pub key: String,
+    pub category: FindingCategory,
+    pub title: String,
+    pub priority: FindingPriority,
+    pub affected: usize,
+    pub unit: String,
+    pub affected_urls: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ChangedFinding {
+    pub key: String,
+    pub category: FindingCategory,
+    pub title: String,
+    pub priority: FindingPriority,
+    pub baseline_affected: usize,
+    pub current_affected: usize,
+    pub baseline_affected_urls: usize,
+    pub current_affected_urls: usize,
+    pub added_urls: Vec<String>,
+    pub removed_urls: Vec<String>,
+    pub added_urls_total: usize,
+    pub removed_urls_total: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RunComparison {
+    pub baseline_run_id: String,
+    pub current_run_id: String,
+    pub baseline_site: String,
+    pub current_site: String,
+    pub sites_match: bool,
+    pub baseline_outcome: String,
+    pub current_outcome: String,
+    pub baseline_captured_pages: usize,
+    pub current_captured_pages: usize,
+    pub page_delta: i64,
+    pub baseline_findings: usize,
+    pub current_findings: usize,
+    pub finding_delta: i64,
+    pub coverage: ComparisonCoverage,
+    pub added: Vec<CompareFinding>,
+    pub removed: Vec<CompareFinding>,
+    pub changed: Vec<ChangedFinding>,
+    pub unchanged: usize,
+    /// Set when sites differ, coverage is partial, or crawl options differ, so differences may
+    /// not be site changes.
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

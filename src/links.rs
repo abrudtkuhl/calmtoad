@@ -223,6 +223,9 @@ impl LinkCheckResult {
 
     pub fn is_finding(&self) -> bool {
         match self.state {
+            // Non-HTTP schemes (mailto:, tel:, javascript:, data:) are retained as skipped
+            // evidence, not broken-link findings.
+            LinkCheckState::Invalid if self.reason.starts_with("Non-HTTP scheme") => false,
             LinkCheckState::Invalid | LinkCheckState::Unavailable => true,
             LinkCheckState::Restricted | LinkCheckState::RateLimited => true,
             LinkCheckState::Checked => self.status >= 400,

@@ -8,10 +8,12 @@ use std::collections::HashSet;
 use std::io::Cursor;
 
 use calmtoad::desktop_mcp::{
-    AuditReport, CoverageSummary, CrawlState, CrawlStatus, CrawlSummary, DesktopCommand,
-    DesktopError, DesktopPayload, ErrorCode, EvidenceFact, EvidenceMode, EvidencePage,
-    ExportFormat, ExportState, ExportStatus, FindingCategory, FindingPage, FindingPriority,
-    FindingSummary, IpcRequest, IpcResponse, OverviewCounts, UrlEvidence,
+    AuditReport, ChangedFinding, CompareFinding, ComparisonCoverage, CoverageSummary, CrawlState,
+    CrawlStatus, CrawlSummary, DesktopCommand, DesktopError, DesktopPayload, ErrorCode,
+    EvidenceFact, EvidenceMode, EvidencePage, ExportFormat, ExportState, ExportStatus,
+    FindingCategory, FindingPage, FindingPriority, FindingSummary, IpcRequest, IpcResponse,
+    LinkInfo, LinkPage, OverviewCounts, PageExtraction, PageInfo, PagePage, RunComparison, RunInfo,
+    StartCrawlCapture, UrlEvidence,
 };
 use calmtoad::desktop_mcp_adapter::{
     AdapterConfig, DEFAULT_MCP_PROTOCOL_VERSION, DEFAULT_START_PAGE_LIMIT, DesktopTransport,
@@ -198,6 +200,7 @@ fn summary(run_id: &str) -> CrawlSummary {
             accessibility: 0,
             structured_data: 0,
             content: 0,
+            ..OverviewCounts::default()
         },
         coverage: CoverageSummary {
             incomplete: false,
@@ -208,8 +211,21 @@ fn summary(run_id: &str) -> CrawlSummary {
             category: FindingCategory::Titles,
             title: "2 pages are missing titles".to_string(),
             affected_urls: 2,
+            affected: 2,
+            unit: "pages".to_string(),
             priority: FindingPriority::FixNext,
         }],
+        started_utc: None,
+        finished_utc: None,
+        stop_reason: None,
+        capture: "html".to_string(),
+        accessibility_checked: false,
+        external_links_checked: false,
+        depth: 3,
+        use_sitemaps: true,
+        url_list_mode: false,
+        submitted_urls: 0,
+        extraction_rules: Vec::new(),
     }
 }
 
@@ -257,11 +273,15 @@ fn initialize_and_tools_list_advertises_the_desktop_tools_and_seo_skills() {
         [
             "start_crawl",
             "get_crawl_status",
+            "list_runs",
             "cancel_crawl",
             "get_crawl_summary",
             "list_findings",
             "get_finding_evidence",
             "get_audit_report",
+            "list_pages",
+            "list_links",
+            "compare_runs",
             "export_crawl",
             "get_export_status",
             "get_seo_skill",
@@ -327,8 +347,14 @@ fn initialize_and_tools_list_advertises_the_desktop_tools_and_seo_skills() {
             .as_array()
             .unwrap()
             .len(),
-        10
+        14
     );
+    let runs = tools
+        .iter()
+        .find(|tool| tool["name"] == "list_runs")
+        .expect("list_runs");
+    assert_eq!(runs["annotations"]["readOnlyHint"], true);
+    assert_eq!(runs["inputSchema"]["required"], json!([]));
 }
 
 #[test]
@@ -452,6 +478,7 @@ fn start_crawl_forwards_the_typed_request_and_preserves_the_idempotency_key() {
             request_key,
             seed_url,
             page_limit,
+            ..
         } = &request.command
         else {
             panic!("unexpected command: {:?}", request.command);
@@ -465,6 +492,7 @@ fn start_crawl_forwards_the_typed_request_and_preserves_the_idempotency_key() {
                 request_id: "crawl-1".to_string(),
                 status: status("crawl-1", CrawlState::Running),
                 replaces_run_id: Some("run-0".to_string()),
+                deduplicated: false,
             },
         )
     });
@@ -514,6 +542,7 @@ fn start_crawl_defaults_page_limit_and_accepts_a_missing_replaces_run() {
                 request_id: "crawl-1".to_string(),
                 status: status("crawl-1", CrawlState::Running),
                 replaces_run_id: None,
+                deduplicated: false,
             },
         )
     });
@@ -531,6 +560,8 @@ fn findings(count: usize) -> Vec<FindingSummary> {
             title: Some(format!("Page {index}")),
             summary: "Title is missing or empty.".to_string(),
             affected_urls: 1,
+            affected: 1,
+            unit: "pages".to_string(),
             priority: FindingPriority::FixNext,
             fix_steps: vec!["Add a unique title.".to_string()],
             evidence_mode: EvidenceMode::Urls,
@@ -686,7 +717,8 @@ fn evidence_pages_bound_urls_facts_and_string_lengths() {
         let run = run_lines(lines, evidence_reply);
         assert!(!run.stdout.contains("<script"));
         assert!(!run.stdout.contains("Bearer secret"));
-        assert!(!run.stdout.contains("alert(1)"));
+        assert!(!run.stdout.contains("[redacted: html]"));
+        assert!(run.stdout.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         let data = tool_data(&run.responses[1]);
         let text = tool_result(&run.responses[1])["content"][0]["text"]
             .as_str()
@@ -1191,6 +1223,17 @@ fn successful_tool_output_has_no_html_cookies_or_credentials() {
                         ],
                     },
                     findings: Vec::new(),
+                    started_utc: None,
+                    finished_utc: None,
+                    stop_reason: None,
+                    capture: "html".to_string(),
+                    accessibility_checked: false,
+                    external_links_checked: false,
+                    depth: 3,
+                    use_sitemaps: true,
+                    url_list_mode: false,
+                    submitted_urls: 0,
+                    extraction_rules: Vec::new(),
                 },
             },
         ),
@@ -1206,6 +1249,8 @@ fn successful_tool_output_has_no_html_cookies_or_credentials() {
                         title: Some("<img src=x onerror=alert(1)>".to_string()),
                         summary: "Cookie: session=abc".to_string(),
                         affected_urls: 1,
+                        affected: 1,
+                        unit: "pages".to_string(),
                         priority: FindingPriority::FixNext,
                         fix_steps: vec!["Use <b>safe</b> text".to_string()],
                         evidence_mode: EvidenceMode::Urls,
@@ -1258,7 +1303,6 @@ fn successful_tool_output_has_no_html_cookies_or_credentials() {
         "<div",
         "<img",
         "<b>",
-        "alert(1)",
         "session=abc",
         "Bearer abc",
         "api_key=secret",
@@ -1270,7 +1314,11 @@ fn successful_tool_output_has_no_html_cookies_or_credentials() {
             run.stdout
         );
     }
-    assert!(run.stdout.contains("[redacted: html]"));
+    // Tag-like prose is escaped instead of redacting whole findings and fix steps.
+    assert!(!run.stdout.contains("[redacted: html]"));
+    assert!(run.stdout.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(run.stdout.contains("&lt;b&gt;safe&lt;/b&gt;"));
+    assert!(run.stdout.contains("&lt;b&gt;hi&lt;/b&gt;"));
     assert!(run.stdout.contains("[redacted: credential]"));
     assert!(run.stdout.contains("safe"));
 }
@@ -1292,7 +1340,12 @@ fn export_and_status_forward_the_typed_format_and_request() {
         call(5, "get_crawl_summary", json!({"run_id": "run-1"})),
     ]);
     let run = run_lines(lines, |request| match &request.command {
-        DesktopCommand::ExportCrawl { run_id, format } => {
+        DesktopCommand::ExportCrawl {
+            run_id,
+            format,
+            destination,
+        } => {
+            assert!(destination.is_none());
             assert_eq!(run_id, "run-1");
             assert_eq!(*format, ExportFormat::Html);
             success(
@@ -1391,8 +1444,593 @@ fn initialize_negotiates_supported_versions_and_requires_initialization() {
             .as_array()
             .unwrap()
             .len(),
-        10
+        14
     );
+}
+
+#[test]
+fn list_runs_lists_retained_runs_newest_first_with_current_run_id() {
+    let lines = with_init(vec![call(2, "list_runs", json!({}))]);
+    let run = run_lines(lines, |request| {
+        assert!(matches!(request.command, DesktopCommand::ListRuns));
+        success(
+            request,
+            DesktopPayload::Runs {
+                runs: vec![
+                    RunInfo {
+                        run_id: "run-2".to_string(),
+                        site: "https://example.com/".to_string(),
+                        outcome: "completed".to_string(),
+                        page_limit: 25,
+                        captured_pages: 25,
+                        findings_count: 3,
+                        affected_urls: 7,
+                        fix_first: 1,
+                        fix_next: 1,
+                        polish: 1,
+                        is_current: true,
+                        started_utc: None,
+                        finished_utc: None,
+                        stop_reason: None,
+                        capture: "html".to_string(),
+                        accessibility_checked: false,
+                        external_links_checked: false,
+                    },
+                    RunInfo {
+                        run_id: "run-1".to_string(),
+                        site: "https://example.org/".to_string(),
+                        outcome: "stopped".to_string(),
+                        page_limit: 10,
+                        captured_pages: 4,
+                        findings_count: 0,
+                        affected_urls: 0,
+                        fix_first: 0,
+                        fix_next: 0,
+                        polish: 0,
+                        is_current: false,
+                        started_utc: None,
+                        finished_utc: None,
+                        stop_reason: None,
+                        capture: "html".to_string(),
+                        accessibility_checked: false,
+                        external_links_checked: false,
+                    },
+                ],
+            },
+        )
+    });
+    assert_eq!(run.requests.len(), 1);
+    let data = tool_data(&run.responses[1]);
+    assert_eq!(data["current_run_id"], "run-2");
+    assert_eq!(data["runs"][0]["run_id"], "run-2");
+    assert_eq!(data["runs"][0]["is_current"], true);
+    assert_eq!(data["runs"][0]["findings_count"], 3);
+    assert_eq!(data["runs"][1]["run_id"], "run-1");
+    assert_eq!(data["runs"][1]["is_current"], false);
+    assert_eq!(data["runs"][1]["outcome"], "stopped");
+}
+
+#[test]
+fn list_runs_accepts_no_arguments_only() {
+    let lines = with_init(vec![call(2, "list_runs", json!({"run_id": "run-1"}))]);
+    let run = run_lines(lines, |_| {
+        panic!("invalid arguments must not reach desktop")
+    });
+    let result = tool_result(&run.responses[1]);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["error"]["field"], "run_id");
+}
+
+#[test]
+fn cursors_are_bound_to_run_filter_and_finding() {
+    let lines = with_init(vec![call(
+        2,
+        "list_findings",
+        json!({"run_id": "run-1", "filter": "titles", "limit": 1}),
+    )]);
+    let run = run_lines(lines, |request| findings_reply(request, &findings(250)));
+    let data = tool_data(&run.responses[1]);
+    assert_eq!(data["limit"], 1);
+    assert_eq!(data["returned"], 1);
+    assert_eq!(data["has_more"], true);
+    let cursor = data["next_cursor"].as_str().expect("cursor").to_string();
+
+    let lines = with_init(vec![call(
+        2,
+        "list_findings",
+        json!({"run_id": "run-1", "filter": "response", "cursor": cursor}),
+    )]);
+    let run = run_lines(lines, |_| {
+        panic!("mismatched cursor must not reach desktop")
+    });
+    let result = tool_result(&run.responses[1]);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["error"]["field"], "cursor");
+    assert!(
+        result["structuredContent"]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("does not belong"))
+    );
+
+    let lines = with_init(vec![call(
+        2,
+        "list_findings",
+        json!({"run_id": "run-2", "filter": "titles", "cursor": cursor}),
+    )]);
+    let run = run_lines(lines, |_| {
+        panic!("mismatched cursor must not reach desktop")
+    });
+    let result = tool_result(&run.responses[1]);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["error"]["field"], "cursor");
+}
+
+#[test]
+fn export_crawl_accepts_the_desktop_export_status_payload() {
+    let lines = with_init(vec![call(
+        2,
+        "export_crawl",
+        json!({"run_id": "run-1", "format": "csv"}),
+    )]);
+    let run = run_lines(lines, |request| {
+        success(
+            request,
+            DesktopPayload::ExportStatus {
+                status: ExportStatus {
+                    request_id: "export-1".to_string(),
+                    run_id: "run-1".to_string(),
+                    format: ExportFormat::Csv,
+                    state: ExportState::Preparing,
+                    message: None,
+                },
+            },
+        )
+    });
+    let data = tool_data(&run.responses[1]);
+    assert_eq!(data["request_id"], "export-1");
+    assert_eq!(data["status"]["state"], "preparing");
+    assert!(
+        data["next"]
+            .as_str()
+            .is_some_and(|text| text.contains("get_export_status"))
+    );
+}
+
+#[test]
+fn seed_url_rejects_surrounding_whitespace_and_integer_errors_name_the_type() {
+    let lines = with_init(vec![
+        call(
+            2,
+            "start_crawl",
+            json!({"seed_url": " https://example.com/ ", "request_key": "key-1"}),
+        ),
+        call(3, "list_findings", json!({"run_id": "run-1", "limit": "5"})),
+        call(
+            4,
+            "start_crawl",
+            json!({"seed_url": "https://example.com/", "page_limit": 1.5, "request_key": "key-1"}),
+        ),
+    ]);
+    let run = run_lines(lines, |_| {
+        panic!("invalid arguments must not reach desktop")
+    });
+    let whitespace = tool_result(&run.responses[1]);
+    assert_eq!(
+        whitespace["structuredContent"]["error"]["field"],
+        "seed_url"
+    );
+    assert!(
+        whitespace["structuredContent"]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("whitespace"))
+    );
+    let limit = tool_result(&run.responses[2]);
+    assert_eq!(limit["structuredContent"]["error"]["field"], "limit");
+    assert!(
+        limit["structuredContent"]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("got string")),
+    );
+    let float = tool_result(&run.responses[3]);
+    assert_eq!(float["structuredContent"]["error"]["field"], "page_limit");
+    assert!(
+        float["structuredContent"]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("got non-integer number")),
+    );
+}
+
+#[test]
+fn start_crawl_forwards_optional_crawl_options_and_urls() {
+    let lines = with_init(vec![call(
+        2,
+        "start_crawl",
+        json!({
+            "seed_url": "https://example.com/",
+            "page_limit": 10,
+            "request_key": "opts-1",
+            "capture": "browser",
+            "depth": 2,
+            "use_sitemaps": false,
+            "check_external_links": true,
+            "check_accessibility": true,
+            "extraction_rules": [
+                {"name": "Headings", "selector": "h1", "output": "text", "mode": "first"}
+            ],
+            "urls": ["https://example.com/a", "https://example.com/b"]
+        }),
+    )]);
+    let run = run_lines(lines, |request| {
+        let DesktopCommand::StartCrawl {
+            capture,
+            depth,
+            use_sitemaps,
+            check_external_links,
+            check_accessibility,
+            extraction_rules,
+            urls,
+            ..
+        } = &request.command
+        else {
+            panic!("unexpected command: {:?}", request.command);
+        };
+        assert_eq!(*capture, Some(StartCrawlCapture::Browser));
+        assert_eq!(*depth, Some(2));
+        assert_eq!(*use_sitemaps, Some(false));
+        assert_eq!(*check_external_links, Some(true));
+        assert_eq!(*check_accessibility, Some(true));
+        assert_eq!(extraction_rules.len(), 1);
+        assert_eq!(extraction_rules[0].name, "Headings");
+        assert_eq!(extraction_rules[0].id, "rule-1");
+        assert_eq!(
+            urls,
+            &vec![
+                "https://example.com/a".to_string(),
+                "https://example.com/b".to_string()
+            ]
+        );
+        success(
+            request,
+            DesktopPayload::CrawlRequest {
+                request_id: "crawl-1".to_string(),
+                status: status("crawl-1", CrawlState::Running),
+                replaces_run_id: None,
+                deduplicated: false,
+            },
+        )
+    });
+    let data = tool_data(&run.responses[1]);
+    assert_eq!(data["request_id"], "crawl-1");
+    assert_eq!(data["deduplicated"], false);
+    assert!(
+        data["next"]["status"]
+            .as_str()
+            .is_some_and(|text| text.contains("get_crawl_status"))
+    );
+}
+
+#[test]
+fn start_crawl_rejects_invalid_options_before_forwarding() {
+    let lines = with_init(vec![
+        call(
+            2,
+            "start_crawl",
+            json!({
+                "seed_url": "https://example.com/",
+                "request_key": "bad-1",
+                "check_accessibility": true
+            }),
+        ),
+        call(
+            3,
+            "start_crawl",
+            json!({
+                "seed_url": "https://example.com/",
+                "request_key": "bad-2",
+                "capture": "pdf"
+            }),
+        ),
+        call(
+            4,
+            "start_crawl",
+            json!({
+                "seed_url": "https://example.com/",
+                "request_key": "bad-3",
+                "depth": 11
+            }),
+        ),
+        call(
+            5,
+            "start_crawl",
+            json!({
+                "seed_url": "https://example.com/",
+                "request_key": "bad-4",
+                "extraction_rules": [{"name": "Bad", "selector": "", "output": "text", "mode": "first"}]
+            }),
+        ),
+        call(
+            6,
+            "start_crawl",
+            json!({
+                "seed_url": "https://example.com/",
+                "request_key": "bad-5",
+                "urls": "https://example.com/"
+            }),
+        ),
+    ]);
+    let run = run_lines(lines, |_| panic!("invalid options must not reach desktop"));
+    let fields = [
+        "check_accessibility",
+        "capture",
+        "depth",
+        "extraction_rules",
+        "urls",
+    ];
+    for (index, field) in fields.iter().enumerate() {
+        let result = tool_result(&run.responses[index + 1]);
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["structuredContent"]["error"]["field"], *field);
+    }
+}
+
+fn page_info(index: usize) -> PageInfo {
+    PageInfo {
+        url: format!("https://example.com/page-{index}"),
+        status: 200,
+        content_type: "text/html".to_string(),
+        title: format!("Page {index}"),
+        meta_description: "A description".to_string(),
+        h1s: vec![format!("Heading {index}")],
+        h1_count: 1,
+        canonical: format!("https://example.com/page-{index}"),
+        words: 120,
+        depth: 1,
+        indexability: "No indexing block detected".to_string(),
+        og_title: "OG".to_string(),
+        og_description: "Desc".to_string(),
+        og_image: "https://example.com/og.png".to_string(),
+        html_lang: "en".to_string(),
+        images: 2,
+        images_missing_alt: 1,
+        error: String::new(),
+        in_sitemap: true,
+        extraction: vec![PageExtraction {
+            rule_id: "rule-1".to_string(),
+            name: "Headings".to_string(),
+            state: "Matched".to_string(),
+            values: vec![format!("Heading {index}")],
+            limited: false,
+        }],
+        accessibility_state: "Completed".to_string(),
+        accessibility_violations: 0,
+        accessibility_needs_review: 1,
+    }
+}
+
+#[test]
+fn list_pages_paginates_and_binds_cursors_to_the_run() {
+    let pages = [page_info(1), page_info(2)];
+    let reply = |request: &IpcRequest| {
+        let DesktopCommand::ListPages { cursor, .. } = &request.command else {
+            panic!("unexpected command: {:?}", request.command);
+        };
+        let offset: usize = cursor.as_deref().unwrap_or("0").parse().unwrap();
+        let items = pages
+            .iter()
+            .skip(offset)
+            .take(1)
+            .cloned()
+            .collect::<Vec<_>>();
+        let next = (offset + items.len() < pages.len()).then(|| (offset + items.len()).to_string());
+        success(
+            request,
+            DesktopPayload::Pages {
+                page: PagePage {
+                    run_id: "run-1".to_string(),
+                    items,
+                    next_cursor: next,
+                },
+            },
+        )
+    };
+    let lines = with_init(vec![call(
+        2,
+        "list_pages",
+        json!({"run_id": "run-1", "limit": 1}),
+    )]);
+    let run = run_lines(lines, reply);
+    let first = tool_data(&run.responses[1]);
+    assert_eq!(first["returned"], 1);
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["items"][0]["url"], "https://example.com/page-1");
+    assert_eq!(first["items"][0]["extraction"][0]["name"], "Headings");
+    let cursor = first["next_cursor"].as_str().expect("cursor").to_string();
+
+    let lines = with_init(vec![call(
+        2,
+        "list_pages",
+        json!({"run_id": "run-1", "cursor": cursor, "limit": 1}),
+    )]);
+    let run = run_lines(lines, reply);
+    let second = tool_data(&run.responses[1]);
+    assert_eq!(second["returned"], 1);
+    assert_eq!(second["has_more"], false);
+    assert_eq!(second["items"][0]["url"], "https://example.com/page-2");
+
+    let lines = with_init(vec![call(
+        2,
+        "list_pages",
+        json!({"run_id": "run-2", "cursor": cursor}),
+    )]);
+    let run = run_lines(lines, |_| {
+        panic!("mismatched cursor must not reach desktop")
+    });
+    let result = tool_result(&run.responses[1]);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["error"]["field"], "cursor");
+}
+
+#[test]
+fn list_links_and_compare_runs_forward_and_render() {
+    let lines = with_init(vec![
+        call(
+            2,
+            "list_links",
+            json!({"run_id": "run-1", "findings_only": true}),
+        ),
+        call(
+            3,
+            "compare_runs",
+            json!({"baseline_run_id": "run-1", "current_run_id": "run-2"}),
+        ),
+    ]);
+    let run = run_lines(lines, |request| match &request.command {
+        DesktopCommand::ListLinks {
+            run_id,
+            findings_only,
+            ..
+        } => {
+            assert_eq!(run_id, "run-1");
+            assert!(*findings_only);
+            success(
+                request,
+                DesktopPayload::Links {
+                    page: LinkPage {
+                        run_id: "run-1".to_string(),
+                        findings_only: true,
+                        total_occurrences: 7,
+                        matched: 1,
+                        items: vec![LinkInfo {
+                            source_url: "https://example.com/".to_string(),
+                            raw_href: "/missing".to_string(),
+                            resolved_url: "https://example.com/missing".to_string(),
+                            anchor: "Missing".to_string(),
+                            stage: "Source HTML".to_string(),
+                            state: "Checked".to_string(),
+                            status: Some(404),
+                            ..LinkInfo::default()
+                        }],
+                        next_cursor: None,
+                    },
+                },
+            )
+        }
+        DesktopCommand::CompareRuns {
+            baseline_run_id,
+            current_run_id,
+        } => {
+            assert_eq!(baseline_run_id, "run-1");
+            assert_eq!(current_run_id, "run-2");
+            success(
+                request,
+                DesktopPayload::Comparison {
+                    comparison: RunComparison {
+                        baseline_run_id: "run-1".to_string(),
+                        current_run_id: "run-2".to_string(),
+                        baseline_site: "https://example.com/".to_string(),
+                        current_site: "https://example.com/".to_string(),
+                        sites_match: true,
+                        baseline_outcome: "completed".to_string(),
+                        current_outcome: "completed".to_string(),
+                        baseline_captured_pages: 10,
+                        current_captured_pages: 10,
+                        page_delta: 0,
+                        baseline_findings: 2,
+                        current_findings: 1,
+                        finding_delta: -1,
+                        coverage: ComparisonCoverage {
+                            baseline_incomplete: false,
+                            current_incomplete: false,
+                            baseline_notes: vec![],
+                            current_notes: vec![],
+                            baseline_page_limit: 10,
+                            current_page_limit: 10,
+                        },
+                        added: vec![],
+                        removed: vec![CompareFinding {
+                            key: "missing_title".to_string(),
+                            category: FindingCategory::Titles,
+                            title: "1 page has no title".to_string(),
+                            priority: FindingPriority::FixNext,
+                            affected: 1,
+                            unit: "pages".to_string(),
+                            affected_urls: 1,
+                        }],
+                        changed: vec![ChangedFinding {
+                            key: "missing_meta".to_string(),
+                            category: FindingCategory::MetaDescriptions,
+                            title: "1 page has no meta description".to_string(),
+                            priority: FindingPriority::FixNext,
+                            baseline_affected: 3,
+                            current_affected: 1,
+                            baseline_affected_urls: 3,
+                            current_affected_urls: 1,
+                            added_urls: vec![],
+                            removed_urls: vec!["https://example.com/a".to_string()],
+                            added_urls_total: 0,
+                            removed_urls_total: 1,
+                        }],
+                        unchanged: 0,
+                        warning: None,
+                    },
+                },
+            )
+        }
+        other => panic!("unexpected command: {other:?}"),
+    });
+    let links = tool_data(&run.responses[1]);
+    assert_eq!(links["findings_only"], true);
+    assert_eq!(links["total_occurrences"], 7);
+    assert_eq!(links["matched"], 1);
+    assert_eq!(links["items"][0]["status"], 404);
+    assert_eq!(links["items"][0]["state"], "Checked");
+    let comparison = tool_data(&run.responses[2]);
+    assert_eq!(comparison["page_delta"], 0);
+    assert_eq!(comparison["finding_delta"], -1);
+    assert_eq!(comparison["removed"][0]["key"], "missing_title");
+    assert_eq!(comparison["changed"][0]["removed_urls_total"], 1);
+}
+
+#[test]
+fn export_crawl_forwards_optional_destination() {
+    let lines = with_init(vec![call(
+        2,
+        "export_crawl",
+        json!({"run_id": "run-1", "format": "html", "destination": "/tmp/calmtoad-report.html"}),
+    )]);
+    let run = run_lines(lines, |request| {
+        let DesktopCommand::ExportCrawl { destination, .. } = &request.command else {
+            panic!("unexpected command: {:?}", request.command);
+        };
+        assert_eq!(destination.as_deref(), Some("/tmp/calmtoad-report.html"));
+        success(
+            request,
+            DesktopPayload::ExportStatus {
+                status: ExportStatus {
+                    request_id: "export-1".to_string(),
+                    run_id: "run-1".to_string(),
+                    format: ExportFormat::Html,
+                    state: ExportState::Writing,
+                    message: Some("Writing to /tmp/calmtoad-report.html".to_string()),
+                },
+            },
+        )
+    });
+    let data = tool_data(&run.responses[1]);
+    assert_eq!(data["request_id"], "export-1");
+    assert_eq!(data["state"], "writing");
+
+    let lines = with_init(vec![call(
+        2,
+        "export_crawl",
+        json!({"run_id": "run-1", "format": "html", "destination": "relative/path.html"}),
+    )]);
+    let run = run_lines(lines, |_| {
+        panic!("relative destination must not reach desktop")
+    });
+    let result = tool_result(&run.responses[1]);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["error"]["field"], "destination");
 }
 
 #[cfg(unix)]

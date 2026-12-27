@@ -1011,6 +1011,7 @@ pub(super) fn build(
     };
 
     let has_internal_graph = state.pages.iter().any(|p| !p.links.is_empty());
+    let has_http_response = state.pages.iter().any(|page| page.status > 0);
     let has_complete_sitemap = state.sitemap.discovery_done
         && state.sitemap.partial.is_none()
         && !state.sitemap.urls.is_empty();
@@ -1049,6 +1050,8 @@ pub(super) fn build(
     let mut buffer = String::new();
 
     for page in &state.pages {
+        let in_redirect_chain =
+            (300..400).contains(&page.status) && trace_redirect_chain(page, &page_by_url).is_some();
         if !(200..=299).contains(&page.status) {
             if page.url == seed && !(300..=399).contains(&page.status) {
                 homepage.add(page);
@@ -1060,7 +1063,14 @@ pub(super) fn build(
                         oc.response_fetch += 1;
                     }
                     300..=399 => {
-                        redirect.add(page);
+                        // A chain page is reported once as RedirectChain; single-hop
+                        // redirects are reported as Redirect so the same URL is not listed
+                        // under two findings at different priorities.
+                        if in_redirect_chain {
+                            redirect_chains.add(page);
+                        } else {
+                            redirect.add(page);
+                        }
                         oc.response_redirect += 1;
                     }
                     400..=499 => {
@@ -1074,10 +1084,6 @@ pub(super) fn build(
                     _ => {}
                 }
             }
-        }
-
-        if (300..400).contains(&page.status) && trace_redirect_chain(page, &page_by_url).is_some() {
-            redirect_chains.add(page);
         }
 
         match page.indexability.label {
@@ -1248,10 +1254,13 @@ pub(super) fn build(
         }
     }
     if accessibility_enabled {
+        let not_applicable = |page: &&Page| {
+            page.accessibility.scan.state == calmtoad::accessibility::ExecutionState::NotApplicable
+        };
         oc.accessibility_eligible = state
             .pages
             .iter()
-            .filter(|page| !page.accessibility.has_coverage_gap())
+            .filter(|page| not_applicable(page) || !page.accessibility.has_coverage_gap())
             .count();
         oc.accessibility_urls = state
             .pages
@@ -1266,7 +1275,7 @@ pub(super) fn build(
         oc.accessibility_incomplete = state
             .pages
             .iter()
-            .filter(|page| page.accessibility.has_coverage_gap())
+            .filter(|page| !not_applicable(page) && page.accessibility.has_coverage_gap())
             .count();
     }
     if let Some(analysis) = state.content_analysis.as_deref() {
@@ -1317,6 +1326,7 @@ pub(super) fn build(
         &links,
         content_partial,
         accessibility_enabled,
+        has_http_response,
     );
     (counts, oc, model)
 }
@@ -1353,6 +1363,7 @@ fn model_from(
     links: &Tally,
     content_partial: usize,
     accessibility_enabled: bool,
+    has_http_response: bool,
 ) -> OverviewModel {
     let mut review = Vec::new();
     let pages_eligible = counts.pages;
@@ -1422,7 +1433,7 @@ fn model_from(
         ReviewTarget::Response,
         Some("Client error"),
     );
-    if oc.sitemap_file_findings > 0 {
+    if has_http_response && oc.sitemap_file_findings > 0 {
         review.push(candidate(
             ReviewKind::SitemapFile,
             format!(
@@ -1750,7 +1761,8 @@ fn model_from(
         ReviewTarget::Meta,
         Some("Too short"),
     );
-    if let Some(robots_txt) = state.robots_txt.as_deref()
+    if has_http_response
+        && let Some(robots_txt) = state.robots_txt.as_deref()
         && !robots_txt.trim().is_empty()
     {
         let report = audit_robots_for_state(state, robots_txt);
@@ -1826,7 +1838,7 @@ fn model_from(
         ReviewTarget::InternalFindings,
         None,
     );
-    if !state.sitemap.urls.is_empty() {
+    if has_http_response && !state.sitemap.urls.is_empty() {
         let hygiene = calmtoad::aeo::audit_sitemap_lastmod(
             state.sitemap.urls.iter().map(|u| u.lastmod.as_deref()),
         );
@@ -1889,7 +1901,7 @@ fn model_from(
             review.push(item);
         }
     }
-    if let Some(llms_status) = state.llms_txt.as_ref() {
+    if has_http_response && let Some(llms_status) = state.llms_txt.as_ref() {
         let llms_url = state
             .run
             .as_ref()

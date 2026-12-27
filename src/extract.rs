@@ -139,7 +139,7 @@ impl CompiledRules {
             .iter()
             .map(|header| header.to_ascii_lowercase())
             .collect::<HashSet<_>>();
-        for header in ["EXTRACT", "RUN", "URL"] {
+        for header in ["EXTRACT", "RUN", "URL", "H1"] {
             reserved.insert(header.to_ascii_lowercase());
         }
         let mut compiled = Vec::new();
@@ -166,7 +166,10 @@ impl CompiledRules {
                 errors.push(RuleError {
                     index,
                     field: "name",
-                    message: "Name collides with a reserved inventory column".into(),
+                    message: format!(
+                        "Name \"{}\" collides with a reserved inventory column; choose a different rule name",
+                        rule.name.trim()
+                    ),
                 });
             }
             if rule.id.trim().is_empty() {

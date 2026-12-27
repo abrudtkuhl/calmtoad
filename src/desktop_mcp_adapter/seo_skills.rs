@@ -100,7 +100,7 @@ pub(super) fn tool_definition() -> Value {
     json!({
         "name": "get_seo_skill",
         "title": "Get SEO workflow skill",
-        "description": "Discover and load Calm Toad desktop workflows for technical SEO, indexability, redirect and link QA, on-page SEO, AEO readiness, and fix verification. Omit name for the catalog. Load the matching guide before using crawl tools for one of these workflows.",
+        "description": "Discover and load Calm Toad desktop workflows for technical SEO, indexability, redirect and link QA, on-page SEO, AEO readiness, and fix verification. Omit name for the catalog; pass a name from the catalog to load that guide's Markdown. Load the matching guide before using crawl tools for one of these workflows.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -113,7 +113,36 @@ pub(super) fn tool_definition() -> Value {
                 },
             },
         },
-        "outputSchema": super::tool_output_schema(),
+        "outputSchema": super::tool_output_schema_for(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "skills": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "title": { "type": "string" },
+                            "description": { "type": "string" },
+                            "uri": { "type": "string" },
+                            "mimeType": { "type": "string" },
+                        },
+                        "required": ["name", "title", "description", "uri", "mimeType"],
+                    },
+                },
+                "skill": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "title": { "type": "string" },
+                        "description": { "type": "string" },
+                        "uri": { "type": "string" },
+                        "mimeType": { "type": "string" },
+                    },
+                },
+                "markdown": { "type": "string" },
+            },
+        })),
         "annotations": {
             "readOnlyHint": true,
             "openWorldHint": false,
@@ -145,7 +174,7 @@ pub(super) fn tool_text(data: &Value) -> String {
     }
 
     let mut text = String::from(
-        "Available Calm Toad SEO skills. Call get_seo_skill with a name to load its guide.",
+        "Available Calm Toad SEO skills. Call get_seo_skill with a name from this catalog to load its guide.",
     );
     for skill in SKILLS {
         text.push_str(&format!("\n- **{}** — {}", skill.name, skill.description));
