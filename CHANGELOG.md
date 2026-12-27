@@ -5,6 +5,34 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-26
+
+### Added
+
+- **New MCP tools for agent workflows.** `list_runs` lists the current run and up to three replaced runs with counts, timestamps, stop reason, and capture options. `list_pages` returns the sorted captured-page inventory (including clean pages): status, title, meta description, H1s, canonical, words, depth, indexability, Open Graph tags, html lang, image counts, sitemap membership, custom extraction outcomes, and accessibility summary. `list_links` exposes anchor-level link occurrences with check state, HTTP status, final URL, redirect chain, reasons, and finding/incomplete flags (`findings_only` filters to link-check findings). `compare_runs` compares a baseline and current retained run: page/finding deltas, coverage, added/removed findings by key, and changed findings with added/removed URL sets plus warnings when sites, crawl options, or coverage differ.
+- **Per-crawl MCP options.** `start_crawl` accepts optional `capture` (`html` or `browser`), `depth` (0–10), `use_sitemaps`, `check_external_links`, `check_accessibility` (Browser-only axe WCAG audit), `extraction_rules` (up to 20 custom CSS extraction rules), and `urls` (audit a submitted URL list inside the seed host scope). Browser capture needs a Chrome/Chromium already chosen in the desktop app.
+- **Unattended MCP exports.** `export_crawl` accepts an optional absolute `destination` path to write CSV or HTML directly without a save dialog, reports progress states and the saved path, and CSV exports now include one column per custom extraction rule.
+- **Finding-specific MCP evidence.** `get_finding_evidence` now returns evidence that proves each finding: title/meta description lengths with limits and overage, every retained H1 and the H1 count, tag-by-tag Open Graph presence, canonical declarations and target status, redirect destination/hop count/final URL/final status/loop, sitemap `lastmod` values and sources per URL, content-similarity score and excerpt, JSON-LD block syntax errors (line/column), duplicate keys and `@type` values, axe rule facts, blocked bot paths with robots.txt user-agent groups, broken-link targets, and anchor-level link-check facts.
+- **Typed per-tool MCP output schemas.** Every tool declares a data schema for its `structuredContent` instead of a generic object, including error code enums and new summary fields.
+- **Richer MCP summaries and reports.** `get_crawl_summary` now includes `captured_pages`, distinct `unique_counts` alongside summed `counts`, `counts_note`, per-finding `id`/`affected`/`unit`/`affected_urls`, timestamps, `stop_reason`, and all crawl options used. Audit reports show units, finding IDs, distinct versus mention counts, options, and correctly pluralized evidence labels.
+
+### Fixed
+
+- **Trailing-slash redirects are no longer misreported as redirect loops or chains.** URL identity now preserves trailing slashes, so `/page` → `/page/` 301s point at a real destination page that is crawled and audited instead of looking like a self-loop. Single-hop redirects are reported only as `redirect`; multi-hop/loop pages only as `redirect_chain`.
+- **MCP text is no longer replaced with `[redacted: html]`.** Tag-like prose such as `<h1>` and `<lastmod>` is HTML-escaped in structured data and Markdown reports while credentials stay redacted; a false credential warning on numeric evidence labels like "Normalized token count" is also fixed.
+- **MCP exports work.** `export_crawl` now accepts the desktop's export-status payload instead of failing with an internal payload error.
+- **MCP run discovery, errors, and idempotency.** Unknown runs, mixed-up `request_id`/`run_id`, bad finding IDs, unknown exports, and busy crawls now return actionable messages that point at `list_runs` or the right ID. `request_key` retries return the original request (`deduplicated: true`) while its run is retained, and parameter mismatches are rejected. Cursors are bound to their run and filter/finding/findings-only scope with scope-specific errors. Seed URLs with surrounding whitespace are rejected.
+- **Refused seed fetches report a failed crawl.** They now show `failed` state, 0 captured pages, one homepage/fetch-failure finding, and no derivative sitemap, llms.txt, or robots findings.
+- **External link checks reach MCP evidence.** Options check results are merged into `list_links` and link findings; non-HTTP schemes such as `mailto:` are skipped evidence rather than broken-link findings, and checked rows clear stale queued reasons.
+- **Sitemap, accessibility, and structured-data evidence is complete.** Sitemap lastmod findings enumerate the actual affected sitemap URLs; accessibility and structured-data evidence include every affected page, not just the first sample; bot findings count the robots.txt URL with bot counts in `affected`/`unit`.
+- **URL-list runs report submitted-row coverage.** Skipped, out-of-scope, invalid, duplicate, and unchecked rows are summarized in coverage notes and make coverage partial, while `external_links_checked` is reported false because list mode does not run optional link checks.
+- **Extraction rule validation names reserved columns.** Names colliding with CSV columns (including `H1`) are rejected with the offending name, and reserved names are documented.
+
+### Improved
+
+- **Expanded and corrected MCP guides.** All six bundled SEO workflow skills and the shared MCP guidance now match real tool behavior: new tools and crawl options, evidence limits, export states, failure reporting, counts semantics, cursor binding, run retention, and honest limits for AEO/accessibility, link evidence, and fix verification.
+- **Deterministic ordering** for MCP pages, links, URLs, and evidence, and explicit notes when page-limit sampling or coverage can change findings between identical crawls.
+
 ## [0.28.0] - 2026-12-22
 
 ### Added
