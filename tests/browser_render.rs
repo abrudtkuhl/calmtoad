@@ -2055,6 +2055,39 @@ fn browser_mode_crawl_audits_rendered_documents_and_keeps_source_evidence() {
         plain.h1s.iter().all(|heading| heading != "Server heading"),
         "the pre-script heading is not audited as the document"
     );
+    // Both raw source HTML and the rendered DOM were captured, so AI checks ran on the
+    // source document and the raw-vs-rendered diff records the scripted changes.
+    assert_eq!(
+        plain.ai.snippet_coverage,
+        calmtoad::crawl::AiCheckCoverage::Complete
+    );
+    assert_eq!(
+        plain.ai.injection_coverage,
+        calmtoad::crawl::AiCheckCoverage::Complete
+    );
+    assert_eq!(
+        plain.ai.dom_diff_coverage,
+        calmtoad::crawl::AiCheckCoverage::Complete
+    );
+    let plain_diff = plain
+        .ai
+        .dom_diff
+        .as_deref()
+        .expect("raw vs rendered diff recorded for a Browser capture with source HTML");
+    assert!(plain_diff.has_content_diff());
+    assert!(plain_diff.added_links.iter().any(|link| link == "/from-js"));
+    assert!(
+        plain_diff
+            .added_headings
+            .iter()
+            .any(|heading| heading.text.contains("Hydrated"))
+    );
+    assert!(
+        plain_diff
+            .added_words
+            .iter()
+            .any(|word| word.contains("hydrated"))
+    );
     // A link the script added after load is discovered and crawled.
     assert_eq!(page("/from-js").status, 404);
 

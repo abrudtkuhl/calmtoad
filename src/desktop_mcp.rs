@@ -361,6 +361,24 @@ pub enum DesktopCommand {
         baseline_run_id: String,
         current_run_id: String,
     },
+    NextActions {
+        run_id: String,
+        cursor: Option<String>,
+    },
+    /// Evaluate the per-bot robots.txt AI matrix for a retained run or for provided robots.txt
+    /// text on a bounded path list.
+    CheckBotAccess {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        robots_txt: Option<String>,
+        #[serde(default)]
+        paths: Option<Vec<String>>,
+    },
+    ExportAgentBrief {
+        run_id: String,
+        format: AgentBriefFormat,
+    },
     ExportCrawl {
         run_id: String,
         format: ExportFormat,
@@ -389,6 +407,7 @@ pub enum IpcResponse {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum DesktopPayload {
     Pairing {
         connected: bool,
@@ -432,6 +451,15 @@ pub enum DesktopPayload {
     },
     AuditReport {
         report: AuditReport,
+    },
+    NextActions {
+        page: NextActionPage,
+    },
+    BotAccess {
+        report: Box<BotAccessReport>,
+    },
+    AgentBrief {
+        brief: AgentBrief,
     },
     ExportRequest {
         request_id: String,
@@ -562,6 +590,116 @@ pub struct CrawlSummary {
     /// Names of the custom extraction rules frozen into this run.
     #[serde(default)]
     pub extraction_rules: Vec<String>,
+    /// AI & agent-readiness summary derived from the same run data as findings (robots AI
+    /// matrix, snippet/archive directives, hidden prompt-injection scan, raw-vs-rendered diff).
+    #[serde(default)]
+    pub ai_readiness: Option<AiReadinessSummary>,
+}
+
+/// Compact AI-readiness summary for one run, derived from the same evidence as findings.
+/// Counts cover only what was actually inspected; partial coverage is stated, never clean.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AiReadinessSummary {
+    /// Per-bot AI matrix from the captured robots.txt, when one was fetched.
+    #[serde(default)]
+    pub robots_matrix: Option<RobotsMatrixSummary>,
+    /// Pages where the snippet/archive or hidden-text checks ran (complete or partial).
+    pub pages_scanned: usize,
+    /// Pages where an AI page check is partial or unavailable; no clean result is claimed.
+    pub pages_partial: usize,
+    pub snippet_blocked_pages: usize,
+    pub copilot_limited_pages: usize,
+    pub hidden_injection_pages: usize,
+    pub hidden_injection_findings: usize,
+    /// Pages where both raw source HTML and the rendered DOM were captured for comparison.
+    pub dom_diff_pages: usize,
+    pub dom_diff_changed_pages: usize,
+    pub coverage_notes: Vec<String>,
+}
+
+/// Blocked bot agents per purpose group from the captured robots.txt.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RobotsMatrixSummary {
+    pub paths: Vec<String>,
+    pub search_and_answers_blocked: Vec<String>,
+    pub user_fetch_blocked: Vec<String>,
+    pub model_training_blocked: Vec<String>,
+    pub truncated: bool,
+}
+
+/// Outcome of `check_bot_access`: the per-bot AI matrix for tested paths with deciding rules.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BotAccessReport {
+    /// "run" when evaluated from a retained run's robots.txt, "robots_txt" for provided text.
+    pub source: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub site: Option<String>,
+    /// "provided", "key_paths" or "key_and_crawled_paths".
+    pub path_source: String,
+    pub paths: Vec<String>,
+    pub robots_bytes: usize,
+    /// True when robots.txt parsing or the path cap was hit; some rules or paths were not
+    /// evaluated and the matrix is partial.
+    pub truncated: bool,
+    pub summary: BotAccessSummary,
+    pub bots: Vec<BotAccessBot>,
+    pub snippets: Vec<BotAccessSnippet>,
+    pub caveats: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BotAccessSummary {
+    pub total_bots: usize,
+    pub blocked_bots: usize,
+    pub fully_blocked_bots: usize,
+    pub search_and_answers_total: usize,
+    pub search_and_answers_blocked: usize,
+    pub user_fetch_total: usize,
+    pub user_fetch_blocked: usize,
+    pub model_training_total: usize,
+    pub model_training_blocked: usize,
+}
+
+/// One deciding robots.txt rule shared by the tested paths it decided for a bot.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BotAccessRule {
+    /// "allow", "disallow" or "no_matching_rule".
+    pub kind: String,
+    pub pattern: String,
+    pub rule_line: usize,
+    pub user_agent: String,
+    pub user_agent_line: usize,
+    /// "specific_rule", "fallback_rule", "wildcard_rule" or "no_matching_rule".
+    pub basis: String,
+    /// Tested paths this rule decided.
+    pub paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BotAccessBot {
+    pub agent: String,
+    pub vendor: String,
+    /// "search_and_answers", "user_fetch" or "model_training".
+    pub group: String,
+    pub group_label: String,
+    pub summary: String,
+    pub blocked_paths: Vec<String>,
+    pub allowed_paths: Vec<String>,
+    /// Deciding rules for the blocked paths.
+    pub blocked_rules: Vec<BotAccessRule>,
+    /// Deciding rules for allowed paths, including paths allowed by default (no matching rule).
+    pub allow_rules: Vec<BotAccessRule>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BotAccessSnippet {
+    pub id: String,
+    pub title: String,
+    pub already_in_place: bool,
+    pub text: String,
+    pub note: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -721,6 +859,90 @@ pub struct AuditReport {
     pub truncated: bool,
 }
 
+/// One check that did not run or did not finish for a crawl, kept separate from findings.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageGapState {
+    /// The check was not run in this crawl.
+    NotRun,
+    /// The check started but did not finish, or coverage was incomplete.
+    Incomplete,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CoverageGap {
+    pub label: String,
+    pub state: CoverageGapState,
+    pub detail: String,
+}
+
+/// One ranked finding in the `next_actions` queue, derived from the same Overview/Issues
+/// priority order and finding ids as `list_findings`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NextAction {
+    /// 1-based rank across the whole queue, stable across pages.
+    pub rank: usize,
+    pub finding_id: String,
+    pub key: String,
+    pub category: FindingCategory,
+    pub title: String,
+    pub priority: FindingPriority,
+    /// Count in the finding's own unit (pages, files, URLs, bots, occurrences).
+    pub affected: usize,
+    pub unit: String,
+    /// Distinct URL evidence count implicated by this finding.
+    pub affected_urls: usize,
+    /// Count text from Overview (for example "3 of 12 pages").
+    pub affected_text: String,
+    pub evidence_mode: EvidenceMode,
+    /// Plain-language reason from Overview why the finding matters.
+    pub why: String,
+    /// The single next step to start with.
+    pub next_step: String,
+    /// Representative URL from the finding.
+    pub url: String,
+    /// True when one shared template likely produces the finding.
+    pub site_wide: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NextActionCounts {
+    pub total: usize,
+    pub fix_first: usize,
+    pub fix_next: usize,
+    pub polish: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NextActionPage {
+    pub run_id: String,
+    pub site: String,
+    pub outcome: String,
+    pub coverage: CoverageSummary,
+    /// Checks that were not run or did not finish, in addition to `coverage.notes`.
+    #[serde(default)]
+    pub gaps: Vec<CoverageGap>,
+    pub counts: NextActionCounts,
+    pub items: Vec<NextAction>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentBriefFormat {
+    Markdown,
+    Json,
+}
+
+/// Inline agent-ready brief returned directly (no save dialog), bounded by the desktop.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AgentBrief {
+    pub run_id: String,
+    pub format: AgentBriefFormat,
+    pub content: String,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct UrlEvidence {
     pub url: String,
@@ -763,6 +985,22 @@ pub struct PageInfo {
     pub accessibility_violations: usize,
     #[serde(default)]
     pub accessibility_needs_review: usize,
+    /// Coverage of the snippet/archive directive audit on this page (Complete, Partial,
+    /// Not applicable, Unavailable). A partial or unavailable state is never a clean result.
+    #[serde(default)]
+    pub ai_snippet_state: String,
+    /// Coverage of the hidden prompt-injection scan on this page.
+    #[serde(default)]
+    pub ai_injection_state: String,
+    #[serde(default)]
+    pub ai_snippet_blocked: bool,
+    #[serde(default)]
+    pub ai_copilot_limited: bool,
+    #[serde(default)]
+    pub ai_hidden_injection_findings: usize,
+    /// Raw HTML vs browser-rendered DOM comparison when both documents were captured.
+    #[serde(default)]
+    pub ai_dom_diff: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

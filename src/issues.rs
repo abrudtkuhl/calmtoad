@@ -630,6 +630,10 @@ fn affected_section(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
                 | ReviewKind::DeepPage
                 | ReviewKind::AiSearchBotsBlocked
                 | ReviewKind::AiTrainingBotsBlocked
+                | ReviewKind::AiUserFetchBotsBlocked
+                | ReviewKind::AiSnippetBlocked
+                | ReviewKind::AiCopilotLimited
+                | ReviewKind::AiHiddenPromptInjection
                 | ReviewKind::ThinRawHtmlForAi
                 | ReviewKind::SitemapLastmodHygiene
                 | ReviewKind::LlmsTxt
@@ -792,6 +796,16 @@ pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Opt
             .blocked_training_bots()
             .into_iter()
             .map(|r| r.agent.as_str())
+            .collect();
+        return (!blocked.is_empty()).then(|| format!("Blocked: {}", blocked.join(", ")));
+    }
+    if kind == ReviewKind::AiUserFetchBotsBlocked {
+        let robots_txt = state.robots_txt.as_deref()?;
+        let matrix = overview::audit_robots_matrix_for_state(state, robots_txt);
+        let blocked: Vec<&str> = matrix
+            .blocked_in_group(calmtoad::ai_checks::BotPurposeGroup::UserFetch)
+            .into_iter()
+            .map(|entry| entry.agent.as_str())
             .collect();
         return (!blocked.is_empty()).then(|| format!("Blocked: {}", blocked.join(", ")));
     }
@@ -1008,8 +1022,45 @@ pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Opt
                 if page.words == 1 { "word" } else { "words" }
             )
         }),
+        ReviewKind::AiSnippetBlocked => {
+            let report = &page.ai.snippet;
+            report.google_snippet_blocked.then(|| {
+                let raw = report
+                    .directives
+                    .iter()
+                    .find(|directive| {
+                        (directive.nosnippet || directive.max_snippet_zero)
+                            && directive
+                                .agent
+                                .as_deref()
+                                .is_none_or(|agent| agent == "googlebot")
+                    })
+                    .map(|directive| directive.raw.as_str())
+                    .unwrap_or("nosnippet / max-snippet:0");
+                format!("Blocks AI snippets: {}", truncate_inline(raw, 80))
+            })
+        }
+        ReviewKind::AiCopilotLimited => {
+            let report = &page.ai.snippet;
+            let mut reasons = Vec::new();
+            if let Some(limit) = report.copilot_limit {
+                reasons.push(limit.label().to_string());
+            }
+            if report.google_noimageindex {
+                reasons.push("noimageindex".to_string());
+            }
+            (!reasons.is_empty()).then(|| format!("Limits AI answers: {}", reasons.join(", ")))
+        }
+        ReviewKind::AiHiddenPromptInjection => page.ai.injection.findings.first().map(|finding| {
+            format!(
+                "{}: {}",
+                finding.carrier.label(),
+                truncate_inline(&finding.excerpt, 80)
+            )
+        }),
         ReviewKind::AiSearchBotsBlocked
         | ReviewKind::AiTrainingBotsBlocked
+        | ReviewKind::AiUserFetchBotsBlocked
         | ReviewKind::SitemapLastmodHygiene
         | ReviewKind::LlmsTxt => None,
         ReviewKind::BrokenLinks => page.links.iter().find_map(|target| {

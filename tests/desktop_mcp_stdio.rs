@@ -8,12 +8,14 @@ use std::collections::HashSet;
 use std::io::Cursor;
 
 use calmtoad::desktop_mcp::{
-    AuditReport, ChangedFinding, CompareFinding, ComparisonCoverage, CoverageSummary, CrawlState,
-    CrawlStatus, CrawlSummary, DesktopCommand, DesktopError, DesktopPayload, ErrorCode,
-    EvidenceFact, EvidenceMode, EvidencePage, ExportFormat, ExportState, ExportStatus,
-    FindingCategory, FindingPage, FindingPriority, FindingSummary, IpcRequest, IpcResponse,
-    LinkInfo, LinkPage, OverviewCounts, PageExtraction, PageInfo, PagePage, RunComparison, RunInfo,
-    StartCrawlCapture, UrlEvidence,
+    AgentBrief, AgentBriefFormat, AiReadinessSummary, AuditReport, BotAccessBot, BotAccessReport,
+    BotAccessRule, BotAccessSnippet, BotAccessSummary, ChangedFinding, CompareFinding,
+    ComparisonCoverage, CoverageGap, CoverageGapState, CoverageSummary, CrawlState, CrawlStatus,
+    CrawlSummary, DesktopCommand, DesktopError, DesktopPayload, ErrorCode, EvidenceFact,
+    EvidenceMode, EvidencePage, ExportFormat, ExportState, ExportStatus, FindingCategory,
+    FindingPage, FindingPriority, FindingSummary, IpcRequest, IpcResponse, LinkInfo, LinkPage,
+    NextAction, NextActionCounts, NextActionPage, OverviewCounts, PageExtraction, PageInfo,
+    PagePage, RobotsMatrixSummary, RunComparison, RunInfo, StartCrawlCapture, UrlEvidence,
 };
 use calmtoad::desktop_mcp_adapter::{
     AdapterConfig, DEFAULT_MCP_PROTOCOL_VERSION, DEFAULT_START_PAGE_LIMIT, DesktopTransport,
@@ -226,6 +228,7 @@ fn summary(run_id: &str) -> CrawlSummary {
         url_list_mode: false,
         submitted_urls: 0,
         extraction_rules: Vec::new(),
+        ai_readiness: None,
     }
 }
 
@@ -283,6 +286,9 @@ fn initialize_and_tools_list_advertises_the_desktop_tools_and_seo_skills() {
             "list_links",
             "compare_runs",
             "export_crawl",
+            "next_actions",
+            "check_bot_access",
+            "export_agent_brief",
             "get_export_status",
             "get_seo_skill",
         ]
@@ -347,7 +353,7 @@ fn initialize_and_tools_list_advertises_the_desktop_tools_and_seo_skills() {
             .as_array()
             .unwrap()
             .len(),
-        14
+        17
     );
     let runs = tools
         .iter()
@@ -355,6 +361,32 @@ fn initialize_and_tools_list_advertises_the_desktop_tools_and_seo_skills() {
         .expect("list_runs");
     assert_eq!(runs["annotations"]["readOnlyHint"], true);
     assert_eq!(runs["inputSchema"]["required"], json!([]));
+    let next_actions = tools
+        .iter()
+        .find(|tool| tool["name"] == "next_actions")
+        .expect("next_actions");
+    assert_eq!(next_actions["annotations"]["readOnlyHint"], true);
+    assert_eq!(next_actions["inputSchema"]["required"], json!(["run_id"]));
+    assert_eq!(
+        next_actions["inputSchema"]["properties"]["limit"]["maximum"],
+        MAX_PAGE_ITEMS
+    );
+    let brief = tools
+        .iter()
+        .find(|tool| tool["name"] == "export_agent_brief")
+        .expect("export_agent_brief");
+    assert_eq!(brief["annotations"]["readOnlyHint"], true);
+    assert_eq!(
+        brief["inputSchema"]["required"],
+        json!(["run_id", "format"])
+    );
+    assert_eq!(
+        brief["inputSchema"]["properties"]["format"]["enum"],
+        json!(["markdown", "json"])
+    );
+    let instructions = init["instructions"].as_str().unwrap();
+    assert!(instructions.contains("next_actions"));
+    assert!(instructions.contains("export_agent_brief"));
 }
 
 #[test]
@@ -1234,6 +1266,7 @@ fn successful_tool_output_has_no_html_cookies_or_credentials() {
                     url_list_mode: false,
                     submitted_urls: 0,
                     extraction_rules: Vec::new(),
+                    ai_readiness: None,
                 },
             },
         ),
@@ -1444,7 +1477,7 @@ fn initialize_negotiates_supported_versions_and_requires_initialization() {
             .as_array()
             .unwrap()
             .len(),
-        14
+        17
     );
 }
 
@@ -1804,6 +1837,12 @@ fn page_info(index: usize) -> PageInfo {
         accessibility_state: "Completed".to_string(),
         accessibility_violations: 0,
         accessibility_needs_review: 1,
+        ai_snippet_state: "Complete".to_string(),
+        ai_injection_state: "Complete".to_string(),
+        ai_snippet_blocked: false,
+        ai_copilot_limited: false,
+        ai_hidden_injection_findings: 0,
+        ai_dom_diff: "not available (Not applicable)".to_string(),
     }
 }
 
@@ -1844,6 +1883,16 @@ fn list_pages_paginates_and_binds_cursors_to_the_run() {
     assert_eq!(first["has_more"], true);
     assert_eq!(first["items"][0]["url"], "https://example.com/page-1");
     assert_eq!(first["items"][0]["extraction"][0]["name"], "Headings");
+    assert_eq!(first["items"][0]["ai_snippet_state"], "Complete");
+    assert_eq!(first["items"][0]["ai_injection_state"], "Complete");
+    assert_eq!(first["items"][0]["ai_snippet_blocked"], false);
+    assert_eq!(first["items"][0]["ai_hidden_injection_findings"], 0);
+    assert!(
+        first["items"][0]["ai_dom_diff"]
+            .as_str()
+            .unwrap()
+            .contains("not available")
+    );
     let cursor = first["next_cursor"].as_str().expect("cursor").to_string();
 
     let lines = with_init(vec![call(
@@ -2036,6 +2085,362 @@ fn export_crawl_forwards_optional_destination() {
     assert_eq!(result["structuredContent"]["error"]["field"], "destination");
 }
 
+fn next_action(rank: usize, key: &str, priority: FindingPriority, site_wide: bool) -> NextAction {
+    NextAction {
+        rank,
+        finding_id: format!("run-1:{key}"),
+        key: key.to_string(),
+        category: FindingCategory::Titles,
+        title: format!("Missing <h1> title {rank}"),
+        priority,
+        affected: rank + 1,
+        unit: "pages".to_string(),
+        affected_urls: rank,
+        affected_text: format!("{} of 12 pages", rank + 1),
+        evidence_mode: EvidenceMode::Urls,
+        why: "Pages without a title compete poorly in search and AI answers.".to_string(),
+        next_step: "Add a unique <title> element.".to_string(),
+        url: format!("https://example.com/page-{rank}?session=abc&q=1"),
+        site_wide,
+    }
+}
+
+fn next_action_page(run_id: &str, items: Vec<NextAction>, incomplete: bool) -> NextActionPage {
+    let counts = NextActionCounts {
+        total: items.len(),
+        fix_first: items
+            .iter()
+            .filter(|item| item.priority == FindingPriority::FixFirst)
+            .count(),
+        fix_next: items
+            .iter()
+            .filter(|item| item.priority == FindingPriority::FixNext)
+            .count(),
+        polish: items
+            .iter()
+            .filter(|item| item.priority == FindingPriority::Polish)
+            .count(),
+    };
+    NextActionPage {
+        run_id: run_id.to_string(),
+        site: "https://example.com/".to_string(),
+        outcome: if incomplete { "stopped" } else { "completed" }.to_string(),
+        coverage: CoverageSummary {
+            incomplete,
+            notes: if incomplete {
+                vec![
+                    "page limit".to_string(),
+                    "sitemap lists 10 URLs; 2 not checked".to_string(),
+                ]
+            } else {
+                Vec::new()
+            },
+        },
+        gaps: if incomplete {
+            vec![
+                CoverageGap {
+                    label: "Accessibility".to_string(),
+                    state: CoverageGapState::NotRun,
+                    detail: "Requires Browser capture".to_string(),
+                },
+                CoverageGap {
+                    label: "Crawl stopped at the 10-page limit".to_string(),
+                    state: CoverageGapState::Incomplete,
+                    detail: "later URLs were not reached".to_string(),
+                },
+            ]
+        } else {
+            Vec::new()
+        },
+        counts,
+        items,
+        next_cursor: None,
+    }
+}
+
+#[test]
+fn next_actions_paginates_and_surfaces_coverage_caveats_without_hiding_gaps() {
+    let items = vec![
+        next_action(1, "missing_title", FindingPriority::FixFirst, true),
+        next_action(2, "duplicate_title", FindingPriority::FixNext, false),
+        next_action(3, "title_too_long", FindingPriority::Polish, false),
+    ];
+    let lines = with_init(vec![call(
+        2,
+        "next_actions",
+        json!({"run_id": "run-1", "limit": 2}),
+    )]);
+    let page_items = items.clone();
+    let run = run_lines(lines, move |request| {
+        let DesktopCommand::NextActions { run_id, cursor } = &request.command else {
+            panic!("unexpected command: {:?}", request.command);
+        };
+        assert_eq!(run_id, "run-1");
+        assert_eq!(cursor.as_deref(), None);
+        success(
+            request,
+            DesktopPayload::NextActions {
+                page: next_action_page("run-1", page_items.clone(), true),
+            },
+        )
+    });
+    let data = tool_data(&run.responses[1]);
+    assert_eq!(data["run_id"], "run-1");
+    assert_eq!(data["site"], "https://example.com/");
+    assert_eq!(data["outcome"], "stopped");
+    assert_eq!(data["coverage"]["incomplete"], true);
+    assert_eq!(data["coverage"]["status"], "partial");
+    assert_eq!(data["coverage"]["notes"][0], "page limit");
+    assert_eq!(data["coverage_gaps"][0]["label"], "Accessibility");
+    assert_eq!(data["coverage_gaps"][0]["state"], "not_run");
+    assert_eq!(
+        data["coverage_gaps"][0]["detail"],
+        "Requires Browser capture"
+    );
+    assert_eq!(data["coverage_gaps"][1]["state"], "incomplete");
+    let caveats = data["caveats"].to_string();
+    assert!(caveats.contains("Coverage is partial"), "{caveats}");
+    assert!(
+        caveats.contains("Accessibility (not_run)"),
+        "caveats must name checks that did not run: {caveats}"
+    );
+    assert_eq!(data["counts"]["total"], 3);
+    assert_eq!(data["counts"]["fix_first"], 1);
+    assert_eq!(data["counts"]["fix_next"], 1);
+    assert_eq!(data["counts"]["polish"], 1);
+    assert_eq!(data["returned"], 2);
+    assert_eq!(data["limit"], 2);
+    assert_eq!(data["has_more"], true);
+    let first = &data["items"][0];
+    assert_eq!(first["rank"], 1);
+    assert_eq!(first["finding_id"], "run-1:missing_title");
+    assert_eq!(first["priority"], "fix_first");
+    assert_eq!(first["category"], "titles");
+    assert_eq!(first["affected"], 2);
+    assert_eq!(first["affected_urls"], 1);
+    assert_eq!(first["affected_text"], "2 of 12 pages");
+    assert_eq!(first["site_wide"], true);
+    assert_eq!(first["evidence_mode"], "urls");
+    assert_eq!(first["title"], "Missing &lt;h1&gt; title 1");
+    assert_eq!(first["next_step"], "Add a unique &lt;title&gt; element.");
+    assert!(
+        first["url"]
+            .as_str()
+            .unwrap()
+            .contains("session=[redacted]&q=1"),
+        "sensitive query values must be redacted: {}",
+        first["url"]
+    );
+    assert_eq!(data["items"][1]["rank"], 2);
+    assert_eq!(data["items"][1]["site_wide"], false);
+    assert!(!run.stdout.contains("session=abc"));
+    let cursor = data["next_cursor"].as_str().expect("cursor").to_string();
+
+    // The next page resumes from the cursor and keeps the overall rank.
+    let lines = with_init(vec![call(
+        2,
+        "next_actions",
+        json!({"run_id": "run-1", "cursor": cursor, "limit": 2}),
+    )]);
+    let page_items = items.clone();
+    let run = run_lines(lines, move |request| {
+        let DesktopCommand::NextActions { run_id, cursor } = &request.command else {
+            panic!("unexpected command: {:?}", request.command);
+        };
+        assert_eq!(run_id, "run-1");
+        assert_eq!(cursor.as_deref(), None);
+        success(
+            request,
+            DesktopPayload::NextActions {
+                page: next_action_page("run-1", page_items.clone(), true),
+            },
+        )
+    });
+    let data = tool_data(&run.responses[1]);
+    assert_eq!(data["items"].as_array().unwrap().len(), 1);
+    assert_eq!(data["items"][0]["rank"], 3);
+    assert_eq!(data["items"][0]["priority"], "polish");
+    assert_eq!(data["returned"], 1);
+    assert_eq!(data["has_more"], false);
+    assert_eq!(data["next_cursor"], Value::Null);
+
+    // A cursor is bound to its run: another run is rejected before forwarding.
+    let lines = with_init(vec![call(
+        2,
+        "next_actions",
+        json!({"run_id": "run-2", "cursor": cursor}),
+    )]);
+    let run = run_lines(lines, |_| {
+        panic!("a cursor for another run must not reach the desktop")
+    });
+    assert!(run.requests.is_empty());
+    let result = tool_result(&run.responses[1]);
+    assert_eq!(result["isError"], true);
+    assert_eq!(
+        result["structuredContent"]["error"]["code"],
+        "invalid_params"
+    );
+    assert_eq!(result["structuredContent"]["error"]["field"], "cursor");
+}
+
+#[test]
+fn next_actions_empty_queue_keeps_partial_coverage_visible() {
+    for (incomplete, expected_caveat) in [
+        (true, "coverage is incomplete"),
+        (false, "No findings were observed within the captured scope"),
+    ] {
+        let lines = with_init(vec![call(2, "next_actions", json!({"run_id": "run-1"}))]);
+        let run = run_lines(lines, move |request| {
+            success(
+                request,
+                DesktopPayload::NextActions {
+                    page: next_action_page("run-1", Vec::new(), incomplete),
+                },
+            )
+        });
+        let data = tool_data(&run.responses[1]);
+        assert_eq!(data["items"], json!([]));
+        assert_eq!(data["returned"], 0);
+        assert_eq!(data["has_more"], false);
+        assert_eq!(data["next_cursor"], Value::Null);
+        assert_eq!(data["counts"]["total"], 0);
+        assert_eq!(data["coverage"]["incomplete"], incomplete);
+        let caveats = data["caveats"].to_string();
+        assert!(
+            caveats.contains(expected_caveat),
+            "caveats must explain an empty queue honestly: {caveats}"
+        );
+        if incomplete {
+            assert!(caveats.contains("Not run or did not finish: Accessibility (not_run)"));
+            assert!(caveats.contains("before treating the site as clean"));
+            assert_eq!(data["coverage_gaps"].as_array().unwrap().len(), 2);
+        } else {
+            assert_eq!(data["coverage_gaps"], json!([]));
+        }
+    }
+}
+
+#[test]
+fn export_agent_brief_returns_inline_content_without_a_file_dialog() {
+    let markdown = "# Calm Toad agent brief — https://example.com/\n\n## Coverage gaps\n";
+    let brief_json = "{\"kind\":\"calmtoad_agent_brief\",\"version\":1}";
+    let lines = with_init(vec![
+        call(
+            2,
+            "export_agent_brief",
+            json!({"run_id": "run-1", "format": "markdown"}),
+        ),
+        call(
+            3,
+            "export_agent_brief",
+            json!({"run_id": "run-1", "format": "json"}),
+        ),
+    ]);
+    let mut call_index = 0;
+    let run = run_lines(lines, move |request| {
+        let DesktopCommand::ExportAgentBrief { run_id, format } = &request.command else {
+            panic!("unexpected command: {:?}", request.command);
+        };
+        assert_eq!(run_id, "run-1");
+        call_index += 1;
+        let (format, content, truncated) = if call_index == 1 {
+            assert_eq!(*format, AgentBriefFormat::Markdown);
+            (AgentBriefFormat::Markdown, markdown, false)
+        } else {
+            assert_eq!(*format, AgentBriefFormat::Json);
+            (AgentBriefFormat::Json, brief_json, true)
+        };
+        success(
+            request,
+            DesktopPayload::AgentBrief {
+                brief: AgentBrief {
+                    run_id: "run-1".to_string(),
+                    format,
+                    content: content.to_string(),
+                    truncated,
+                },
+            },
+        )
+    });
+    assert_eq!(run.requests.len(), 2);
+    assert!(
+        run.requests
+            .iter()
+            .all(|request| matches!(request.command, DesktopCommand::ExportAgentBrief { .. })),
+        "export_agent_brief must not forward an export_crawl save-dialog request"
+    );
+    let result = tool_result(&run.responses[1]);
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["content"][0]["text"], markdown);
+    let data = tool_data(&run.responses[1]);
+    assert_eq!(data["run_id"], "run-1");
+    assert_eq!(data["format"], "markdown");
+    assert_eq!(data["content"], markdown);
+    assert_eq!(data["truncated"], false);
+    assert!(
+        data["next"]
+            .as_str()
+            .is_some_and(|text| text.contains("inline (no file dialog)"))
+    );
+    let result = tool_result(&run.responses[2]);
+    assert_eq!(result["content"][0]["text"], brief_json);
+    let data = tool_data(&run.responses[2]);
+    assert_eq!(data["format"], "json");
+    assert_eq!(data["content"], brief_json);
+    assert_eq!(data["truncated"], true);
+    assert!(
+        !run.stdout.contains("\"request_id\""),
+        "an inline brief must not queue an export request"
+    );
+}
+
+#[test]
+fn next_actions_and_export_agent_brief_reject_invalid_arguments_before_forwarding() {
+    let lines = with_init(vec![
+        call(2, "next_actions", json!({})),
+        call(3, "next_actions", json!({"run_id": "run-1", "limit": 101})),
+        call(4, "next_actions", json!({"run_id": "run-1", "extra": true})),
+        call(
+            5,
+            "export_agent_brief",
+            json!({"run_id": "run-1", "format": "pdf"}),
+        ),
+        call(6, "export_agent_brief", json!({"run_id": "run-1"})),
+        call(
+            7,
+            "export_agent_brief",
+            json!({"run_id": "run-1", "format": "markdown", "destination": "/tmp/brief.md"}),
+        ),
+        call(
+            8,
+            "export_agent_brief",
+            json!({"run_id": "run 1", "format": "json"}),
+        ),
+    ]);
+    let run = run_lines(lines, |_| {
+        panic!("invalid arguments must not reach the desktop")
+    });
+    assert!(run.requests.is_empty());
+    let fields = [
+        "run_id",
+        "limit",
+        "extra",
+        "format",
+        "format",
+        "destination",
+        "run_id",
+    ];
+    for (index, field) in fields.iter().enumerate() {
+        let result = tool_result(&run.responses[index + 1]);
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(
+            result["structuredContent"]["error"]["code"],
+            "invalid_params"
+        );
+        assert_eq!(result["structuredContent"]["error"]["field"], *field);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn session_file_transport_connects_and_uses_the_published_token() {
@@ -2140,5 +2545,275 @@ fn session_file_transport_rejects_loose_permissions() {
         .unwrap_err();
     assert!(
         matches!(error, TransportFailure::Protocol(message) if message.contains("permissions"))
+    );
+}
+
+#[test]
+fn check_bot_access_forwards_run_or_robots_text_and_sanitizes_the_matrix() {
+    let run_report = BotAccessReport {
+        source: "run".into(),
+        run_id: Some("run-1".into()),
+        site: Some("https://example.com/".into()),
+        path_source: "provided".into(),
+        paths: vec!["/pricing".into()],
+        robots_bytes: 64,
+        truncated: false,
+        summary: BotAccessSummary {
+            total_bots: 1,
+            blocked_bots: 1,
+            fully_blocked_bots: 0,
+            search_and_answers_total: 1,
+            search_and_answers_blocked: 1,
+            ..Default::default()
+        },
+        bots: vec![BotAccessBot {
+            agent: "OAI-SearchBot".into(),
+            vendor: "OpenAI".into(),
+            group: "search_and_answers".into(),
+            group_label: "Search & AI answers".into(),
+            summary: "OpenAI search crawler".into(),
+            blocked_paths: vec!["/pricing".into()],
+            allowed_paths: Vec::new(),
+            blocked_rules: vec![BotAccessRule {
+                kind: "disallow".into(),
+                pattern: "/pricing".into(),
+                rule_line: 4,
+                user_agent: "OAI-SearchBot".into(),
+                user_agent_line: 3,
+                basis: "specific_rule".into(),
+                paths: vec!["/pricing".into()],
+            }],
+            allow_rules: Vec::new(),
+        }],
+        snippets: vec![BotAccessSnippet {
+            id: "openai".into(),
+            title: "<b>OpenAI</b>: out of training, in answers".into(),
+            already_in_place: false,
+            text: "User-agent: GPTBot\nDisallow: /\n".into(),
+            note: "<i>note</i>".into(),
+        }],
+        caveats: vec!["<script>alert(1)</script>".into()],
+    };
+    let lines = with_init(vec![
+        call(
+            2,
+            "check_bot_access",
+            json!({"run_id": "run-1", "paths": ["/pricing"]}),
+        ),
+        call(
+            3,
+            "check_bot_access",
+            json!({"robots_txt": "User-agent: *\nDisallow: /private\n", "paths": ["/private"]}),
+        ),
+    ]);
+    let run = run_lines(lines, |request| match &request.command {
+        DesktopCommand::CheckBotAccess {
+            run_id,
+            robots_txt,
+            paths,
+        } => {
+            if run_id.as_deref() == Some("run-1") {
+                assert!(robots_txt.is_none());
+                assert_eq!(paths, &Some(vec!["/pricing".to_string()]));
+                success(
+                    request,
+                    DesktopPayload::BotAccess {
+                        report: Box::new(run_report.clone()),
+                    },
+                )
+            } else {
+                assert!(run_id.is_none());
+                assert_eq!(
+                    robots_txt.as_deref(),
+                    Some("User-agent: *\nDisallow: /private\n")
+                );
+                assert_eq!(paths, &Some(vec!["/private".to_string()]));
+                success(
+                    request,
+                    DesktopPayload::BotAccess {
+                        report: Box::new(BotAccessReport {
+                            source: "robots_txt".into(),
+                            path_source: "provided".into(),
+                            paths: vec!["/private".into()],
+                            ..run_report.clone()
+                        }),
+                    },
+                )
+            }
+        }
+        other => panic!("unexpected command: {other:?}"),
+    });
+    assert_eq!(run.requests.len(), 2);
+    let from_run = tool_data(&run.responses[1]);
+    assert_eq!(from_run["source"], "run");
+    assert_eq!(from_run["run_id"], "run-1");
+    assert_eq!(from_run["summary"]["search_and_answers_blocked"], 1);
+    assert_eq!(from_run["bots"][0]["agent"], "OAI-SearchBot");
+    assert_eq!(from_run["bots"][0]["blocked_paths"], json!(["/pricing"]));
+    assert_eq!(
+        from_run["bots"][0]["blocked_rules"][0]["pattern"],
+        "/pricing"
+    );
+    assert_eq!(from_run["bots"][0]["blocked_rules"][0]["rule_line"], 4);
+    assert_eq!(
+        from_run["bots"][0]["blocked_rules"][0]["basis"],
+        "specific_rule"
+    );
+    assert_eq!(from_run["snippets"][0]["already_in_place"], false);
+    assert!(
+        from_run["snippets"][0]["title"]
+            .as_str()
+            .unwrap()
+            .contains("&lt;b&gt;OpenAI&lt;/b&gt;")
+    );
+    assert!(
+        from_run["caveats"][0]
+            .as_str()
+            .unwrap()
+            .contains("&lt;script&gt;")
+    );
+    assert!(
+        from_run["next"]
+            .as_str()
+            .unwrap()
+            .contains("deciding robots.txt rule")
+    );
+
+    let from_text = tool_data(&run.responses[2]);
+    assert_eq!(from_text["source"], "robots_txt");
+    assert_eq!(from_text["path_source"], "provided");
+    assert_eq!(from_text["paths"], json!(["/private"]));
+}
+
+#[test]
+fn check_bot_access_rejects_invalid_or_missing_inputs_before_forwarding() {
+    let too_many: Vec<String> = (0..51).map(|index| format!("/p{index}")).collect();
+    let lines = with_init(vec![
+        call(2, "check_bot_access", json!({})),
+        call(
+            3,
+            "check_bot_access",
+            json!({"run_id": "run-1", "robots_txt": "User-agent: *\nAllow: /"}),
+        ),
+        call(4, "check_bot_access", json!({"robots_txt": "   "})),
+        call(
+            5,
+            "check_bot_access",
+            json!({"run_id": "run-1", "paths": "/"}),
+        ),
+        call(
+            6,
+            "check_bot_access",
+            json!({"run_id": "run-1", "paths": [""]}),
+        ),
+        call(
+            7,
+            "check_bot_access",
+            json!({"run_id": "run-1", "paths": [7]}),
+        ),
+        call(
+            8,
+            "check_bot_access",
+            json!({"run_id": "run-1", "paths": too_many}),
+        ),
+        call(
+            9,
+            "check_bot_access",
+            json!({"run_id": "run-1", "extra": true}),
+        ),
+        call(
+            10,
+            "check_bot_access",
+            json!({"robots_txt": "a".repeat(16_001)}),
+        ),
+    ]);
+    let run = run_lines(lines, |_| Err(TransportFailure::Unavailable));
+    assert!(
+        run.requests.is_empty(),
+        "invalid arguments must not reach desktop"
+    );
+    let expected_fields = [
+        "run_id",
+        "robots_txt",
+        "robots_txt",
+        "paths",
+        "paths",
+        "paths",
+        "paths",
+        "extra",
+        "robots_txt",
+    ];
+    for (index, field) in expected_fields.iter().enumerate() {
+        let result = tool_result(&run.responses[index + 1]);
+        assert_eq!(result["isError"], true, "call {} should fail", index + 2);
+        let error = &result["structuredContent"]["error"];
+        assert_eq!(error["code"], "invalid_params");
+        assert_eq!(error["field"], *field, "call {}", index + 2);
+        assert_eq!(result["structuredContent"]["ok"], false);
+    }
+}
+
+#[test]
+fn get_crawl_summary_includes_ai_readiness_matrix_and_coverage() {
+    let mut summary = summary("run-ai");
+    summary.ai_readiness = Some(AiReadinessSummary {
+        robots_matrix: Some(RobotsMatrixSummary {
+            paths: vec!["/".into(), "/pricing".into()],
+            search_and_answers_blocked: vec!["OAI-SearchBot".into()],
+            user_fetch_blocked: vec!["ChatGPT-User".into()],
+            model_training_blocked: vec!["GPTBot".into()],
+            truncated: false,
+        }),
+        pages_scanned: 4,
+        pages_partial: 1,
+        snippet_blocked_pages: 2,
+        copilot_limited_pages: 1,
+        hidden_injection_pages: 1,
+        hidden_injection_findings: 2,
+        dom_diff_pages: 3,
+        dom_diff_changed_pages: 2,
+        coverage_notes: vec!["<b>partial</b>".into()],
+    });
+    let lines = with_init(vec![call(
+        2,
+        "get_crawl_summary",
+        json!({"run_id": "run-ai"}),
+    )]);
+    let run = run_lines(lines, move |request| match &request.command {
+        DesktopCommand::GetCrawlSummary { .. } => success(
+            request,
+            DesktopPayload::CrawlSummary {
+                summary: summary.clone(),
+            },
+        ),
+        other => panic!("unexpected command: {other:?}"),
+    });
+    let data = tool_data(&run.responses[1]);
+    let readiness = &data["summary"]["ai_readiness"];
+    assert_eq!(readiness["pages_scanned"], 4);
+    assert_eq!(readiness["pages_partial"], 1);
+    assert_eq!(readiness["snippet_blocked_pages"], 2);
+    assert_eq!(readiness["copilot_limited_pages"], 1);
+    assert_eq!(readiness["hidden_injection_pages"], 1);
+    assert_eq!(readiness["hidden_injection_findings"], 2);
+    assert_eq!(readiness["dom_diff_pages"], 3);
+    assert_eq!(readiness["dom_diff_changed_pages"], 2);
+    assert_eq!(
+        readiness["robots_matrix"]["search_and_answers_blocked"],
+        json!(["OAI-SearchBot"])
+    );
+    assert_eq!(
+        readiness["robots_matrix"]["user_fetch_blocked"],
+        json!(["ChatGPT-User"])
+    );
+    assert_eq!(
+        readiness["robots_matrix"]["model_training_blocked"],
+        json!(["GPTBot"])
+    );
+    assert!(
+        readiness["coverage_notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("&lt;b&gt;partial&lt;/b&gt;")
     );
 }

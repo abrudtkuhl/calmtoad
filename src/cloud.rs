@@ -696,6 +696,10 @@ fn review_kind_slug(kind: ReviewKind) -> &'static str {
         ReviewKind::ThinRawHtmlForAi => "thin_raw_html_for_ai",
         ReviewKind::SitemapLastmodHygiene => "sitemap_lastmod_hygiene",
         ReviewKind::LlmsTxt => "llms_txt",
+        ReviewKind::AiHiddenPromptInjection => "ai_hidden_prompt_injection",
+        ReviewKind::AiSnippetBlocked => "ai_snippet_blocked",
+        ReviewKind::AiCopilotLimited => "ai_copilot_limited",
+        ReviewKind::AiUserFetchBotsBlocked => "ai_user_fetch_bots_blocked",
     }
 }
 

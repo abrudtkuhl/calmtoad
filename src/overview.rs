@@ -73,6 +73,14 @@ pub(super) struct OverviewCounts {
     pub accessibility_eligible: usize,
     pub content_exact_eligible: usize,
     pub content_near_eligible: usize,
+    pub ai_snippet_eligible: usize,
+    pub ai_snippet_partial: usize,
+    pub ai_snippet_blocked: usize,
+    pub ai_copilot_limited: usize,
+    pub ai_directive_pages: usize,
+    pub ai_injection_eligible: usize,
+    pub ai_injection_partial: usize,
+    pub ai_injection_pages: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +230,10 @@ pub(super) enum ReviewKind {
     Redirect,
     DeepPage,
     AiTrainingBotsBlocked,
+    AiHiddenPromptInjection,
+    AiSnippetBlocked,
+    AiCopilotLimited,
+    AiUserFetchBotsBlocked,
 }
 
 impl ReviewKind {
@@ -274,6 +286,10 @@ impl ReviewKind {
             Self::Redirect => 18,
             Self::DeepPage => 17,
             Self::AiTrainingBotsBlocked => 16,
+            Self::AiHiddenPromptInjection => 41,
+            Self::AiSnippetBlocked => 39,
+            Self::AiCopilotLimited => 22,
+            Self::AiUserFetchBotsBlocked => 15,
         }
     }
 
@@ -324,8 +340,11 @@ impl ReviewKind {
             | Self::InvalidOpenGraphImage
             | Self::MissingHtmlLang
             | Self::Redirect
-            | Self::DeepPage => Signal::Amber,
-            Self::AiTrainingBotsBlocked => Signal::Muted,
+            | Self::DeepPage
+            | Self::AiHiddenPromptInjection
+            | Self::AiSnippetBlocked
+            | Self::AiCopilotLimited => Signal::Amber,
+            Self::AiTrainingBotsBlocked | Self::AiUserFetchBotsBlocked => Signal::Muted,
         }
     }
 }
@@ -536,6 +555,26 @@ impl ReviewKind {
                 "Publish a concise Markdown file at /llms.txt linking to your key documentation, pricing, and product overview pages.",
                 "Serve /llms.txt with text/plain or text/markdown and HTTP 200 rather than an HTML SPA fallback page.",
             ],
+            Self::AiUserFetchBotsBlocked => &[
+                "Open /robots.txt and review Disallow rules that match user-triggered fetchers such as ChatGPT-User, Claude-User, Perplexity-User or MistralAI-User.",
+                "If assistants should be able to open pages when a person asks them to, add Allow rules for those user agents; blocking them does not block AI search answers.",
+                "Re-crawl after updating robots.txt to confirm user-fetch bots can reach key paths.",
+            ],
+            Self::AiSnippetBlocked => &[
+                "Remove nosnippet or max-snippet:0 from robots meta tags and X-Robots-Tag headers on pages you want cited in AI answers.",
+                "If snippets must be capped, set a positive max-snippet value (for example max-snippet:160) instead of 0.",
+                "If blocking snippets is intentional, scope it to the pages that should not be summarized.",
+            ],
+            Self::AiCopilotLimited => &[
+                "Review noarchive, nocache, noimageindex and ai-grounding directives in robots meta tags and X-Robots-Tag headers.",
+                "Remove noarchive, nocache or ai-grounding:disallow from pages you want included in Bing/Copilot AI answers and grounding.",
+                "Keep noimageindex only on pages whose images should stay out of image search.",
+            ],
+            Self::AiHiddenPromptInjection => &[
+                "Open the affected page's HTML source and inspect the hidden element, comment, attribute, meta tag, JSON-LD block or invisible Unicode sequence.",
+                "Remove hidden instructions aimed at AI assistants unless they are an intentional, documented UI or accessibility pattern.",
+                "Automated matching is heuristic; review the excerpt before treating it as malicious or removing legitimate hidden UI text.",
+            ],
             Self::CanonicalTargetBroken => &[
                 "Update rel=\"canonical\" to point to a live, indexable 200 URL.",
                 "If the target URL moved, point the canonical directly at its final destination.",
@@ -567,6 +606,7 @@ impl ReviewKind {
                 | Self::SitemapFile
                 | Self::AiSearchBotsBlocked
                 | Self::AiTrainingBotsBlocked
+                | Self::AiUserFetchBotsBlocked
                 | Self::SitemapLastmodHygiene
                 | Self::MissingFromSitemap
                 | Self::CanonicalTargetBroken
@@ -1042,6 +1082,9 @@ pub(super) fn build(
     let mut orphan_pages = Tally::default();
     let mut deep_pages = Tally::default();
     let mut thin_raw_html = Tally::default();
+    let mut ai_snippet_blocked = Tally::default();
+    let mut ai_copilot_limited = Tally::default();
+    let mut ai_injection = Tally::default();
     let mut links = Tally::default();
     let mut auditable_count = 0_usize;
     let mut pages_with_images = 0_usize;
@@ -1100,6 +1143,41 @@ pub(super) fn build(
                 oc.canonical_review += 1;
             }
             _ => {}
+        }
+
+        let html_200 =
+            page.status == 200 && page.content_type.to_ascii_lowercase().contains("html");
+        match page.ai.snippet_coverage {
+            crate::crawl::AiCheckCoverage::Complete => oc.ai_snippet_eligible += 1,
+            crate::crawl::AiCheckCoverage::Partial => oc.ai_snippet_partial += 1,
+            crate::crawl::AiCheckCoverage::Unavailable if html_200 => oc.ai_snippet_partial += 1,
+            _ => {}
+        }
+        if page.ai.snippet_coverage.ran() {
+            let snippet_blocked = page.ai.snippet.google_snippet_blocked;
+            let copilot_limited =
+                page.ai.snippet.copilot_limit.is_some() || page.ai.snippet.google_noimageindex;
+            if snippet_blocked {
+                ai_snippet_blocked.add(page);
+                oc.ai_snippet_blocked += 1;
+            }
+            if copilot_limited {
+                ai_copilot_limited.add(page);
+                oc.ai_copilot_limited += 1;
+            }
+            if snippet_blocked || copilot_limited {
+                oc.ai_directive_pages += 1;
+            }
+        }
+        match page.ai.injection_coverage {
+            crate::crawl::AiCheckCoverage::Complete => oc.ai_injection_eligible += 1,
+            crate::crawl::AiCheckCoverage::Partial => oc.ai_injection_partial += 1,
+            crate::crawl::AiCheckCoverage::Unavailable if html_200 => oc.ai_injection_partial += 1,
+            _ => {}
+        }
+        if page.ai.injection_coverage.ran() && !page.ai.injection.is_clean() {
+            ai_injection.add(page);
+            oc.ai_injection_pages += 1;
         }
 
         if auditable(page) {
@@ -1323,6 +1401,9 @@ pub(super) fn build(
         &orphan_pages,
         &deep_pages,
         &thin_raw_html,
+        &ai_snippet_blocked,
+        &ai_copilot_limited,
+        &ai_injection,
         &links,
         content_partial,
         accessibility_enabled,
@@ -1360,6 +1441,9 @@ fn model_from(
     orphan_pages: &Tally,
     deep_pages: &Tally,
     thin_raw_html: &Tally,
+    ai_snippet_blocked: &Tally,
+    ai_copilot_limited: &Tally,
+    ai_injection: &Tally,
     links: &Tally,
     content_partial: usize,
     accessibility_enabled: bool,
@@ -1823,7 +1907,36 @@ fn model_from(
                 ReviewTarget::InternalFindings,
                 None,
             );
-            item.urls = vec![robots_url];
+            item.urls = vec![robots_url.clone()];
+            review.push(item);
+        }
+        let matrix = audit_robots_matrix_for_state(state, robots_txt);
+        let blocked_user_fetch =
+            matrix.blocked_in_group(calmtoad::ai_checks::BotPurposeGroup::UserFetch);
+        if !blocked_user_fetch.is_empty() {
+            let total_user_fetch = matrix
+                .in_group(calmtoad::ai_checks::BotPurposeGroup::UserFetch)
+                .count();
+            let mut item = candidate(
+                ReviewKind::AiUserFetchBotsBlocked,
+                format!(
+                    "robots.txt blocks {} AI user-fetch {}",
+                    blocked_user_fetch.len(),
+                    if blocked_user_fetch.len() == 1 {
+                        "bot"
+                    } else {
+                        "bots"
+                    }
+                ),
+                "User-triggered AI fetchers open a page when a person asks an assistant about it. Blocking them is often intentional; confirm this matches your policy and that AI search answers stay allowed.",
+                blocked_user_fetch.len(),
+                Some(total_user_fetch),
+                Unit::Bots,
+                Some(robots_url.clone()),
+                ReviewTarget::InternalFindings,
+                None,
+            );
+            item.urls = vec![robots_url.clone()];
             review.push(item);
         }
     }
@@ -1835,6 +1948,39 @@ fn model_from(
         "Non-JavaScript AI crawlers see fewer than 40 readable words in the HTML response, so they may skip or misread the page.",
         thin_raw_html,
         auditable_eligible,
+        ReviewTarget::InternalFindings,
+        None,
+    );
+    push_field(
+        &mut review,
+        ReviewKind::AiSnippetBlocked,
+        "page blocks AI answer snippets",
+        "pages block AI answer snippets",
+        "A nosnippet or max-snippet:0 directive keeps the page's text out of Google AI Overviews and AI Mode answers, as well as ordinary snippets.",
+        ai_snippet_blocked,
+        oc.ai_snippet_eligible,
+        ReviewTarget::InternalFindings,
+        None,
+    );
+    push_field(
+        &mut review,
+        ReviewKind::AiCopilotLimited,
+        "page limits AI answers or archiving",
+        "pages limit AI answers or archiving",
+        "noarchive, nocache, noimageindex or Bing ai-grounding directives limit caching, image indexing or Bing and Copilot AI answers. Confirm the restriction is intentional.",
+        ai_copilot_limited,
+        oc.ai_snippet_eligible,
+        ReviewTarget::InternalFindings,
+        None,
+    );
+    push_field(
+        &mut review,
+        ReviewKind::AiHiddenPromptInjection,
+        "page hides text that reads as an AI instruction",
+        "pages hide text that reads as an AI instruction",
+        "Heuristic, low-confidence signal: hidden page text matches common instructions aimed at AI assistants (prompt injection). Review the excerpt before treating it as intentional and malicious.",
+        ai_injection,
+        oc.ai_injection_eligible,
         ReviewTarget::InternalFindings,
         None,
     );
@@ -2620,10 +2766,15 @@ fn optional_rows(
         let mut findings = 0usize;
         let mut primary_issue = None;
         let mut blocked_training = 0usize;
+        let mut blocked_user_fetch = 0usize;
         if let Some(robots_txt) = state.robots_txt.as_deref() {
             let report = audit_robots_for_state(state, robots_txt);
             let blocked = report.blocked_search_bots().len();
             blocked_training = report.blocked_training_bots().len();
+            let matrix = audit_robots_matrix_for_state(state, robots_txt);
+            blocked_user_fetch = matrix
+                .blocked_in_group(calmtoad::ai_checks::BotPurposeGroup::UserFetch)
+                .len();
             if blocked > 0 {
                 findings += 1;
                 primary_issue = Some(ReviewKind::AiSearchBotsBlocked);
@@ -2638,6 +2789,16 @@ fn optional_rows(
                 parts.push(format!(
                     "{blocked_training} AI training {} blocked",
                     if blocked_training == 1 { "bot" } else { "bots" }
+                ));
+            }
+            if blocked_user_fetch > 0 {
+                parts.push(format!(
+                    "{blocked_user_fetch} AI user-fetch {} blocked",
+                    if blocked_user_fetch == 1 {
+                        "bot"
+                    } else {
+                        "bots"
+                    }
                 ));
             }
         }
@@ -2665,6 +2826,7 @@ fn optional_rows(
         };
         let target = primary_issue
             .or_else(|| (blocked_training > 0).then_some(ReviewKind::AiTrainingBotsBlocked))
+            .or_else(|| (blocked_user_fetch > 0).then_some(ReviewKind::AiUserFetchBotsBlocked))
             .map(ReviewTarget::Issue);
         OptionalRow {
             key: "overview-aeo-files",
@@ -2694,6 +2856,99 @@ fn optional_rows(
         }
     };
     rows.push(aeo_files);
+
+    let ai_directive_status = check_status(
+        oc.ai_directive_pages,
+        oc.ai_snippet_eligible,
+        oc.ai_snippet_partial,
+    );
+    let mut directive_parts = Vec::new();
+    if oc.ai_snippet_blocked > 0 {
+        directive_parts.push(format!(
+            "{} {} AI snippets",
+            oc.ai_snippet_blocked,
+            if oc.ai_snippet_blocked == 1 {
+                "page blocks"
+            } else {
+                "pages block"
+            }
+        ));
+    }
+    if oc.ai_copilot_limited > 0 {
+        directive_parts.push(format!(
+            "{} {} AI answers or archiving",
+            oc.ai_copilot_limited,
+            if oc.ai_copilot_limited == 1 {
+                "page limits"
+            } else {
+                "pages limit"
+            }
+        ));
+    }
+    let ai_directive_note = if !directive_parts.is_empty() {
+        directive_parts.join(" · ")
+    } else if oc.ai_snippet_partial > 0 {
+        "Coverage incomplete".into()
+    } else if oc.ai_snippet_eligible > 0 {
+        "No blocking directives".into()
+    } else {
+        "Not run".into()
+    };
+    let ai_directive_target = if oc.ai_snippet_blocked > 0 {
+        Some(ReviewTarget::Issue(ReviewKind::AiSnippetBlocked))
+    } else if oc.ai_copilot_limited > 0 {
+        Some(ReviewTarget::Issue(ReviewKind::AiCopilotLimited))
+    } else {
+        None
+    };
+    rows.push(OptionalRow {
+        key: "overview-ai-directives",
+        label: "AI snippet & archive directives",
+        status: ai_directive_status,
+        signal: status_signal(ai_directive_status),
+        affected: oc.ai_directive_pages,
+        eligible: oc.ai_snippet_eligible,
+        partial: oc.ai_snippet_partial,
+        unit: Unit::Pages,
+        note: ai_directive_note,
+        target: ai_directive_target,
+    });
+
+    let ai_injection_status = check_status(
+        oc.ai_injection_pages,
+        oc.ai_injection_eligible,
+        oc.ai_injection_partial,
+    );
+    let ai_injection_note = if oc.ai_injection_pages > 0 {
+        format!(
+            "{} {} hidden AI instruction-like text",
+            oc.ai_injection_pages,
+            if oc.ai_injection_pages == 1 {
+                "page with"
+            } else {
+                "pages with"
+            }
+        )
+    } else if oc.ai_injection_partial > 0 {
+        "Coverage incomplete".into()
+    } else if oc.ai_injection_eligible > 0 {
+        "No hidden instructions detected".into()
+    } else {
+        "Not run".into()
+    };
+    rows.push(OptionalRow {
+        key: "overview-ai-injection",
+        label: "Hidden AI instructions",
+        status: ai_injection_status,
+        signal: status_signal(ai_injection_status),
+        affected: oc.ai_injection_pages,
+        eligible: oc.ai_injection_eligible,
+        partial: oc.ai_injection_partial,
+        unit: Unit::Pages,
+        note: ai_injection_note,
+        target: (oc.ai_injection_pages > 0)
+            .then_some(ReviewTarget::Issue(ReviewKind::AiHiddenPromptInjection)),
+    });
     rows
 }
 
@@ -2705,6 +2960,16 @@ pub(super) fn audit_robots_for_state(
 ) -> calmtoad::aeo::RobotsAiReport {
     let paths = calmtoad::aeo::ai_bot_audit_paths(state.pages.iter().map(|p| p.url.as_str()));
     calmtoad::aeo::audit_robots_ai_bots(robots_txt, &paths)
+}
+
+/// Per-bot robots.txt AI matrix (search & answers, user-fetch, model training) with deciding
+/// rules, evaluated on the key paths plus crawled top-level paths.
+pub(super) fn audit_robots_matrix_for_state(
+    state: &State,
+    robots_txt: &str,
+) -> calmtoad::ai_checks::RobotsMatrix {
+    let paths = calmtoad::aeo::ai_bot_audit_paths(state.pages.iter().map(|p| p.url.as_str()));
+    calmtoad::ai_checks::audit_robots_matrix(robots_txt, &paths)
 }
 
 fn coverage_rows(state: &State, oc: &OverviewCounts, content_partial: usize) -> Vec<CoverageRow> {

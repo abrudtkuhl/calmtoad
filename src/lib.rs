@@ -3,6 +3,7 @@
 
 pub mod accessibility;
 pub mod aeo;
+pub mod ai_checks;
 pub mod content;
 pub mod crawl;
 pub mod desktop_mcp;

@@ -152,6 +152,188 @@ pub fn is_valid_hreflang(lang: &str) -> bool {
     parts.all(|sub| (2..=4).contains(&sub.len()) && sub.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
+/// Coverage state for one page-level AI-readiness check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiCheckCoverage {
+    /// The check ran on a complete HTML capture and nothing was truncated.
+    Complete,
+    /// The check ran on a truncated or incomplete capture, or hit a bound; a clean result is
+    /// never claimed from partial evidence.
+    Partial,
+    /// The response has no HTML document to inspect (non-HTML or non-200 answer).
+    NotApplicable,
+    /// No HTML capture was available to inspect; unknown is never treated as clean.
+    #[default]
+    Unavailable,
+}
+
+impl AiCheckCoverage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "Complete",
+            Self::Partial => "Partial",
+            Self::NotApplicable => "Not applicable",
+            Self::Unavailable => "Unavailable",
+        }
+    }
+
+    /// True only when the check completed with nothing truncated.
+    pub fn is_complete(self) -> bool {
+        self == Self::Complete
+    }
+
+    /// True when the check ran, completely or partially, so observed evidence is meaningful.
+    pub fn ran(self) -> bool {
+        matches!(self, Self::Complete | Self::Partial)
+    }
+}
+
+/// AI & agent-readiness evidence captured for one page: snippet/archive directives, hidden
+/// prompt-injection signals and, for Browser captures with both documents, a raw-HTML vs
+/// rendered-DOM diff. Shared through an `Arc` on [`Page`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PageAiChecks {
+    /// Which HTML document the snippet/archive audit read (source HTML first, else rendered).
+    pub snippet_stage: EvidenceStage,
+    pub snippet_coverage: AiCheckCoverage,
+    pub snippet: crate::ai_checks::SnippetArchiveReport,
+    /// Which HTML document the hidden prompt-injection scan read.
+    pub injection_stage: EvidenceStage,
+    pub injection_coverage: AiCheckCoverage,
+    pub injection: crate::ai_checks::InjectionScanReport,
+    /// Present only when both raw source HTML and the browser-rendered DOM were captured.
+    pub dom_diff_coverage: AiCheckCoverage,
+    pub dom_diff: Option<Box<crate::ai_checks::HtmlDomDiff>>,
+    /// Complete raw HTML byte length when the raw response body was read in full.
+    pub raw_html_bytes: Option<usize>,
+    pub raw_html_size: Option<crate::ai_checks::RawHtmlSize>,
+}
+
+impl Default for PageAiChecks {
+    fn default() -> Self {
+        Self {
+            snippet_stage: EvidenceStage::Document,
+            snippet_coverage: AiCheckCoverage::Unavailable,
+            snippet: crate::ai_checks::SnippetArchiveReport::default(),
+            injection_stage: EvidenceStage::Document,
+            injection_coverage: AiCheckCoverage::Unavailable,
+            injection: crate::ai_checks::InjectionScanReport::default(),
+            dom_diff_coverage: AiCheckCoverage::NotApplicable,
+            dom_diff: None,
+            raw_html_bytes: None,
+            raw_html_size: None,
+        }
+    }
+}
+
+/// Run the pure page-level AI-readiness checks for one crawl result.
+///
+/// `raw_html` is the response body (HTML mode, or the browser's pre-script source capture);
+/// `rendered_html` is the browser-rendered DOM. `raw_complete` / `rendered_complete` are true
+/// only when that document was captured in full. A truncated capture, a hit bound, or a missing
+/// document is recorded as `Partial`/`Unavailable`, never as a clean result.
+#[allow(clippy::too_many_arguments)]
+pub fn audit_page_ai(
+    status: u16,
+    content_type: &str,
+    raw_html: Option<&str>,
+    raw_complete: bool,
+    rendered_html: Option<&str>,
+    rendered_complete: bool,
+    x_robots_tag: &[String],
+) -> PageAiChecks {
+    if status == 0 {
+        return PageAiChecks::default();
+    }
+    if status != 200 || !is_html(content_type, "") {
+        return PageAiChecks {
+            snippet_coverage: AiCheckCoverage::NotApplicable,
+            injection_coverage: AiCheckCoverage::NotApplicable,
+            dom_diff_coverage: AiCheckCoverage::NotApplicable,
+            ..PageAiChecks::default()
+        };
+    }
+    let x_refs: Vec<&str> = x_robots_tag.iter().map(String::as_str).collect();
+    let (snippet_stage, snippet_coverage, snippet) = if let Some(html) = raw_html {
+        let report = crate::ai_checks::audit_snippet_directives(html, &x_refs);
+        let coverage = if raw_complete && !report.truncated {
+            AiCheckCoverage::Complete
+        } else {
+            AiCheckCoverage::Partial
+        };
+        (EvidenceStage::Document, coverage, report)
+    } else if let Some(html) = rendered_html {
+        let report = crate::ai_checks::audit_snippet_directives(html, &x_refs);
+        let coverage = if rendered_complete && !report.truncated {
+            AiCheckCoverage::Complete
+        } else {
+            AiCheckCoverage::Partial
+        };
+        (EvidenceStage::Rendered, coverage, report)
+    } else {
+        (
+            EvidenceStage::Document,
+            AiCheckCoverage::Unavailable,
+            crate::ai_checks::SnippetArchiveReport::default(),
+        )
+    };
+    let (injection_stage, injection_coverage, injection) = if let Some(html) = raw_html {
+        let report = crate::ai_checks::scan_hidden_prompt_injection(html);
+        let coverage = if raw_complete && !report.truncated {
+            AiCheckCoverage::Complete
+        } else {
+            AiCheckCoverage::Partial
+        };
+        (EvidenceStage::Document, coverage, report)
+    } else if let Some(html) = rendered_html {
+        let report = crate::ai_checks::scan_hidden_prompt_injection(html);
+        let coverage = if rendered_complete && !report.truncated {
+            AiCheckCoverage::Complete
+        } else {
+            AiCheckCoverage::Partial
+        };
+        (EvidenceStage::Rendered, coverage, report)
+    } else {
+        (
+            EvidenceStage::Document,
+            AiCheckCoverage::Unavailable,
+            crate::ai_checks::InjectionScanReport::default(),
+        )
+    };
+    let (dom_diff_coverage, dom_diff) = match (raw_html, rendered_html) {
+        (Some(raw), Some(rendered)) => {
+            let diff = crate::ai_checks::diff_raw_vs_rendered(raw, rendered);
+            let coverage = if raw_complete && rendered_complete {
+                AiCheckCoverage::Complete
+            } else {
+                AiCheckCoverage::Partial
+            };
+            (coverage, Some(Box::new(diff)))
+        }
+        _ => (AiCheckCoverage::NotApplicable, None),
+    };
+    let (raw_html_bytes, raw_html_size) = match raw_html {
+        Some(raw) if raw_complete => (
+            Some(raw.len()),
+            Some(crate::ai_checks::classify_raw_html_size(raw.len())),
+        ),
+        _ => (None, None),
+    };
+    PageAiChecks {
+        snippet_stage,
+        snippet_coverage,
+        snippet,
+        injection_stage,
+        injection_coverage,
+        injection,
+        dom_diff_coverage,
+        dom_diff,
+        raw_html_bytes,
+        raw_html_size,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
     pub url: String,
@@ -210,6 +392,9 @@ pub struct Page {
     pub js_app_shell: bool,
     /// The one evidence-backed indexability assessment every view reads.
     pub indexability: Assessment,
+    /// AI & agent-readiness evidence (snippet/archive directives, hidden prompt-injection scan,
+    /// raw-vs-rendered DOM diff). Shared across clones and snapshots.
+    pub ai: Arc<PageAiChecks>,
 }
 
 impl Page {
@@ -244,6 +429,8 @@ pub struct Fetched {
     pub retry_after_ms: u64,
     /// Every bounded `X-Robots-Tag` directive, including agent scopes.
     pub header_directives: Vec<RobotsDirective>,
+    /// Raw `X-Robots-Tag` header values as received, for snippet/archive directive audits.
+    pub x_robots_tag: Vec<String>,
     /// More header directives were present than the evidence cap retained.
     pub header_truncated: bool,
     /// Effective restrictions from header directives beyond the retained cap.
@@ -1508,6 +1695,7 @@ struct FetchedPage {
     capture: CaptureInfo,
     extraction: ExtractionInput,
     accessibility: Option<accessibility::Scan>,
+    ai_checks: PageAiChecks,
 }
 
 struct ExtractionInput {
@@ -2439,102 +2627,146 @@ fn crawl_engine(
                     }
                     // A panicking fetcher must still produce a result, or the crawl loop would
                     // wait forever for this URL.
-                    let (fetched, parsed, source, capture, extraction, accessibility_scan) =
-                        catch_unwind(AssertUnwindSafe(|| {
-                            if let (Some(job), Some(allowed)) = (browser, browser_allowed.as_ref())
-                            {
-                                let capture =
-                                    job.renderer
-                                        .render(&url, allowed.clone(), job.cancel.clone());
-                                let (fetched, parsed, source, capture_info) = browser_page(
-                                    &capture,
-                                    &content_budget,
+                    let (
+                        fetched,
+                        parsed,
+                        source,
+                        capture,
+                        extraction,
+                        accessibility_scan,
+                        ai_checks,
+                    ) = catch_unwind(AssertUnwindSafe(|| {
+                        if let (Some(job), Some(allowed)) = (browser, browser_allowed.as_ref()) {
+                            let capture =
+                                job.renderer
+                                    .render(&url, allowed.clone(), job.cancel.clone());
+                            let (fetched, parsed, source, capture_info) = browser_page(
+                                &capture,
+                                &content_budget,
+                                &structured_budget,
+                                Some(cancel),
+                            );
+                            let applicable =
+                                capture.status == 200 && is_html(&capture.content_type, "");
+                            let partial = !capture_info.is_complete();
+                            let raw_html = capture.source_html.as_deref();
+                            let raw_complete =
+                                raw_html.is_some() && capture.source_state == SourceState::Captured;
+                            let rendered_html = capture.rendered_html.as_deref();
+                            let rendered_complete = rendered_html.is_some()
+                                && capture_info.is_complete()
+                                && !capture.rendered_truncated;
+                            let ai_checks = audit_page_ai(
+                                capture.status,
+                                &capture.content_type,
+                                raw_html,
+                                raw_complete,
+                                rendered_html,
+                                rendered_complete,
+                                &fetched.x_robots_tag,
+                            );
+                            (
+                                fetched,
+                                parsed,
+                                source,
+                                capture_info,
+                                ExtractionInput {
+                                    html: wants_extraction
+                                        .then(|| capture.rendered_html.clone())
+                                        .flatten(),
+                                    stage: EvidenceStage::Rendered,
+                                    applicable,
+                                    partial,
+                                },
+                                capture.accessibility.clone(),
+                                ai_checks,
+                            )
+                        } else {
+                            let fetched = fetch(&url);
+                            let is_html_200 = fetched.status == 200
+                                && is_html(&fetched.content_type, &fetched.body);
+                            let complete = fetched.status == 200
+                                && fetched.error.is_empty()
+                                && is_html(&fetched.content_type, &fetched.body)
+                                && fetched.read == ReadState::Complete;
+                            let parsed = if is_html_200 {
+                                let inspection = structured_data::Inspection::new(
                                     &structured_budget,
                                     Some(cancel),
                                 );
-                                let applicable =
-                                    capture.status == 200 && is_html(&capture.content_type, "");
-                                let partial = !capture_info.is_complete();
-                                (
-                                    fetched,
-                                    parsed,
-                                    source,
-                                    capture_info,
-                                    ExtractionInput {
-                                        html: wants_extraction
-                                            .then(|| capture.rendered_html.clone())
-                                            .flatten(),
-                                        stage: EvidenceStage::Rendered,
-                                        applicable,
-                                        partial,
-                                    },
-                                    capture.accessibility.clone(),
-                                )
+                                Some(parse_html_staged(
+                                    &fetched.body,
+                                    EvidenceStage::Document,
+                                    &content_budget,
+                                    Some(&inspection),
+                                    complete,
+                                    Some(cancel),
+                                ))
                             } else {
-                                let fetched = fetch(&url);
-                                let complete = fetched.status == 200
-                                    && fetched.error.is_empty()
-                                    && is_html(&fetched.content_type, &fetched.body)
-                                    && fetched.read == ReadState::Complete;
-                                let parsed = if fetched.status == 200
-                                    && is_html(&fetched.content_type, &fetched.body)
-                                {
-                                    let inspection = structured_data::Inspection::new(
-                                        &structured_budget,
-                                        Some(cancel),
-                                    );
-                                    Some(parse_html_staged(
-                                        &fetched.body,
-                                        EvidenceStage::Document,
-                                        &content_budget,
-                                        Some(&inspection),
-                                        complete,
-                                        Some(cancel),
-                                    ))
-                                } else {
-                                    None
-                                };
-                                let partial = fetched.read != ReadState::Complete;
-                                let extraction_html = wants_extraction
-                                    .then(|| fetched.body.clone())
-                                    .filter(|body| !body.is_empty());
-                                let mut fetched = fetched;
-                                // The body is no longer needed once parsed; dropping it here keeps
-                                // large pages from crossing the channel into the crawl loop.
-                                fetched.body = String::new();
-                                (
-                                    fetched,
-                                    parsed,
-                                    None,
-                                    CaptureInfo::html(),
-                                    ExtractionInput {
-                                        html: extraction_html,
-                                        stage: EvidenceStage::Document,
-                                        applicable: true,
-                                        partial,
-                                    },
-                                    None,
-                                )
-                            }
-                        }))
-                        .unwrap_or_else(|_| {
+                                None
+                            };
+                            let partial = fetched.read != ReadState::Complete;
+                            let raw_html = (fetched.read != ReadState::Failed
+                                && !fetched.body.is_empty())
+                            .then_some(fetched.body.as_str());
+                            let raw_complete = fetched.read == ReadState::Complete;
+                            let ai_content_type = if fetched.content_type.is_empty() && is_html_200
+                            {
+                                "text/html"
+                            } else {
+                                fetched.content_type.as_str()
+                            };
+                            let ai_checks = audit_page_ai(
+                                fetched.status,
+                                ai_content_type,
+                                raw_html,
+                                raw_complete,
+                                None,
+                                false,
+                                &fetched.x_robots_tag,
+                            );
+                            let extraction_html = wants_extraction
+                                .then(|| fetched.body.clone())
+                                .filter(|body| !body.is_empty());
+                            let mut fetched = fetched;
+                            // The body is no longer needed once parsed; dropping it here keeps
+                            // large pages from crossing the channel into the crawl loop.
+                            fetched.body = String::new();
                             (
-                                Fetched {
-                                    error: "crawler worker panicked".into(),
-                                    ..Fetched::default()
-                                },
+                                fetched,
+                                parsed,
                                 None,
-                                None,
-                                CaptureInfo::default(),
+                                CaptureInfo::html(),
                                 ExtractionInput {
-                                    html: None,
+                                    html: extraction_html,
                                     stage: EvidenceStage::Document,
-                                    applicable: false,
-                                    partial: true,
+                                    applicable: true,
+                                    partial,
                                 },
                                 None,
+                                ai_checks,
                             )
-                        });
+                        }
+                    }))
+                    .unwrap_or_else(|_| {
+                        (
+                            Fetched {
+                                error: "crawler worker panicked".into(),
+                                ..Fetched::default()
+                            },
+                            None,
+                            None,
+                            CaptureInfo::default(),
+                            ExtractionInput {
+                                html: None,
+                                stage: EvidenceStage::Document,
+                                applicable: false,
+                                partial: true,
+                            },
+                            None,
+                            PageAiChecks::default(),
+                        )
+                    });
                     if fetched.status == 429 || fetched.status == 503 {
                         let wait =
                             Duration::from_millis(fetched.retry_after_ms.max(PAUSE_PUSHBACK_MS));
@@ -2556,6 +2788,7 @@ fn crawl_engine(
                             capture,
                             extraction,
                             accessibility: accessibility_scan,
+                            ai_checks,
                         })))
                         .is_err()
                     {
@@ -2712,6 +2945,7 @@ fn crawl_engine(
                 capture,
                 extraction,
                 accessibility: accessibility_scan,
+                ai_checks,
             } = *result;
             let page_url =
                 if parsed.is_some() || source.is_some() || (300..400).contains(&fetched.status) {
@@ -3308,6 +3542,7 @@ fn crawl_engine(
                 accessibility,
                 js_app_shell,
                 indexability,
+                ai: Arc::new(ai_checks),
             };
             sitemap_report.observe_page(&page);
             on_event(CrawlEvent::Page(Box::new(page.clone())));
@@ -3767,6 +4002,10 @@ fn browser_page(
         .map(|(_, value)| value.as_str())
         .collect();
     let (directives, truncated, omitted) = indexability::parse_x_robots_tag(&header_values);
+    fetched.x_robots_tag = header_values
+        .iter()
+        .map(|value| (*value).to_string())
+        .collect();
     fetched.header_directives = directives;
     fetched.header_truncated = truncated;
     fetched.header_omitted = omitted;
@@ -4191,8 +4430,13 @@ fn from_response(status: u16, response: ureq::Response) -> Fetched {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map(|seconds| seconds.saturating_mul(1_000).min(10_000))
         .unwrap_or(0);
+    let x_robots_values = response.all("x-robots-tag");
     let (header_directives, header_truncated, header_omitted) =
-        indexability::parse_x_robots_tag(&response.all("x-robots-tag"));
+        indexability::parse_x_robots_tag(&x_robots_values);
+    let x_robots_tag: Vec<String> = x_robots_values
+        .iter()
+        .map(|value| (*value).to_string())
+        .collect();
     let mut body = String::new();
     let mut read = ReadState::NotRead;
     // Only a 200 is parsed, so downloading the body of a redirect or an error page is wasted
@@ -4240,6 +4484,7 @@ fn from_response(status: u16, response: ureq::Response) -> Fetched {
         error: String::new(),
         retry_after_ms,
         header_directives,
+        x_robots_tag,
         header_truncated,
         header_omitted,
         read,
@@ -4821,6 +5066,7 @@ pub fn sample_pages() -> Vec<Page> {
         accessibility: Arc::new(accessibility::Report::not_requested()),
         js_app_shell: false,
         indexability: Assessment::default(),
+        ai: Arc::new(PageAiChecks::default()),
     };
     let ok_meta =
         "A short field guide to the pages, titles and links that decide whether a page gets found.";
@@ -4984,6 +5230,7 @@ pub fn indexability_sample_pages() -> Vec<Page> {
         accessibility: Arc::new(accessibility::Report::not_requested()),
         js_app_shell: false,
         indexability: Assessment::default(),
+        ai: Arc::new(PageAiChecks::default()),
     };
     let generic = |raw: &str| indexability::parse_meta_directive("robots", raw).unwrap();
     let google = |raw: &str| indexability::parse_meta_directive("googlebot", raw).unwrap();

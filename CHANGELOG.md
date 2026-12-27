@@ -5,6 +5,14 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-27
+
+### Added
+
+- **AI and agent readiness checks in every crawl.** Crawls now evaluate per-bot `robots.txt` access grouped as search and AI answers, user-fetch, and model training with the deciding rule line; flag pages that block AI snippets (`nosnippet`, `max-snippet:0`) or Copilot grounding (`noarchive`, `nocache`, `noimageindex`, `ai-grounding`); scan hidden content and invisible Unicode for prompt-injection instructions as an explicitly low-confidence heuristic; and compute a raw HTML vs Browser-rendered DOM diff whenever both captures are available. Findings appear in Overview and Issues with explicit Complete, Partial, Not applicable, and Unavailable coverage, and evidence is included in JSON export and reports. Incomplete checks never appear as clean.
+- **New Desktop MCP tools for agent workflows.** `next_actions` returns the ranked Fix first / Fix next / Polish queue for a run with finding IDs, affected counts, next steps, and coverage gaps. `export_agent_brief` returns a bounded Markdown or JSON brief with run context, coverage gaps, top findings, and next steps. `check_bot_access` evaluates `robots.txt` for all 26 tracked bots from a captured run or supplied text, returning per-purpose allow/block rules and copy-ready snippets. `get_crawl_summary` now reports `ai_readiness`, and `list_pages` adds per-page AI directive and injection fields.
+- **Expanded MCP guidance.** Bundled AEO readiness and Desktop MCP skill guides now cover the new AI checks and tools, and `PRODUCT.md` documents the expanded capabilities.
+
 ## [0.29.0] - 2026-12-26
 
 ### Added

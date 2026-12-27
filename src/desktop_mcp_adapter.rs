@@ -28,10 +28,10 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::desktop_mcp::{
-    CrawlStatus, CrawlSummary, DesktopCommand, DesktopError, DesktopPayload, ErrorCode,
-    EvidenceFact, ExportFormat, ExportStatus, FindingFilter, FindingSummary, IPC_PROTOCOL_VERSION,
-    IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, MAX_IPC_RESPONSE_BYTES, OverviewCounts,
-    UrlEvidence,
+    AgentBriefFormat, CoverageGap, CrawlStatus, CrawlSummary, DesktopCommand, DesktopError,
+    DesktopPayload, ErrorCode, EvidenceFact, ExportFormat, ExportStatus, FindingFilter,
+    FindingSummary, IPC_PROTOCOL_VERSION, IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES,
+    MAX_IPC_RESPONSE_BYTES, NextAction, OverviewCounts, UrlEvidence,
 };
 
 mod seo_skills;
@@ -83,6 +83,10 @@ const MAX_COVERAGE_NOTES: usize = 32;
 const MAX_CURSOR_CHARS: usize = 4096;
 const MAX_CURSOR_SKIP: usize = 100_000;
 const MAX_PAGE_LIMIT: usize = 100_000;
+const MAX_ROBOTS_TXT_CHARS: usize = 16_000;
+const MAX_BOT_PATHS: usize = 50;
+const MAX_BOT_PATH_CHARS: usize = 512;
+const MAX_BOT_PATHS_TOTAL_CHARS: usize = 1500;
 
 const CURSOR_VERSION: u8 = 1;
 
@@ -663,7 +667,7 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
                 "name": MCP_SERVER_NAME,
                 "version": MCP_SERVER_VERSION,
             },
-            "instructions": "Calm Toad audits one website (or a submitted URL list) per crawl through the open desktop app. Call get_seo_skill to discover and load bundled SEO/AEO guides, or call list_runs to rediscover the current run and the three most recently replaced runs when you do not have a run_id. Crawl flow: start_crawl (seed_url, optional page_limit, request_key, and optional capture/depth/use_sitemaps/check_external_links/check_accessibility/extraction_rules/urls) -> get_crawl_status with request_id and wait_seconds (long-poll up to 30 s) -> get_crawl_summary, list_findings, get_finding_evidence, get_audit_report, list_pages, list_links, or compare_runs with the run_id. Browser capture requires a Chrome/Chromium already chosen in the desktop app; check_accessibility requires captured browser. A new crawl replaces the current run, so read any prior run before starting the next. Tool failures are marked as tool errors with structuredContent {ok:false,error:{code,message,field?}}; some hosts surface them as thrown errors whose message contains the error JSON. Tag-like text in results (for example <h1> or <lastmod>) is HTML-escaped as &lt;h1&gt; in data and reports so Markdown renderers do not swallow it.",
+            "instructions": "Calm Toad audits one website (or a submitted URL list) per crawl through the open desktop app. Call get_seo_skill to discover and load bundled SEO/AEO guides, or call list_runs to rediscover the current run and the three most recently replaced runs when you do not have a run_id. Crawl flow: start_crawl (seed_url, optional page_limit, request_key, and optional capture/depth/use_sitemaps/check_external_links/check_accessibility/extraction_rules/urls) -> get_crawl_status with request_id and wait_seconds (long-poll up to 30 s) -> get_crawl_summary, next_actions, list_findings, get_finding_evidence, get_audit_report, export_agent_brief, list_pages, list_links, compare_runs, or export_crawl with the run_id. next_actions returns the ranked Fix first / Fix next / Polish queue (same order as the desktop Issues view) with finding ids, affected counts, one next step, and coverage caveats. check_bot_access evaluates the per-bot robots.txt AI matrix (search & AI answers, user-fetch, model training) with deciding rules for a retained run_id or for robots_txt plus optional paths. get_crawl_summary includes ai_readiness (robots matrix, snippet/archive directives, hidden prompt-injection scan, raw-vs-rendered DOM diff coverage). export_agent_brief returns a compact Markdown (format \"markdown\") or JSON (format \"json\") brief inline with run context, outcome, coverage gaps, top prioritized findings with evidence references, and next steps; it never opens a save dialog and is bounded. Coverage is kept honest: incomplete coverage, checks that did not run, and checks that did not finish are listed separately from findings, and an empty queue or brief is not proof the site is clean when coverage is partial. Browser capture requires a Chrome/Chromium already chosen in the desktop app; check_accessibility requires captured browser. A new crawl replaces the current run, so read any prior run before starting the next. Tool failures are marked as tool errors with structuredContent {ok:false,error:{code,message,field?}}; some hosts surface them as thrown errors whose message contains the error JSON. Tag-like text in results (for example <h1> or <lastmod>) is HTML-escaped as &lt;h1&gt; in data and reports so Markdown renderers do not swallow it.",
         }))
     }
 
@@ -706,13 +710,16 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
             "list_pages" => self.list_pages(args),
             "list_links" => self.list_links(args),
             "compare_runs" => self.compare_runs(args),
+            "next_actions" => self.next_actions(args),
+            "check_bot_access" => self.check_bot_access(args),
+            "export_agent_brief" => self.export_agent_brief(args),
             "export_crawl" => self.export_crawl(args),
             "get_export_status" => self.get_export_status(args),
             "get_seo_skill" => seo_skills::get_skill(args),
             _ => Err(ToolFailure::Input {
                 field: Some("name".into()),
                 message: format!(
-                    "unknown tool: {}. Available tools: start_crawl, get_crawl_status, list_runs, cancel_crawl, get_crawl_summary, list_findings, get_finding_evidence, get_audit_report, list_pages, list_links, compare_runs, export_crawl, get_export_status, get_seo_skill",
+                    "unknown tool: {}. Available tools: start_crawl, get_crawl_status, list_runs, cancel_crawl, get_crawl_summary, list_findings, get_finding_evidence, get_audit_report, list_pages, list_links, compare_runs, next_actions, check_bot_access, export_agent_brief, export_crawl, get_export_status, get_seo_skill",
                     safe_text(name, 64)
                 ),
             }),
@@ -1174,6 +1181,180 @@ impl<T: DesktopTransport + ?Sized> Session<'_, T> {
         Ok(comparison_json(&comparison))
     }
 
+    fn next_actions(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
+        let args = Args::new(args, &["run_id", "cursor", "limit"])?;
+        let run_id = args.required_id("run_id")?;
+        let cursor_raw = args.optional_cursor("cursor")?;
+        let limit_arg = args.optional_usize("limit", 1, MAX_PAGE_ITEMS)?;
+        let (limit, skip, desktop_cursor) =
+            decode_page_request(cursor_raw, limit_arg, "next_actions", &run_id, "queue")?;
+        let payload = self.forward(DesktopCommand::NextActions {
+            run_id: run_id.clone(),
+            cursor: desktop_cursor.clone(),
+        })?;
+        let DesktopPayload::NextActions { page } = payload else {
+            return Err(payload_mismatch("next_actions", &payload));
+        };
+        let available = page.items.len();
+        let items: Vec<Value> = page
+            .items
+            .iter()
+            .skip(skip)
+            .take(limit)
+            .map(next_action_json)
+            .collect();
+        let returned = items.len();
+        let plan = PagePlan {
+            kind: "next_actions",
+            limit,
+            skip,
+            page_cursor: desktop_cursor,
+            desktop_next: page.next_cursor,
+            available,
+            run_id: run_id.clone(),
+            scope: "queue".to_string(),
+        };
+        let coverage = json!({
+            "incomplete": page.coverage.incomplete,
+            "status": if page.coverage.incomplete { "partial" } else { "complete" },
+            "notes": page.coverage.notes.iter().take(MAX_COVERAGE_NOTES).map(|note| plain_text(note, MAX_MESSAGE_CHARS)).collect::<Vec<_>>(),
+        });
+        let coverage_gaps: Vec<Value> = page
+            .gaps
+            .iter()
+            .take(MAX_COVERAGE_NOTES * 2)
+            .map(coverage_gap_json)
+            .collect();
+        let mut caveats = Vec::new();
+        if page.coverage.incomplete {
+            caveats.push("Coverage is partial: the queue lists only findings observed in the pages reached and the checks that finished. Pages not reached and checks not run or not finished are not represented, and absence of a finding is not proof the site is clean.".to_string());
+        }
+        if !page.gaps.is_empty() {
+            let labels: Vec<String> = page
+                .gaps
+                .iter()
+                .take(8)
+                .map(|gap| {
+                    let state = serde_json::to_value(gap.state)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    format!("{} ({state})", plain_text(&gap.label, 80))
+                })
+                .collect();
+            let more = if page.gaps.len() > 8 {
+                format!(" and {} more", page.gaps.len() - 8)
+            } else {
+                String::new()
+            };
+            caveats.push(format!(
+                "Not run or did not finish: {}{more}.",
+                labels.join(", ")
+            ));
+        }
+        if page.items.is_empty() && (page.coverage.incomplete || !page.gaps.is_empty()) {
+            caveats.push("The queue has no observed findings in the covered scope, but coverage is incomplete; widen the crawl or run the missing checks before treating the site as clean.".to_string());
+        } else if page.items.is_empty() {
+            caveats.push("No findings were observed within the captured scope. Checks outside this crawl were not run.".to_string());
+        }
+        let data = json!({
+            "run_id": safe_id(&page.run_id),
+            "site": safe_url_or_text(&page.site),
+            "outcome": plain_text(&page.outcome, MAX_MESSAGE_CHARS),
+            "coverage": coverage,
+            "coverage_gaps": coverage_gaps,
+            "caveats": caveats,
+            "counts": {
+                "total": page.counts.total,
+                "fix_first": page.counts.fix_first,
+                "fix_next": page.counts.fix_next,
+                "polish": page.counts.polish,
+            },
+            "items": items,
+            "limit": limit,
+            "returned": returned,
+            "has_more": false,
+            "next_cursor": Value::Null,
+            "next": "Queue order matches the desktop Issues view: fix_first, fix_next, polish, with likely site-wide template findings first inside each group. Each item has one next_step and a finding_id for get_finding_evidence. Coverage gaps and caveats are not findings; re-crawl after fixes or widen scope when coverage is partial.",
+        });
+        bounded_page_result("next_actions", data, plan)
+    }
+
+    fn check_bot_access(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
+        let args = Args::new(args, &["run_id", "robots_txt", "paths"])?;
+        let run_id = match args.optional_str("run_id", MAX_ID_CHARS)? {
+            Some(value) => {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(ToolFailure::input("run_id", "run_id must not be empty"));
+                }
+                if trimmed
+                    .chars()
+                    .any(|character| character.is_control() || character.is_whitespace())
+                {
+                    return Err(ToolFailure::input(
+                        "run_id",
+                        "run_id must not contain whitespace or control characters",
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let robots_txt = args.optional_str("robots_txt", MAX_ROBOTS_TXT_CHARS)?;
+        if robots_txt
+            .as_deref()
+            .is_some_and(|text| text.trim().is_empty())
+        {
+            return Err(ToolFailure::input(
+                "robots_txt",
+                "robots_txt must not be empty; omit it and pass run_id instead",
+            ));
+        }
+        let paths = args.optional_paths()?;
+        match (&run_id, &robots_txt) {
+            (None, None) => {
+                return Err(ToolFailure::input(
+                    "run_id",
+                    "check_bot_access requires either run_id or robots_txt (with optional paths)",
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(ToolFailure::input(
+                    "robots_txt",
+                    "pass either run_id or robots_txt, not both",
+                ));
+            }
+            _ => {}
+        }
+        let payload = self.forward(DesktopCommand::CheckBotAccess {
+            run_id,
+            robots_txt,
+            paths,
+        })?;
+        match payload {
+            DesktopPayload::BotAccess { report } => Ok(bot_access_report_json(&report)),
+            other => Err(payload_mismatch("check_bot_access", &other)),
+        }
+    }
+
+    fn export_agent_brief(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
+        let args = Args::new(args, &["run_id", "format"])?;
+        let run_id = args.required_id("run_id")?;
+        let format = args.required_agent_brief_format("format")?;
+        let payload = self.forward(DesktopCommand::ExportAgentBrief { run_id, format })?;
+        match payload {
+            DesktopPayload::AgentBrief { brief } => Ok(json!({
+                "run_id": safe_id(&brief.run_id),
+                "format": enum_json(&brief.format),
+                "content": brief.content,
+                "truncated": brief.truncated,
+                "next": "The brief is returned inline (no file dialog). Pass a finding_id from the brief to get_finding_evidence for URL-level facts, call next_actions for the full prioritized queue, or get_audit_report for the full Markdown report.",
+            })),
+            other => Err(payload_mismatch("export_agent_brief", &other)),
+        }
+    }
+
     fn export_crawl(&mut self, args: &Map<String, Value>) -> Result<Value, ToolFailure> {
         let args = Args::new(args, &["run_id", "format", "destination"])?;
         let run_id = args.required_id("run_id")?;
@@ -1386,6 +1567,9 @@ fn payload_kind(payload: &DesktopPayload) -> &'static str {
         DesktopPayload::Findings { .. } => "a findings payload",
         DesktopPayload::FindingEvidence { .. } => "an evidence payload",
         DesktopPayload::AuditReport { .. } => "an audit report payload",
+        DesktopPayload::NextActions { .. } => "a next actions payload",
+        DesktopPayload::BotAccess { .. } => "a bot access payload",
+        DesktopPayload::AgentBrief { .. } => "an agent brief payload",
         DesktopPayload::ExportRequest { .. } => "an export request payload",
         DesktopPayload::ExportStatus { .. } => "an export status payload",
     }
@@ -1563,6 +1747,18 @@ impl<'a> Args<'a> {
         }
     }
 
+    fn required_agent_brief_format(&self, key: &str) -> Result<AgentBriefFormat, ToolFailure> {
+        let value = self.required_str(key, 16)?;
+        match value.as_str() {
+            "markdown" => Ok(AgentBriefFormat::Markdown),
+            "json" => Ok(AgentBriefFormat::Json),
+            _ => Err(ToolFailure::input(
+                key,
+                format!("{key} must be one of: markdown, json"),
+            )),
+        }
+    }
+
     fn optional_bool(&self, key: &str) -> Result<Option<bool>, ToolFailure> {
         match self.map.get(key) {
             None | Some(Value::Null) => Ok(None),
@@ -1679,6 +1875,73 @@ impl<'a> Args<'a> {
             ));
         }
         Ok(value.to_string())
+    }
+
+    fn optional_paths(&self) -> Result<Option<Vec<String>>, ToolFailure> {
+        let Some(value) = self.map.get("paths") else {
+            return Ok(None);
+        };
+        if value.is_null() {
+            return Ok(None);
+        }
+        let Some(array) = value.as_array() else {
+            return Err(ToolFailure::input(
+                "paths",
+                "paths must be an array of request paths such as \"/\" or \"/pricing\"",
+            ));
+        };
+        if array.len() > MAX_BOT_PATHS {
+            return Err(ToolFailure::input(
+                "paths",
+                format!(
+                    "paths supports at most {MAX_BOT_PATHS} paths (got {})",
+                    array.len()
+                ),
+            ));
+        }
+        let mut paths = Vec::with_capacity(array.len());
+        let mut total_chars = 0usize;
+        for (index, item) in array.iter().enumerate() {
+            let Some(text) = item.as_str() else {
+                return Err(ToolFailure::input(
+                    "paths",
+                    format!("paths[{index}] must be a string"),
+                ));
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(ToolFailure::input(
+                    "paths",
+                    format!("paths[{index}] must not be empty"),
+                ));
+            }
+            if trimmed.chars().count() > MAX_BOT_PATH_CHARS {
+                return Err(ToolFailure::input(
+                    "paths",
+                    format!("paths[{index}] must be at most {MAX_BOT_PATH_CHARS} characters"),
+                ));
+            }
+            if trimmed.chars().any(char::is_control) {
+                return Err(ToolFailure::input(
+                    "paths",
+                    format!("paths[{index}] must not contain control characters"),
+                ));
+            }
+            total_chars += trimmed.chars().count();
+            if total_chars > MAX_BOT_PATHS_TOTAL_CHARS {
+                return Err(ToolFailure::input(
+                    "paths",
+                    format!(
+                        "paths total length must be at most {MAX_BOT_PATHS_TOTAL_CHARS} characters"
+                    ),
+                ));
+            }
+            paths.push(trimmed.to_string());
+        }
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(paths))
     }
 
     fn optional_str(&self, key: &str, max_chars: usize) -> Result<Option<String>, ToolFailure> {
@@ -1853,6 +2116,11 @@ fn tool_success(tool: &str, data: Value) -> Value {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
+        "export_agent_brief" => data
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         _ => data.to_string(),
     };
     json!({
@@ -1963,6 +2231,92 @@ fn crawl_summary_json(summary: &CrawlSummary) -> Value {
         "url_list_mode": summary.url_list_mode,
         "submitted_urls": summary.submitted_urls,
         "extraction_rules": summary.extraction_rules.iter().take(20).map(|name| plain_text(name, 80)).collect::<Vec<_>>(),
+        "ai_readiness": summary.ai_readiness.as_ref().map(ai_readiness_json),
+    })
+}
+
+fn ai_readiness_json(summary: &crate::desktop_mcp::AiReadinessSummary) -> Value {
+    json!({
+        "robots_matrix": summary.robots_matrix.as_ref().map(|matrix| json!({
+            "paths": matrix.paths.iter().take(MAX_BOT_PATHS).map(|path| plain_text(path, MAX_BOT_PATH_CHARS)).collect::<Vec<_>>(),
+            "search_and_answers_blocked": matrix.search_and_answers_blocked.iter().take(32).map(|bot| plain_text(bot, 80)).collect::<Vec<_>>(),
+            "user_fetch_blocked": matrix.user_fetch_blocked.iter().take(32).map(|bot| plain_text(bot, 80)).collect::<Vec<_>>(),
+            "model_training_blocked": matrix.model_training_blocked.iter().take(32).map(|bot| plain_text(bot, 80)).collect::<Vec<_>>(),
+            "truncated": matrix.truncated,
+        })),
+        "pages_scanned": summary.pages_scanned,
+        "pages_partial": summary.pages_partial,
+        "snippet_blocked_pages": summary.snippet_blocked_pages,
+        "copilot_limited_pages": summary.copilot_limited_pages,
+        "hidden_injection_pages": summary.hidden_injection_pages,
+        "hidden_injection_findings": summary.hidden_injection_findings,
+        "dom_diff_pages": summary.dom_diff_pages,
+        "dom_diff_changed_pages": summary.dom_diff_changed_pages,
+        "coverage_notes": summary
+            .coverage_notes
+            .iter()
+            .take(MAX_COVERAGE_NOTES)
+            .map(|note| plain_text(note, MAX_MESSAGE_CHARS))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn bot_access_report_json(report: &crate::desktop_mcp::BotAccessReport) -> Value {
+    json!({
+        "source": plain_text(&report.source, 32),
+        "run_id": report.run_id.as_deref().map(safe_id),
+        "site": report.site.as_deref().map(safe_url_or_text),
+        "path_source": plain_text(&report.path_source, 32),
+        "paths": report.paths.iter().take(MAX_BOT_PATHS).map(|path| plain_text(path, MAX_BOT_PATH_CHARS)).collect::<Vec<_>>(),
+        "robots_bytes": report.robots_bytes,
+        "truncated": report.truncated,
+        "summary": {
+            "total_bots": report.summary.total_bots,
+            "blocked_bots": report.summary.blocked_bots,
+            "fully_blocked_bots": report.summary.fully_blocked_bots,
+            "search_and_answers_total": report.summary.search_and_answers_total,
+            "search_and_answers_blocked": report.summary.search_and_answers_blocked,
+            "user_fetch_total": report.summary.user_fetch_total,
+            "user_fetch_blocked": report.summary.user_fetch_blocked,
+            "model_training_total": report.summary.model_training_total,
+            "model_training_blocked": report.summary.model_training_blocked,
+        },
+        "bots": report.bots.iter().take(64).map(bot_access_bot_json).collect::<Vec<_>>(),
+        "snippets": report.snippets.iter().take(16).map(|snippet| json!({
+            "id": safe_id(&snippet.id),
+            "title": plain_text(&snippet.title, MAX_TITLE_CHARS),
+            "already_in_place": snippet.already_in_place,
+            "text": plain_text(&snippet.text, 2000),
+            "note": plain_text(&snippet.note, MAX_MESSAGE_CHARS),
+        })).collect::<Vec<_>>(),
+        "caveats": report.caveats.iter().take(8).map(|caveat| plain_text(caveat, MAX_MESSAGE_CHARS)).collect::<Vec<_>>(),
+        "next": "Each bot lists blocked_paths, allowed_paths, and the deciding robots.txt rule (kind, pattern, line, user-agent group, basis) that decided its tested paths. Blocking model-training or user-fetch bots is often intentional; only robots.txt rules on the tested paths are evaluated. Re-crawl after editing robots.txt to confirm.",
+    })
+}
+
+fn bot_access_rule_json(rule: &crate::desktop_mcp::BotAccessRule) -> Value {
+    json!({
+        "kind": plain_text(&rule.kind, 32),
+        "pattern": plain_text(&rule.pattern, 512),
+        "rule_line": rule.rule_line,
+        "user_agent": plain_text(&rule.user_agent, 80),
+        "user_agent_line": rule.user_agent_line,
+        "basis": plain_text(&rule.basis, 32),
+        "paths": rule.paths.iter().take(MAX_BOT_PATHS).map(|path| plain_text(path, MAX_BOT_PATH_CHARS)).collect::<Vec<_>>(),
+    })
+}
+
+fn bot_access_bot_json(bot: &crate::desktop_mcp::BotAccessBot) -> Value {
+    json!({
+        "agent": plain_text(&bot.agent, 80),
+        "vendor": plain_text(&bot.vendor, 80),
+        "group": plain_text(&bot.group, 32),
+        "group_label": plain_text(&bot.group_label, 64),
+        "summary": plain_text(&bot.summary, 320),
+        "blocked_paths": bot.blocked_paths.iter().take(MAX_BOT_PATHS).map(|path| plain_text(path, MAX_BOT_PATH_CHARS)).collect::<Vec<_>>(),
+        "allowed_paths": bot.allowed_paths.iter().take(MAX_BOT_PATHS).map(|path| plain_text(path, MAX_BOT_PATH_CHARS)).collect::<Vec<_>>(),
+        "blocked_rules": bot.blocked_rules.iter().take(32).map(bot_access_rule_json).collect::<Vec<_>>(),
+        "allow_rules": bot.allow_rules.iter().take(32).map(bot_access_rule_json).collect::<Vec<_>>(),
     })
 }
 
@@ -2018,6 +2372,34 @@ fn finding_json(finding: &FindingSummary) -> Value {
             .map(|step| plain_text(step, MAX_FACT_VALUE_CHARS))
             .collect::<Vec<_>>(),
         "evidence_mode": enum_json(&finding.evidence_mode),
+    })
+}
+
+fn next_action_json(item: &NextAction) -> Value {
+    json!({
+        "rank": item.rank,
+        "finding_id": safe_id(&item.finding_id),
+        "key": safe_id(&item.key),
+        "category": enum_json(&item.category),
+        "title": plain_text(&item.title, MAX_TITLE_CHARS),
+        "priority": enum_json(&item.priority),
+        "affected": item.affected,
+        "unit": plain_text(&item.unit, 32),
+        "affected_urls": item.affected_urls,
+        "affected_text": plain_text(&item.affected_text, 128),
+        "evidence_mode": enum_json(&item.evidence_mode),
+        "why": plain_text(&item.why, MAX_SUMMARY_CHARS),
+        "next_step": plain_text(&item.next_step, MAX_FACT_VALUE_CHARS),
+        "url": safe_url(&item.url),
+        "site_wide": item.site_wide,
+    })
+}
+
+fn coverage_gap_json(gap: &CoverageGap) -> Value {
+    json!({
+        "label": plain_text(&gap.label, 120),
+        "state": enum_json(&gap.state),
+        "detail": plain_text(&gap.detail, MAX_MESSAGE_CHARS),
     })
 }
 
@@ -2078,6 +2460,12 @@ fn page_info_json(page: &crate::desktop_mcp::PageInfo) -> Value {
         "accessibility_state": plain_text(&page.accessibility_state, 64),
         "accessibility_violations": page.accessibility_violations,
         "accessibility_needs_review": page.accessibility_needs_review,
+        "ai_snippet_state": plain_text(&page.ai_snippet_state, 32),
+        "ai_injection_state": plain_text(&page.ai_injection_state, 32),
+        "ai_snippet_blocked": page.ai_snippet_blocked,
+        "ai_copilot_limited": page.ai_copilot_limited,
+        "ai_hidden_injection_findings": page.ai_hidden_injection_findings,
+        "ai_dom_diff": plain_text(&page.ai_dom_diff, MAX_FACT_VALUE_CHARS),
     })
 }
 
@@ -2600,6 +2988,56 @@ fn schema_finding() -> Value {
     )
 }
 
+fn schema_next_action() -> Value {
+    schema_object(
+        json!({
+            "rank": schema_uint(),
+            "finding_id": schema_str(),
+            "key": schema_str(),
+            "category": schema_str(),
+            "title": schema_str(),
+            "priority": { "type": "string", "enum": ["fix_first", "fix_next", "polish"] },
+            "affected": schema_uint(),
+            "unit": schema_str(),
+            "affected_urls": schema_uint(),
+            "affected_text": schema_str(),
+            "evidence_mode": { "type": "string", "enum": ["urls", "summary_only"] },
+            "why": schema_str(),
+            "next_step": schema_str(),
+            "url": schema_str(),
+            "site_wide": schema_bool(),
+        }),
+        &[
+            "rank",
+            "finding_id",
+            "key",
+            "category",
+            "title",
+            "priority",
+            "affected",
+            "unit",
+            "affected_urls",
+            "affected_text",
+            "evidence_mode",
+            "why",
+            "next_step",
+            "url",
+            "site_wide",
+        ],
+    )
+}
+
+fn schema_coverage_gap() -> Value {
+    schema_object(
+        json!({
+            "label": schema_str(),
+            "state": { "type": "string", "enum": ["not_run", "incomplete"] },
+            "detail": schema_str(),
+        }),
+        &["label", "state", "detail"],
+    )
+}
+
 fn schema_fact() -> Value {
     schema_object(
         json!({ "label": schema_str(), "value": schema_str() }),
@@ -2716,6 +3154,12 @@ fn schema_page_info() -> Value {
             "accessibility_state": schema_str(),
             "accessibility_violations": schema_uint(),
             "accessibility_needs_review": schema_uint(),
+            "ai_snippet_state": schema_str(),
+            "ai_injection_state": schema_str(),
+            "ai_snippet_blocked": schema_bool(),
+            "ai_copilot_limited": schema_bool(),
+            "ai_hidden_injection_findings": schema_uint(),
+            "ai_dom_diff": schema_str(),
         }),
         &[
             "url",
@@ -2936,6 +3380,32 @@ fn tool_definitions() -> Vec<Value> {
                     "url_list_mode": schema_bool(),
                     "submitted_urls": schema_uint(),
                     "extraction_rules": schema_array(schema_str()),
+                    "ai_readiness": {
+                        "type": ["object", "null"],
+                        "properties": {
+                            "robots_matrix": {
+                                "type": ["object", "null"],
+                                "properties": {
+                                    "paths": schema_array(schema_str()),
+                                    "search_and_answers_blocked": schema_array(schema_str()),
+                                    "user_fetch_blocked": schema_array(schema_str()),
+                                    "model_training_blocked": schema_array(schema_str()),
+                                    "truncated": schema_bool(),
+                                },
+                                "required": ["paths", "search_and_answers_blocked", "user_fetch_blocked", "model_training_blocked", "truncated"],
+                            },
+                            "pages_scanned": schema_uint(),
+                            "pages_partial": schema_uint(),
+                            "snippet_blocked_pages": schema_uint(),
+                            "copilot_limited_pages": schema_uint(),
+                            "hidden_injection_pages": schema_uint(),
+                            "hidden_injection_findings": schema_uint(),
+                            "dom_diff_pages": schema_uint(),
+                            "dom_diff_changed_pages": schema_uint(),
+                            "coverage_notes": schema_array(schema_str()),
+                        },
+                        "required": ["pages_scanned", "pages_partial", "snippet_blocked_pages", "copilot_limited_pages", "hidden_injection_pages", "hidden_injection_findings", "dom_diff_pages", "dom_diff_changed_pages", "coverage_notes"],
+                    },
                 }),
                 &["run_id", "site", "page_limit", "captured_pages", "outcome", "counts", "unique_counts", "coverage", "findings"],
             ),
@@ -3020,6 +3490,150 @@ fn tool_definitions() -> Vec<Value> {
             "returned",
             "has_more",
             "next_cursor",
+        ],
+    );
+    let next_actions_data = schema_object(
+        json!({
+            "run_id": schema_str(),
+            "site": schema_str(),
+            "outcome": schema_str(),
+            "coverage": schema_object(
+                json!({
+                    "incomplete": schema_bool(),
+                    "status": { "type": "string", "enum": ["complete", "partial"] },
+                    "notes": schema_array(schema_str()),
+                }),
+                &["incomplete", "status", "notes"],
+            ),
+            "coverage_gaps": schema_array(schema_coverage_gap()),
+            "caveats": schema_array(schema_str()),
+            "counts": schema_object(
+                json!({
+                    "total": schema_uint(),
+                    "fix_first": schema_uint(),
+                    "fix_next": schema_uint(),
+                    "polish": schema_uint(),
+                }),
+                &["total", "fix_first", "fix_next", "polish"],
+            ),
+            "items": schema_array(schema_next_action()),
+            "limit": schema_uint(),
+            "returned": schema_uint(),
+            "has_more": schema_bool(),
+            "next_cursor": schema_nullable_str(),
+            "next": schema_str(),
+        }),
+        &[
+            "run_id",
+            "site",
+            "outcome",
+            "coverage",
+            "coverage_gaps",
+            "caveats",
+            "counts",
+            "items",
+            "limit",
+            "returned",
+            "has_more",
+            "next_cursor",
+            "next",
+        ],
+    );
+    let brief_data = schema_object(
+        json!({
+            "run_id": schema_str(),
+            "format": { "type": "string", "enum": ["markdown", "json"] },
+            "content": schema_str(),
+            "truncated": schema_bool(),
+            "next": schema_str(),
+        }),
+        &["run_id", "format", "content", "truncated", "next"],
+    );
+    let bot_access_data = schema_object(
+        json!({
+            "source": { "type": "string", "enum": ["run", "robots_txt"] },
+            "run_id": schema_nullable_str(),
+            "site": schema_nullable_str(),
+            "path_source": { "type": "string", "enum": ["provided", "key_paths", "key_and_crawled_paths"] },
+            "paths": schema_array(schema_str()),
+            "robots_bytes": schema_uint(),
+            "truncated": schema_bool(),
+            "summary": schema_object(
+                json!({
+                    "total_bots": schema_uint(),
+                    "blocked_bots": schema_uint(),
+                    "fully_blocked_bots": schema_uint(),
+                    "search_and_answers_total": schema_uint(),
+                    "search_and_answers_blocked": schema_uint(),
+                    "user_fetch_total": schema_uint(),
+                    "user_fetch_blocked": schema_uint(),
+                    "model_training_total": schema_uint(),
+                    "model_training_blocked": schema_uint(),
+                }),
+                &["total_bots", "blocked_bots", "fully_blocked_bots", "search_and_answers_total", "search_and_answers_blocked", "user_fetch_total", "user_fetch_blocked", "model_training_total", "model_training_blocked"],
+            ),
+            "bots": schema_array(schema_object(
+                json!({
+                    "agent": schema_str(),
+                    "vendor": schema_str(),
+                    "group": { "type": "string", "enum": ["search_and_answers", "user_fetch", "model_training"] },
+                    "group_label": schema_str(),
+                    "summary": schema_str(),
+                    "blocked_paths": schema_array(schema_str()),
+                    "allowed_paths": schema_array(schema_str()),
+                    "blocked_rules": schema_array(schema_object(
+                        json!({
+                            "kind": schema_str(),
+                            "pattern": schema_str(),
+                            "rule_line": schema_uint(),
+                            "user_agent": schema_str(),
+                            "user_agent_line": schema_uint(),
+                            "basis": schema_str(),
+                            "paths": schema_array(schema_str()),
+                        }),
+                        &["kind", "pattern", "rule_line", "user_agent", "user_agent_line", "basis", "paths"],
+                    )),
+                    "allow_rules": schema_array(schema_object(
+                        json!({
+                            "kind": schema_str(),
+                            "pattern": schema_str(),
+                            "rule_line": schema_uint(),
+                            "user_agent": schema_str(),
+                            "user_agent_line": schema_uint(),
+                            "basis": schema_str(),
+                            "paths": schema_array(schema_str()),
+                        }),
+                        &["kind", "pattern", "rule_line", "user_agent", "user_agent_line", "basis", "paths"],
+                    )),
+                }),
+                &["agent", "vendor", "group", "blocked_paths", "allowed_paths", "blocked_rules", "allow_rules"],
+            )),
+            "snippets": schema_array(schema_object(
+                json!({
+                    "id": schema_str(),
+                    "title": schema_str(),
+                    "already_in_place": schema_bool(),
+                    "text": schema_str(),
+                    "note": schema_str(),
+                }),
+                &["id", "title", "already_in_place", "text", "note"],
+            )),
+            "caveats": schema_array(schema_str()),
+            "next": schema_str(),
+        }),
+        &[
+            "source",
+            "run_id",
+            "site",
+            "path_source",
+            "paths",
+            "robots_bytes",
+            "truncated",
+            "summary",
+            "bots",
+            "snippets",
+            "caveats",
+            "next",
         ],
     );
     let run_id_description = "Run id from start_crawl, get_crawl_status, or list_runs.";
@@ -3515,6 +4129,104 @@ fn tool_definitions() -> Vec<Value> {
             )),
             "annotations": {
                 "readOnlyHint": false,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "next_actions",
+            "title": "Next actions",
+            "description": "Return the ranked action queue for a run, one bounded page at a time: Fix first, Fix next, then Polish, with likely site-wide template findings first inside each group, in the same order as the desktop Issues view. Each item is derived from one observed finding and carries rank (1-based across the whole queue), finding_id (pass it to get_finding_evidence), key, category, title, priority, affected count and unit, affected_urls, affected_text (for example \"3 of 12 pages\"), evidence_mode, why it matters, one concrete next_step, representative url, and site_wide. Responses include run context (site, outcome), coverage (incomplete, status, notes), coverage_gaps (checks that did not run or did not finish), caveats that spell out partial coverage, queue counts (total, fix_first, fix_next, polish), and pagination fields (limit, returned, has_more, next_cursor bound to run_id). The queue never invents findings and never hides incomplete coverage: an empty or short queue with partial coverage is not proof the site is clean. Works for the current run and the most recent replaced runs; call list_runs if you do not have a run_id.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_ID_CHARS,
+                        "description": run_id_description,
+                    },
+                    "cursor": {
+                        "type": "string",
+                        "maxLength": MAX_CURSOR_CHARS,
+                        "description": "Opaque cursor from a previous page for the same run_id. Omit it to start from the first page.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_PAGE_ITEMS,
+                        "default": DEFAULT_PAGE_ITEMS,
+                        "description": "Page size (1-50). The adapter also enforces a byte limit, so returned can be smaller than limit while has_more stays true.",
+                    },
+                },
+            },
+            "outputSchema": tool_output_schema_for(next_actions_data),
+            "annotations": {
+                "readOnlyHint": true,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "check_bot_access",
+            "title": "Check bot access",
+            "description": "Evaluate the per-bot robots.txt AI access matrix for a retained run (pass run_id) or for provided robots.txt text (pass robots_txt and optional paths, but not both run_id and robots_txt). Covers search & AI-answer crawlers, user-triggered fetchers, and model-training crawlers. Returns paths tested, per-group counts, every bot with blocked_paths and allowed_paths, the deciding rules (Allow/Disallow pattern, robots.txt line number, user-agent group and basis, or no_matching_rule when allowed by default), copy-ready vendor 'out of training, in answers' robots.txt snippets with already_in_place flags, and caveats. With run_id only, uses the run's captured /robots.txt and tests key paths plus up to 16 crawled top-level paths; a run without a captured robots.txt returns a tool error (not a clean result). With robots_txt, tests '/' '/blog/' '/docs/' '/pricing' unless paths (up to 50 request paths) are given. Only robots.txt rules for the tested paths are evaluated; blocking training or user-fetch bots is often intentional. truncated: true means robots.txt parsing or the path cap was reached and the matrix is partial.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [],
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_ID_CHARS,
+                        "description": run_id_description,
+                    },
+                    "robots_txt": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_ROBOTS_TXT_CHARS,
+                        "description": "Raw robots.txt text to evaluate when no run is involved. Pass either run_id or robots_txt, not both. Must not be empty.",
+                    },
+                    "paths": {
+                        "type": "array",
+                        "maxItems": MAX_BOT_PATHS,
+                        "items": { "type": "string", "minLength": 1, "maxLength": MAX_BOT_PATH_CHARS },
+                        "description": "Request paths to test, for example [\"/\", \"/pricing\", \"/docs/\"]. A missing leading slash is added. Up to 50 paths, each at most 512 characters and at most 1500 characters in total. Defaults to the run's key and crawled top-level paths, or the four key paths for robots_txt.",
+                    },
+                },
+            },
+            "outputSchema": tool_output_schema_for(bot_access_data),
+            "annotations": {
+                "readOnlyHint": true,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "export_agent_brief",
+            "title": "Export agent brief",
+            "description": "Return a compact agent-ready brief inline (no file dialog) in the requested format: \"markdown\" or \"json\". The brief contains run context (site, outcome, captured pages, page limit, capture options, timestamps, stop reason), outcome, coverage gaps (incomplete coverage notes plus checks that did not run or did not finish), top prioritized findings with finding ids and evidence references (evidence mode, representative URL, example evidence URLs, and the finding_id to pass to get_finding_evidence), and ordered next steps. Content is deterministic from existing run data and bounded; truncated: true means the size limit cut the brief. Works for the current run and the most recent replaced runs; it never opens a save dialog (use export_crawl for CSV or HTML files).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["run_id", "format"],
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_ID_CHARS,
+                        "description": run_id_description,
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["markdown", "json"],
+                        "description": "Brief format. \"markdown\" is a compact report; \"json\" is a machine-readable JSON document with the same run context, coverage gaps, findings, and next steps.",
+                    },
+                },
+            },
+            "outputSchema": tool_output_schema_for(brief_data),
+            "annotations": {
+                "readOnlyHint": true,
                 "openWorldHint": false,
             },
         }),

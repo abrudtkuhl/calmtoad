@@ -55,7 +55,10 @@ pub enum EvidenceSource {
 }
 
 /// Which capture produced a piece of evidence.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum EvidenceStage {
     /// The HTML response body, or the browser's pre-script source capture.
     #[default]

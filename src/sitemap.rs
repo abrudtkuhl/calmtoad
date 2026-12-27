@@ -2175,6 +2175,7 @@ mod tests {
             accessibility: std::sync::Arc::new(crate::accessibility::Report::not_requested()),
             js_app_shell: false,
             indexability: assessment,
+            ai: std::sync::Arc::new(crate::crawl::PageAiChecks::default()),
         };
         report.observe_page(&page);
         let entry = &report.urls[0];
