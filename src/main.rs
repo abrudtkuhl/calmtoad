@@ -14829,7 +14829,7 @@ fn overview_check_row(k: &Kit, row: &CheckRow) -> El {
     let muted = k.c.text_muted;
     let item_font = k.ty.text_small;
     let fraction = (row.affected > 0 && row.eligible >= row.affected)
-        .then(|| row.affected as f32 / row.eligible as f32);
+        .then_some(row.affected as f32 / row.eligible as f32);
     let track = k.c.border_weak;
     let fill = signal_color(k, row.signal);
     Button::new(label_for_button)
@@ -14874,7 +14874,7 @@ fn overview_optional_row(k: &Kit, optional: &OptionalRow) -> El {
     let muted = k.c.text_muted;
     let item_font = k.ty.text_small;
     let fraction = (optional.affected > 0 && optional.eligible >= optional.affected)
-        .then(|| optional.affected as f32 / optional.eligible as f32);
+        .then_some(optional.affected as f32 / optional.eligible as f32);
     let track = k.c.border_weak;
     let fill = signal_color(k, optional.signal);
     let line = move |ink: Color| {
