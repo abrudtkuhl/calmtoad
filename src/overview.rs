@@ -44,6 +44,8 @@ pub(super) struct OverviewCounts {
     pub response_homepage: usize,
     pub response_server: usize,
     pub response_client: usize,
+    /// Pages whose server answered 429 (rate limited). These are a coverage gap, not site errors.
+    pub response_rate_limited: usize,
     pub response_fetch: usize,
     pub response_redirect: usize,
     pub title_missing: usize,
@@ -1096,7 +1098,11 @@ pub(super) fn build(
         let in_redirect_chain =
             (300..400).contains(&page.status) && trace_redirect_chain(page, &page_by_url).is_some();
         if !(200..=299).contains(&page.status) {
-            if page.url == seed && !(300..=399).contains(&page.status) {
+            if page.status == 429 {
+                // The server throttled this crawler. That is not proof the page is broken, so
+                // it is tracked as a coverage gap rather than a homepage or client error.
+                oc.response_rate_limited += 1;
+            } else if page.url == seed && !(300..=399).contains(&page.status) {
                 homepage.add(page);
                 oc.response_homepage += 1;
             } else {
@@ -3012,6 +3018,23 @@ fn coverage_rows(state: &State, oc: &OverviewCounts, content_partial: usize) -> 
             signal: Signal::Amber,
         });
     }
+    if oc.response_rate_limited > 0 {
+        let pages = if oc.response_rate_limited == 1 {
+            "page".to_string()
+        } else {
+            format!("{} pages", oc.response_rate_limited)
+        };
+        rows.push(CoverageRow {
+            key: "overview-rate-limited",
+            label: format!("{pages} rate limited by the server (HTTP 429)"),
+            reason: format!(
+                "{pages} rate limited by the server (HTTP 429) and could not be checked; the URL is unverified, not broken"
+            ),
+            target: Some(ReviewTarget::Response),
+            adjust_limit: false,
+            signal: Signal::Amber,
+        });
+    }
     if oc.sitemap_blocked > 0 {
         rows.push(CoverageRow {
             key: "overview-sitemap-blocked",
@@ -3331,6 +3354,38 @@ mod tests {
         assert_eq!(model.review[2].kind, ReviewKind::MissingMeta);
         assert!(model.review[0].priority > model.review[1].priority);
         assert!(model.review[1].priority > model.review[2].priority);
+    }
+
+    #[test]
+    fn rate_limited_pages_are_coverage_not_client_errors() {
+        let mut state = capped_fixture();
+        state.phase = RunPhase::Completed;
+        for page in state.pages.iter_mut().take(2) {
+            page.status = 429;
+            page.indexability = super::super::scene_complete_assessment(page);
+        }
+        state.audit = Arc::new(Audit::from_pages(&state.pages));
+        let (_, counts, model) = build(&state, false);
+        assert_eq!(counts.response, 0, "429 pages are not client errors");
+        assert!(
+            !model
+                .review
+                .iter()
+                .any(|item| item.kind == ReviewKind::ClientError),
+            "a throttled page must not be a fix-first client error"
+        );
+        let row = model
+            .coverage
+            .iter()
+            .find(|row| row.key == "overview-rate-limited")
+            .expect("rate-limited pages appear in coverage");
+        assert!(
+            row.reason
+                .contains("2 pages rate limited by the server (HTTP 429)"),
+            "unexpected reason: {:?}",
+            row.reason
+        );
+        assert!(!model.coverage_complete);
     }
 
     #[test]

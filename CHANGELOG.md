@@ -5,6 +5,16 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-29
+
+### Improved
+
+- **Retry and backoff now handle site-wide rate limits.** A 429 or 503 pauses the whole worker pool for the server's `Retry-After` (seconds or HTTP date, honored up to 120 seconds instead of being capped at 10), and retries resume with an adaptive pace between request starts that starts at 250 ms, doubles on each new pushback wave (up to 4 seconds), and halves after 25 clean responses. Retries require a request slot so workers no longer stampede the server together, and Stop interrupts a long `Retry-After` wait promptly. Robots.txt reads retry transient failures too.
+
+### Fixed
+
+- **Rate-limited pages are no longer reported as broken client errors.** HTTP 429 responses are shown in the inventory as "429 Rate limited" and counted as a coverage gap ("N pages rate limited by the server (HTTP 429) and could not be checked") instead of a fix-first client error or a broken internal link, and a throttled homepage is no longer called a homepage error.
+
 ## [0.30.0] - 2026-12-27
 
 ### Added

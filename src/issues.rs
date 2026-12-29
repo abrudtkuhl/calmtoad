@@ -1065,7 +1065,7 @@ pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Opt
         | ReviewKind::LlmsTxt => None,
         ReviewKind::BrokenLinks => page.links.iter().find_map(|target| {
             let dest = state.pages.iter().find(|p| &p.url == target)?;
-            (dest.status >= 400 || !dest.error.is_empty()).then(|| {
+            (crate::crawl::is_broken_status(dest.status) || !dest.error.is_empty()).then(|| {
                 if dest.status >= 400 {
                     format!(
                         "broken link -> {} ({})",

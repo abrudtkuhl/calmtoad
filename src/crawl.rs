@@ -120,8 +120,23 @@ const MAX_BODY_BYTES: u64 = 1_000_000;
 const DRAIN_BYTES: u64 = 64 * 1024;
 /// How long the pool rests after a server pushes back, when it sent no `Retry-After`.
 const PAUSE_PUSHBACK_MS: u64 = 1_000;
-/// Transient failures get a couple of quick retries before they become crawl results.
-const FETCH_ATTEMPTS: usize = 3;
+/// Longest server `Retry-After` the crawler waits out before retrying. Storefront bot
+/// protection commonly asks for a full minute; a shorter cap retries inside the penalty.
+const MAX_RETRY_AFTER_MS: u64 = 120_000;
+/// Transient failures get a few retries before they become crawl results.
+const FETCH_ATTEMPTS: usize = 4;
+/// First spacing between request starts after the server pushes back (a 429 or 503). The
+/// pool spreads its retries instead of resuming every worker at once.
+const PUSHBACK_PACE_START_MS: u64 = 250;
+/// Upper bound for the adaptive spacing between request starts after pushback.
+const PUSHBACK_PACE_MAX_MS: u64 = 4_000;
+/// Once the adaptive pace has eased back to this, normal unthrottled fetching resumes.
+const PUSHBACK_PACE_FLOOR_MS: u64 = 50;
+/// Consecutive non-throttled responses needed before the adaptive pace halves.
+const PUSHBACK_RECOVER_STREAK: usize = 25;
+/// Repeated pushbacks within this window count as one wave, so a burst of 429s from several
+/// workers raises the pace once instead of once per worker.
+const PUSHBACK_PACE_DEBOUNCE_SECS: u64 = 5;
 
 /// One `<link rel="alternate" hreflang="...">` entry observed on a page.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -880,7 +895,7 @@ impl Audit {
                     .redirects
                     .insert(page.url.clone(), page.redirect_to.clone());
             }
-            if page.status == 0 || page.status >= 400 {
+            if is_broken_status(page.status) {
                 audit.broken_targets.insert(page.url.clone());
             }
         }
@@ -940,7 +955,7 @@ impl Audit {
             self.redirects
                 .insert(page.url.clone(), page.redirect_to.clone());
         }
-        let broken = page.status == 0 || page.status >= 400;
+        let broken = is_broken_status(page.status);
         if broken {
             self.broken_targets.insert(page.url.clone());
         }
@@ -1160,8 +1175,9 @@ pub fn counts_with(pages: &[Page], audit: &Audit) -> Counts {
         counts.title += title_has_issue(page, auditable, audit, &mut buffer) as usize;
         counts.meta += meta_has_issue(page, auditable, audit, &mut buffer) as usize;
         counts.h1 += h1_has_issue(page, auditable, audit, &mut buffer) as usize;
-        // `response_issue` is empty only for a 2xx response.
-        counts.response += (!(200..=299).contains(&page.status)) as usize;
+        // `response_issue` is empty for a 2xx response. A 429 is the server throttling the
+        // crawler, not a site error, so it belongs to coverage rather than the Response count.
+        counts.response += (page.status != 429 && !(200..=299).contains(&page.status)) as usize;
         counts.blocked += page.indexability.has_confirmed_issue() as usize;
         counts.canonical += canonical_has_issue(page, auditable) as usize;
         counts.images += (auditable && page.images_missing_alt > 0) as usize;
@@ -1319,6 +1335,13 @@ pub fn redirect_issue(page: &Page, audit: &Audit) -> String {
     }
 }
 
+/// True when a status is a broken target for link and response reports. A 429 is the server
+/// throttling this crawler, not proof that the URL is missing or broken, so it is excluded
+/// and reported as a coverage gap instead.
+pub fn is_broken_status(status: u16) -> bool {
+    status != 429 && (status == 0 || status >= 400)
+}
+
 pub fn response_issue(page: &Page) -> String {
     if page.status == 0 {
         return if page.error.is_empty() {
@@ -1336,6 +1359,7 @@ pub fn response_issue(page: &Page) -> String {
                 format!("Redirect to {}", short_target(&page.redirect_to))
             }
         }
+        429 => "429 Rate limited".into(),
         400..=499 => format!("{} Client error", page.status),
         500..=599 => format!("{} Server error", page.status),
         status => format!("{status}"),
@@ -1368,7 +1392,7 @@ pub fn crawl_site(seed: &str) -> Outcome {
     let result = crawl_engine(
         seed,
         Limits::default(),
-        |url| fetch(agent(), url),
+        |url| fetch_once(agent(), url),
         |url, before, backoff| fetch_sitemap(agent(), url, None, before, backoff),
         true,
         CrawlOptions::default(),
@@ -1396,7 +1420,7 @@ pub fn crawl_site_stream(
     let result = crawl_engine(
         seed,
         limits,
-        |url| fetch(agent(), url),
+        |url| fetch_once(agent(), url),
         |url, before, backoff| fetch_sitemap(agent(), url, Some(cancel), before, backoff),
         true,
         CrawlOptions::default(),
@@ -1608,7 +1632,7 @@ fn crawl_site_with_mode(
     let mut result = crawl_engine(
         seed,
         limits,
-        |url| fetch(agent(), url),
+        |url| fetch_once(agent(), url),
         |url, before, backoff| fetch_sitemap(agent(), url, Some(&cancel), before, backoff),
         true,
         options,
@@ -1725,6 +1749,12 @@ struct Work {
     /// From `Crawl-delay`, shared so the whole pool paces itself as one client.
     crawl_delay: Option<Duration>,
     next_start: Option<Instant>,
+    /// Adaptive spacing between request starts after the server pushes back.
+    pace: Option<Duration>,
+    /// Non-throttled responses since the last pushback, used to ease the pace back down.
+    success_streak: usize,
+    /// When the pace was last raised, so one wave of 429s raises it once.
+    last_pace_bump: Option<Instant>,
 }
 
 /// Wakes the workers even if the crawl loop panics, so a bad page cannot hang the scope.
@@ -1777,7 +1807,7 @@ fn reserve_request_slot(shared: &Mutex<Work>, wake: &Condvar, cancel: &AtomicBoo
             drop(guard);
             continue;
         }
-        if let Some(delay) = work.crawl_delay {
+        if let Some(delay) = work.crawl_delay.into_iter().chain(work.pace).max() {
             // Crawl-delay is untrusted robots.txt input. Keep a pathological value from
             // overflowing Instant while still applying a long, visible wait.
             work.next_start = Some(
@@ -1786,6 +1816,51 @@ fn reserve_request_slot(shared: &Mutex<Work>, wake: &Condvar, cancel: &AtomicBoo
             );
         }
         return true;
+    }
+}
+
+/// The server pushed back (429 or 503): pause the whole pool for the server's `Retry-After`
+/// and ease into a slower request pace so the retries do not all land at once.
+fn note_pushback(shared: &Mutex<Work>, wake: &Condvar, wait_ms: u64) {
+    let now = Instant::now();
+    let wait = Duration::from_millis(wait_ms.max(PAUSE_PUSHBACK_MS));
+    let mut work = shared.lock().unwrap_or_else(|error| error.into_inner());
+    let until = now + wait;
+    if work.pause_until.is_none_or(|current| until > current) {
+        work.pause_until = Some(until);
+    }
+    let same_wave = work.last_pace_bump.is_some_and(|last| {
+        now.saturating_duration_since(last) < Duration::from_secs(PUSHBACK_PACE_DEBOUNCE_SECS)
+    });
+    if !same_wave {
+        let next = match work.pace {
+            Some(current) => (current * 2).min(Duration::from_millis(PUSHBACK_PACE_MAX_MS)),
+            None => Duration::from_millis(PUSHBACK_PACE_START_MS),
+        };
+        work.pace = Some(next);
+        work.last_pace_bump = Some(now);
+    }
+    work.success_streak = 0;
+    drop(work);
+    wake.notify_all();
+}
+
+/// A normal response arrived: after a sustained run of them, halve the adaptive pace so the
+/// crawl recovers its speed. Permanently throttled sites keep a slower, stable rate.
+fn note_success(shared: &Mutex<Work>) {
+    let mut work = shared.lock().unwrap_or_else(|error| error.into_inner());
+    if work.pace.is_none() {
+        return;
+    }
+    work.success_streak += 1;
+    if work.success_streak >= PUSHBACK_RECOVER_STREAK {
+        work.success_streak = 0;
+        work.pace = match work.pace {
+            Some(current) if current > Duration::from_millis(PUSHBACK_PACE_FLOOR_MS) => {
+                Some(current / 2)
+            }
+            _ => None,
+        };
     }
 }
 
@@ -2037,6 +2112,18 @@ fn retry_after_delay(value: Option<&str>, now: std::time::SystemTime) -> Option<
     httpdate::parse_http_date(value)
         .ok()
         .map(|date| date.duration_since(now).unwrap_or_default())
+}
+
+/// Server `Retry-After` in milliseconds, accepting seconds or an HTTP date and bounded by
+/// [`MAX_RETRY_AFTER_MS`] so a retry never lands inside a longer penalty window.
+fn retry_after_header_ms(header: Option<&str>) -> u64 {
+    retry_after_delay(header, std::time::SystemTime::now())
+        .map(|delay| {
+            u64::try_from(delay.as_millis())
+                .unwrap_or(u64::MAX)
+                .min(MAX_RETRY_AFTER_MS)
+        })
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Copy)]
@@ -2372,14 +2459,16 @@ fn crawl_engine(
     }
 
     // robots.txt is fetched once per origin. A missing or unreadable file allows an ordinary
-    // crawl. List mode is stricter: an unavailable policy blocks the affected rows.
+    // crawl. List mode is stricter: an unavailable policy blocks the affected rows. This read
+    // happens before the worker pool exists, so it retries transient failures on its own.
+    let fetch_robots = |url: &str| fetch_with_simple_retries(&fetch, url, cancel);
     let seed_url = Url::parse(&seed).ok();
     let robots = if list_mode {
         None
     } else {
         let robots = seed_url
             .as_ref()
-            .and_then(|seed_url| robots_for(seed_url, &fetch, cache_robots));
+            .and_then(|seed_url| robots_for(seed_url, &fetch_robots, cache_robots));
         if let (Some(seed_url), Some(robots)) = (seed_url.as_ref(), robots.as_ref())
             && !robots.allows(&request_path(seed_url))
         {
@@ -2424,7 +2513,7 @@ fn crawl_engine(
     {
         for origin in list_scope_origins(seed_url) {
             let origin = list_origin(&origin);
-            list_robots_policy(&origin, &fetch, &mut list_policies);
+            list_robots_policy(&origin, &fetch_robots, &mut list_policies);
         }
         for seed in list_seeds {
             let source_row = seed.source_row;
@@ -2467,7 +2556,7 @@ fn crawl_engine(
                 continue;
             }
             let origin = list_origin(&url);
-            let policy = list_robots_policy(&origin, &fetch, &mut list_policies);
+            let policy = list_robots_policy(&origin, &fetch_robots, &mut list_policies);
             if let Some(reason) = list_policy_blocks(&policy, &url) {
                 list_checks.push(ListCheck {
                     source_row,
@@ -2609,6 +2698,39 @@ fn crawl_engine(
             let content_budget = content_budget.clone();
             let structured_budget = structured_budget.clone();
             scope.spawn(move || {
+                // Each HTML fetch is one attempt. A transient failure (rate limit or server
+                // error) retries here after the shared pause and adaptive pacing have elapsed,
+                // so a long Retry-After pauses every worker instead of only the one that saw it.
+                let fetch_retrying = |url: &str| -> Fetched {
+                    let mut attempt = 1;
+                    loop {
+                        let fetched = fetch(url);
+                        if matches!(fetched.status, 429 | 503) {
+                            note_pushback(shared, wake, fetched.retry_after_ms);
+                        } else if fetched.status > 0 {
+                            note_success(shared);
+                        }
+                        if attempt >= FETCH_ATTEMPTS || !retryable(&fetched) {
+                            return fetched;
+                        }
+                        let may_retry = if matches!(fetched.status, 429 | 503) {
+                            // Wait out the pool-wide Retry-After pause, then claim the next
+                            // request slot so retries spread out under the adaptive pace.
+                            reserve_request_slot(shared, wake, cancel)
+                        } else {
+                            sleep_cancellable(
+                                Duration::from_millis(
+                                    fetched.retry_after_ms.max(retry_wait(attempt)),
+                                ),
+                                Some(cancel),
+                            )
+                        };
+                        if !may_retry {
+                            return fetched;
+                        }
+                        attempt += 1;
+                    }
+                };
                 loop {
                     let (url, depth) = {
                         let mut work = shared.lock().unwrap();
@@ -2682,7 +2804,7 @@ fn crawl_engine(
                                 ai_checks,
                             )
                         } else {
-                            let fetched = fetch(&url);
+                            let fetched = fetch_retrying(&url);
                             let is_html_200 = fetched.status == 200
                                 && is_html(&fetched.content_type, &fetched.body);
                             let complete = fetched.status == 200
@@ -2767,16 +2889,10 @@ fn crawl_engine(
                             PageAiChecks::default(),
                         )
                     });
-                    if fetched.status == 429 || fetched.status == 503 {
-                        let wait =
-                            Duration::from_millis(fetched.retry_after_ms.max(PAUSE_PUSHBACK_MS));
-                        let mut work = shared.lock().unwrap();
-                        let until = Instant::now() + wait;
-                        if work.pause_until.is_none_or(|current| until > current) {
-                            work.pause_until = Some(until);
-                        }
-                        drop(work);
-                        wake.notify_all();
+                    // The HTML path already reported pushback during its attempts; Browser
+                    // captures arrive here directly.
+                    if browser.is_some() && matches!(fetched.status, 429 | 503) {
+                        note_pushback(shared, wake, fetched.retry_after_ms);
                     }
                     if tx
                         .send(EngineEvent::Page(Box::new(FetchedPage {
@@ -2815,17 +2931,8 @@ fn crawl_engine(
                         .is_none_or(|robots| robots.allows(&request_path(url)))
                 };
                 let before_request = || reserve_request_slot(shared_work, wake_condvar, cancel);
-                let note_backoff = |milliseconds: u64| {
-                    let mut work = shared_work
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    let until = Instant::now() + Duration::from_millis(milliseconds);
-                    if work.pause_until.is_none_or(|current| until > current) {
-                        work.pause_until = Some(until);
-                    }
-                    drop(work);
-                    wake_condvar.notify_all();
-                };
+                let note_backoff =
+                    |milliseconds: u64| note_pushback(shared_work, wake_condvar, milliseconds);
                 let fetch_with_delay =
                     |url: &str| fetch_sitemap(url, &before_request, &note_backoff);
                 let mut send = |event: sitemap::DiscoveryEvent| {
@@ -4422,14 +4529,31 @@ fn retry_wait(attempt: usize) -> u64 {
     (250 * 3_u64.pow((attempt.saturating_sub(1)).min(3) as u32)).min(2_000)
 }
 
+/// Retry a one-off fetch (robots.txt) that runs outside the worker pool, honoring the server's
+/// `Retry-After` and stopping promptly when the crawl is cancelled.
+fn fetch_with_simple_retries(
+    fetch: &(impl Fn(&str) -> Fetched + Sync),
+    url: &str,
+    cancel: &AtomicBool,
+) -> Fetched {
+    let mut attempt = 1;
+    loop {
+        let fetched = fetch(url);
+        if attempt >= FETCH_ATTEMPTS || !retryable(&fetched) {
+            return fetched;
+        }
+        let wait = fetched.retry_after_ms.max(retry_wait(attempt));
+        if !sleep_cancellable(Duration::from_millis(wait), Some(cancel)) {
+            return fetched;
+        }
+        attempt += 1;
+    }
+}
+
 fn from_response(status: u16, response: ureq::Response) -> Fetched {
     let content_type = response.header("content-type").unwrap_or("").to_string();
     let location = response.header("location").unwrap_or("").to_string();
-    let retry_after_ms = response
-        .header("retry-after")
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(|seconds| seconds.saturating_mul(1_000).min(10_000))
-        .unwrap_or(0);
+    let retry_after_ms = retry_after_header_ms(response.header("retry-after"));
     let x_robots_values = response.all("x-robots-tag");
     let (header_directives, header_truncated, header_omitted) =
         indexability::parse_x_robots_tag(&x_robots_values);
@@ -4561,11 +4685,7 @@ fn from_sitemap_response(
 ) -> sitemap::FetchedBytes {
     let content_type = response.header("content-type").unwrap_or("").to_string();
     let location = response.header("location").unwrap_or("").to_string();
-    let retry_after_ms = response
-        .header("retry-after")
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(|seconds| seconds.saturating_mul(1_000).min(10_000))
-        .unwrap_or(0);
+    let retry_after_ms = retry_after_header_ms(response.header("retry-after"));
     let mut body = Vec::new();
     let mut error = String::new();
     if (200..300).contains(&status) {
@@ -6300,6 +6420,208 @@ mod tests {
             Duration::from_secs(30),
             Some(&cancelled)
         ));
+    }
+
+    #[test]
+    fn retry_after_header_accepts_seconds_dates_and_caps_long_waits() {
+        assert_eq!(retry_after_header_ms(Some("60")), 60_000);
+        assert_eq!(retry_after_header_ms(Some(" 7 ")), 7_000);
+        assert_eq!(retry_after_header_ms(Some("0")), 0);
+        assert_eq!(retry_after_header_ms(Some("nonsense")), 0);
+        assert_eq!(retry_after_header_ms(None), 0);
+        let date = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(30));
+        let parsed = retry_after_header_ms(Some(&date));
+        assert!(
+            (28_000..=31_000).contains(&parsed),
+            "HTTP date should be honored, got {parsed}"
+        );
+        assert_eq!(
+            retry_after_header_ms(Some("18446744073709551615")),
+            MAX_RETRY_AFTER_MS,
+            "a huge Retry-After is bounded, not clamped to a retry inside the penalty"
+        );
+        assert_eq!(MAX_RETRY_AFTER_MS, 120_000);
+    }
+
+    #[test]
+    fn pushback_pauses_the_whole_pool_and_eases_the_pace() {
+        let shared = Mutex::new(Work::default());
+        let wake = Condvar::new();
+        note_pushback(&shared, &wake, 40);
+        {
+            let work = shared.lock().unwrap();
+            let pause = work.pause_until.expect("pushback sets a pool-wide pause");
+            assert!(
+                pause >= Instant::now() + Duration::from_millis(PAUSE_PUSHBACK_MS - 100),
+                "a short Retry-After still rests the pool for the pushback floor"
+            );
+            assert_eq!(
+                work.pace,
+                Some(Duration::from_millis(PUSHBACK_PACE_START_MS))
+            );
+        }
+        // A second 429 from the same wave extends the pause but does not double the pace again.
+        note_pushback(&shared, &wake, 40);
+        assert_eq!(
+            shared.lock().unwrap().pace,
+            Some(Duration::from_millis(PUSHBACK_PACE_START_MS))
+        );
+        // A later wave doubles the pace.
+        shared.lock().unwrap().last_pace_bump =
+            Some(Instant::now() - Duration::from_secs(PUSHBACK_PACE_DEBOUNCE_SECS + 1));
+        note_pushback(&shared, &wake, 40);
+        assert_eq!(
+            shared.lock().unwrap().pace,
+            Some(Duration::from_millis(PUSHBACK_PACE_START_MS * 2))
+        );
+        // Sustained normal responses halve the pace again.
+        for _ in 0..PUSHBACK_RECOVER_STREAK {
+            note_success(&shared);
+        }
+        assert_eq!(
+            shared.lock().unwrap().pace,
+            Some(Duration::from_millis(PUSHBACK_PACE_START_MS))
+        );
+    }
+
+    #[test]
+    fn request_slots_share_the_adaptive_pushback_pace() {
+        let pace = Duration::from_millis(30);
+        let shared = Mutex::new(Work {
+            pace: Some(pace),
+            ..Work::default()
+        });
+        let wake = Condvar::new();
+        let cancel = AtomicBool::new(false);
+        assert!(reserve_request_slot(&shared, &wake, &cancel));
+        let started = Instant::now();
+        assert!(reserve_request_slot(&shared, &wake, &cancel));
+        assert!(started.elapsed() >= pace);
+    }
+
+    #[test]
+    fn a_rate_limited_page_is_retried_after_the_pause_and_recovers() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let fetch = |url: &str| {
+            if url.ends_with("/robots.txt") {
+                return Fetched {
+                    status: 404,
+                    ..Fetched::default()
+                };
+            }
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Fetched {
+                    status: 429,
+                    retry_after_ms: 60,
+                    ..Fetched::default()
+                };
+            }
+            html_fetch(
+                200,
+                "<!doctype html><html><head><title>Recovered page title that is long enough</title></head><body><h1>Recovered</h1></body></html>",
+            )
+        };
+        let started = Instant::now();
+        let result = crawl_with_options(
+            "https://example.com/",
+            Limits {
+                max_pages: 1,
+                max_depth: 0,
+            },
+            CrawlOptions::default(),
+            fetch,
+            |_| sitemap::FetchedBytes::default(),
+            None,
+            |_| {},
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the 429 was retried once");
+        assert!(
+            started.elapsed() >= Duration::from_millis(PAUSE_PUSHBACK_MS),
+            "the retry waited out the pushback pause: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(result.pages.len(), 1);
+        assert_eq!(result.pages[0].status, 200);
+        assert_eq!(
+            result.pages[0].title,
+            "Recovered page title that is long enough"
+        );
+    }
+
+    #[test]
+    fn stopping_during_a_long_retry_after_pause_returns_promptly() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopper = {
+            let cancel = cancel.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(120));
+                cancel.store(true, Ordering::SeqCst);
+            })
+        };
+        let fetch = |url: &str| {
+            if url.ends_with("/robots.txt") {
+                return Fetched {
+                    status: 404,
+                    ..Fetched::default()
+                };
+            }
+            Fetched {
+                status: 429,
+                retry_after_ms: 60_000,
+                ..Fetched::default()
+            }
+        };
+        let started = Instant::now();
+        let result = crawl_with_options(
+            "https://example.com/",
+            Limits {
+                max_pages: 1,
+                max_depth: 0,
+            },
+            CrawlOptions::default(),
+            fetch,
+            |_| sitemap::FetchedBytes::default(),
+            Some(cancel.as_ref()),
+            |_| {},
+        );
+        stopper.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Stop must interrupt a 60-second Retry-After pause: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(result.outcome, CrawlOutcome::Stopped);
+    }
+
+    #[test]
+    fn rate_limited_pages_are_unverified_not_broken_or_client_errors() {
+        assert!(is_broken_status(404));
+        assert!(is_broken_status(410));
+        assert!(is_broken_status(500));
+        assert!(is_broken_status(0));
+        assert!(
+            !is_broken_status(429),
+            "429 is throttling, not a broken URL"
+        );
+        let mut limited = sample_pages().remove(1);
+        limited.url = "https://example.com/products/limited".into();
+        limited.status = 429;
+        limited.links = Arc::new(Vec::new());
+        assert_eq!(response_issue(&limited), "429 Rate limited");
+        let mut home = sample_pages().remove(0);
+        home.links = Arc::new(vec![limited.url.clone()]);
+        let pages = vec![home, limited];
+        let counts = counts(&pages);
+        assert_eq!(
+            counts.response, 0,
+            "a 429 is coverage, not a response error"
+        );
+        let audit = Audit::from_pages(&pages);
+        assert!(
+            audit.broken_targets.is_empty(),
+            "a throttled target must not be reported as a broken link"
+        );
+        assert!(links_issue(&pages[0], &audit).is_empty());
     }
 
     #[test]

@@ -401,7 +401,7 @@ fn inspector_relations<'a>(state: &'a State, page: &Page, tab: Tab) -> Ref<'a, I
                 positions
                     .get(&page.links[*index])
                     .and_then(|index| state.pages.get(*index))
-                    .is_some_and(|page| page.status == 0 || page.status >= 400)
+                    .is_some_and(|page| calmtoad::crawl::is_broken_status(page.status))
             };
             has_broken = outbound.iter().any(broken);
             outbound.sort_by_key(|index| !broken(index));
@@ -5566,7 +5566,7 @@ fn mcp_finding_facts(
                 .iter()
                 .filter(|target| {
                     page_by_url.get(target.as_str()).is_some_and(|target_page| {
-                        target_page.status == 0 || target_page.status >= 400
+                        calmtoad::crawl::is_broken_status(target_page.status)
                     })
                 })
                 .map(|target| {
@@ -8430,7 +8430,7 @@ fn poll_crawl(state: &mut State) -> bool {
         let mut broken_added = false;
         for page in &state.pages[start_len..] {
             Arc::make_mut(&mut state.audit).push(page);
-            broken_added |= page.status == 0 || page.status >= 400;
+            broken_added |= calmtoad::crawl::is_broken_status(page.status);
         }
         if broken_added {
             Arc::make_mut(&mut state.audit).rebuild_broken_links(&state.pages);
