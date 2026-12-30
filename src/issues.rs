@@ -387,35 +387,21 @@ fn issue_heading(k: &Kit, state: &State, item: &ReviewCandidate) -> El {
     let signal = signal_color(k, item.signal);
     let kind = item.kind;
     let mcp_enabled = state.desktop_mcp.service.is_some();
-    let header_actions = row()
-        .gap(6.0)
-        .center_y()
-        .child(
-            Button::new("Copy ticket")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .help("Copy a Markdown ticket with affected URLs, observed values and acceptance criteria")
-                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-                    copy_issue_ticket(state, kind, tx);
-                })
-                .build(k)
-                .key("issue-copy-ticket"),
-        )
-        .child(
-            Button::new(if mcp_enabled {
-                "Copy AI fix prompt"
-            } else {
-                "Copy agent prompt"
-            })
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .help("Copy a concise prompt with this issue's evidence for a coding assistant")
-            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-                copy_issue_agent_prompt(state, kind, tx);
-            })
-            .build(k)
-            .key("issue-copy-agent-prompt"),
-        );
+    let header_actions = row().gap(6.0).center_y().child(
+        Button::new(if mcp_enabled {
+            "Copy AI fix prompt"
+        } else {
+            "Copy agent prompt"
+        })
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .help("Copy a concise prompt with this issue's evidence for a coding assistant")
+        .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+            copy_issue_agent_prompt(state, kind, tx);
+        })
+        .build(k)
+        .key("issue-copy-agent-prompt"),
+    );
     col()
         .w_full()
         .min_w(0.0)
@@ -1107,20 +1093,6 @@ pub(super) fn inline_evidence(state: &State, kind: ReviewKind, url: &str) -> Opt
     }
 }
 
-fn copy_issue_ticket(state: &mut State, kind: ReviewKind, tx: &mut Tx) {
-    let Some(item) = state
-        .overview_model
-        .review
-        .iter()
-        .find(|item| item.kind == kind)
-        .cloned()
-    else {
-        return;
-    };
-    tx.copy(format_issue_ticket(state, &item));
-    state.action_notice = Some("Copied ticket brief to clipboard".into());
-}
-
 fn copy_issue_agent_prompt(state: &mut State, kind: ReviewKind, tx: &mut Tx) {
     let Some(item) = state
         .overview_model
@@ -1133,54 +1105,6 @@ fn copy_issue_agent_prompt(state: &mut State, kind: ReviewKind, tx: &mut Tx) {
     };
     tx.copy(format_agent_prompt(state, &item));
     state.action_notice = Some("Copied coding-agent prompt to clipboard".into());
-}
-
-/// Format a crisp, ready-to-file Markdown ticket for one ranked issue.
-pub(super) fn format_issue_ticket(state: &State, item: &ReviewCandidate) -> String {
-    let host = state
-        .run
-        .as_ref()
-        .map(|run| run.host.as_str())
-        .unwrap_or("site");
-    let mut out = String::new();
-    out.push_str(&format!("## {}: {}\n\n", host, item.title));
-    out.push_str(&format!(
-        "**Priority:** {} · **Scope:** {}\n",
-        item.tier().label(),
-        item.count_text()
-    ));
-    if item.site_wide() {
-        out.push_str("**Pattern:** Site-wide (likely one shared template or layout)\n");
-    } else if let Some(cluster) = item.route_cluster() {
-        out.push_str(&format!(
-            "**Pattern:** {} of {} affected pages are under `{}` (likely one route template)\n",
-            cluster.count, cluster.total, cluster.prefix
-        ));
-    }
-    out.push_str(&format!("\n### Why it matters\n{}\n", item.why));
-    out.push_str("\n### How to fix\n");
-    for (index, step) in item.kind.fix().iter().enumerate() {
-        out.push_str(&format!("{}. {}\n", index + 1, step));
-    }
-    if !item.urls.is_empty() {
-        out.push_str("\n### Affected URLs\n");
-        let sample_cap = 20;
-        for url in item.urls.iter().take(sample_cap) {
-            if let Some(ev) = inline_evidence(state, item.kind, url) {
-                out.push_str(&format!("- `{url}` ({ev})\n"));
-            } else {
-                out.push_str(&format!("- `{url}`\n"));
-            }
-        }
-        if item.affected > sample_cap {
-            out.push_str(&format!("- ...and {} more\n", item.affected - sample_cap));
-        }
-    }
-    out.push_str(&format!(
-        "\n### Acceptance criteria\n- Re-crawl `{host}` in Calm Toad and confirm \"{}\" is resolved with 0 affected pages.\n",
-        item.title
-    ));
-    out
 }
 
 /// Format a concise, evidence-packed prompt for a coding assistant (OpenCode, Claude Code, Cursor).

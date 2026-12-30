@@ -5,6 +5,12 @@ date are being prepared for release.
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-30
+
+### Improved
+
+- **One handoff action in Issues.** The finding heading now offers **Copy AI fix prompt** (or **Copy agent prompt** when AI access is off) and drops the separate **Copy ticket** button.
+
 ## [0.31.0] - 2026-12-29
 
 ### Improved

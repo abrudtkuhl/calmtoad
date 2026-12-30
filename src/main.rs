@@ -36212,7 +36212,7 @@ mod tests {
     }
 
     #[test]
-    fn issues_shows_inline_evidence_and_copies_ticket_and_agent_prompt() {
+    fn issues_shows_inline_evidence_and_copies_agent_prompt() {
         let mut state = init();
         load_sample(&mut state);
         issues::open_issue(&mut state, Some(overview::ReviewKind::DuplicateTitle));
@@ -36225,11 +36225,10 @@ mod tests {
             rt.find("issue-url-evidence-0").is_some(),
             "inline evidence should appear under the affected URL"
         );
-        click_key(&mut rt, "issue-copy-ticket");
-        let ticket = clipboard.text().expect("ticket copied").to_string();
-        assert!(ticket.contains("## example.com:"));
-        assert!(ticket.contains("### Acceptance criteria"));
-        assert!(ticket.contains("https://example.com/pricing"));
+        assert!(
+            rt.find("issue-copy-ticket").is_none(),
+            "ticket action should be dropped from the issue heading"
+        );
 
         click_key(&mut rt, "issue-copy-agent-prompt");
         let prompt = clipboard.text().expect("agent prompt copied").to_string();
